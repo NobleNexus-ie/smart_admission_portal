@@ -28,3 +28,4 @@ services/enrolment-api/uploads/
 # OS
 .DS_Store
 Thumbs.db
+API_KEYS_AND_SERVICES.md
