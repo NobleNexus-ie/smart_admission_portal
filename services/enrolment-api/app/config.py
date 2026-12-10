@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = ""
     LLM_TIMEOUT: int = 15
     LLM_MAX_RETRIES: int = 1
+    LANGSMITH_TRACING: bool = False
+    LANGSMITH_API_KEY: str = ""
+    LANGSMITH_PROJECT: str = "VedaAcademy-Parent-Chatbot"
     CHATBOT_MAX_MESSAGES_PER_SESSION: int = 50
     CHATBOT_MAX_SESSIONS_PER_DAY: int = 20
 

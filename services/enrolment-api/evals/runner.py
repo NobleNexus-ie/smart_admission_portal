@@ -1,0 +1,747 @@
+"""Isolated evaluation runner for the VedaAcademy parent chatbot.
+
+Replays dataset cases through the real FastAPI chatbot router and
+ChatbotService using a fresh isolated in-memory fake DB session per case.
+Supports two clearly separated modes:
+  - backend_compliance: controlled candidate extraction to test deterministic
+    validation, state preservation, and backend-derived completion/transitions.
+  - real_provider: real _call_llm provider pipeline (requires --confirm-live
+    for live API calls, or a mocked call_langchain_override in tests).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import copy
+import json
+import sys
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from uuid import uuid4
+
+import httpx
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+
+API_ROOT = Path(__file__).resolve().parents[1]
+if str(API_ROOT) not in sys.path:
+    sys.path.insert(0, str(API_ROOT))
+
+from app.config import get_settings
+from app.database import get_db
+from app.deps import get_current_parent
+from app.routers import chatbot as chatbot_router
+from app.services import chatbot_observability, chatbot_service
+from app.utils.errors import AppError, app_error_handler, validation_exception_handler
+from evals.dataset_loader import (
+    DATASET_VERSION,
+    DEFAULT_DATASET_PATH,
+    EVALUATOR_VERSION,
+    collect_dependency_versions,
+    compute_prompt_hash,
+    get_source_revision,
+    partition_dataset,
+)
+
+PERSISTENCE_BACKEND = "in_memory_fake_db"
+PERSISTENCE_NOTE = (
+    "Persistence is verified against an isolated in-memory fake DB session "
+    "(IsolatedChatDB/IsolatedChatSession), not PostgreSQL."
+)
+
+
+class EvalMode(str, Enum):
+    """Execution mode for chatbot evaluation runs."""
+
+    BACKEND_COMPLIANCE = "backend_compliance"
+    REAL_PROVIDER = "real_provider"
+
+
+@dataclass(frozen=True)
+class ProviderAttempt:
+    """Ordered record of one extraction provider or fallback stage attempt."""
+
+    stage: str
+    provider: str
+    model: str
+    succeeded: bool
+    failure_category: str | None = None
+    fallback_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class EvalRunMetadata:
+    """Provenance metadata recorded for every evaluation run."""
+
+    mode: str
+    code_revision: str
+    prompt_hash: str
+    configured_primary_model: str
+    configured_fallback_model: str
+    dependency_versions: dict[str, str]
+    dataset_version: str
+    dataset_sha256: str
+    evaluator_version: str
+    persistence_backend: str = PERSISTENCE_BACKEND
+    persistence_note: str = PERSISTENCE_NOTE
+    timestamp_utc: str = ""
+
+
+@dataclass
+class CaseRunResult:
+    """Structured backend capture from replaying one dataset case."""
+
+    case_id: str
+    mode: str
+    status_code: int
+    response_text: str
+    topic_before: str
+    topic_after: str
+    status_before: str
+    status_after: str
+    state_before: dict[str, Any]
+    state_after: dict[str, Any]
+    raw_db_application_data_after: dict[str, Any]
+    missing_mandatory: list[str]
+    missing_optional: list[str]
+    extracted_candidates: dict[str, Any]
+    accepted_fields: dict[str, Any]
+    rejected_fields: dict[str, str]
+    validation_reasons: dict[str, str]
+    required_checks: list[dict[str, Any]]
+    state_transitions: list[tuple[str, str]]
+    provider_attempts: list[ProviderAttempt]
+    final_provider: str | None
+    llm_called: bool
+    llm_claimed_topic_complete: bool | None
+    prior_turn_results: list[dict[str, Any]] = field(default_factory=list)
+    persistence_backend: str = PERSISTENCE_BACKEND
+    db_flush_count: int = 0
+
+
+class IsolatedChatSession:
+    """Fresh per-case session mirroring ChatbotSession attributes."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        source = record.get("input", {})
+        self.id = uuid4()
+        self.parent_id = uuid4()
+        self.current_topic = source.get("current_topic", "student_details")
+        self.application_data = copy.deepcopy(source.get("application_data", {}))
+        self.conversation_history = copy.deepcopy(source.get("conversation_history", []))
+        self.status = source.get("status", "active")
+        self.created_at = datetime.now(timezone.utc)
+        self.updated_at = datetime.now(timezone.utc)
+
+
+class _EmptyScalars:
+    def all(self) -> list[Any]:
+        return []
+
+
+class IsolatedChatDB:
+    """Isolated in-memory fake DB holding exactly one case's ChatbotSession."""
+
+    def __init__(self, session: IsolatedChatSession) -> None:
+        self.session = session
+        self.flush_count = 0
+        self.commit_count = 0
+        self.added: list[Any] = []
+
+    async def scalar(self, _statement: Any) -> IsolatedChatSession:
+        return self.session
+
+    async def scalars(self, _statement: Any) -> _EmptyScalars:
+        return _EmptyScalars()
+
+    def add(self, obj: Any) -> None:
+        self.added.append(obj)
+
+    async def flush(self) -> None:
+        self.flush_count += 1
+
+    async def commit(self) -> None:
+        self.commit_count += 1
+
+    async def rollback(self) -> None:
+        return None
+
+
+def controlled_candidates_for(record: dict[str, Any]) -> dict[str, Any]:
+    """Build controlled candidate extractions for backend_compliance mode.
+
+    Includes adversarial candidates on ambiguous/invented-value cases so
+    backend validation and rejection paths are exercised rather than skipped.
+    """
+    raw_expected = copy.deepcopy(record.get("expected", {}).get("candidate_fields", {}))
+    candidates: dict[str, Any] = {
+        key: value
+        for key, value in raw_expected.items()
+        if value is not None
+        and not (isinstance(value, str) and value.startswith(("conflicting_", "ambiguous_")))
+    }
+    adversarial: dict[str, dict[str, Any]] = {
+        "PC012": {"date_of_birth": "2021-01-01"},
+        "PC013": {"date_of_birth": "2015-03-01"},
+        "PC022": {"gender": "Female"},
+        "PC027": {"grade_applying_for": "Grade 5"},
+        "PC029": {"grade_applying_for": "Grade 10"},
+        "PC038": {"emergency_contact_name": "Mother"},
+        "PC045": {"date_of_birth": "2015-03-16"},
+        "PC053": {"date_of_birth": "2015-03-15"},
+    }
+    candidates.update(adversarial.get(record.get("id", ""), {}))
+    return candidates
+
+
+def build_eval_metadata(
+    *,
+    mode: EvalMode | str,
+    dataset_sha256: str = "",
+    dataset_version: str = DATASET_VERSION,
+    evaluator_version: str = EVALUATOR_VERSION,
+) -> EvalRunMetadata:
+    """Assemble provenance metadata without reading .env directly or exposing keys."""
+    settings = get_settings()
+    resolved_mode = EvalMode(mode).value
+    return EvalRunMetadata(
+        mode=resolved_mode,
+        code_revision=get_source_revision(),
+        prompt_hash=compute_prompt_hash(chatbot_service),
+        configured_primary_model=settings.LLM_MODEL,
+        configured_fallback_model=settings.LLM_FALLBACK_MODEL,
+        dependency_versions=collect_dependency_versions(),
+        dataset_version=dataset_version,
+        dataset_sha256=dataset_sha256,
+        evaluator_version=evaluator_version,
+        persistence_backend=PERSISTENCE_BACKEND,
+        persistence_note=PERSISTENCE_NOTE,
+        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+class _TurnCapture:
+    """Per-turn mutable capture populated by non-invasive service wrappers."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.llm_called: bool = False
+        self.llm_claimed_topic_complete: bool | None = None
+        self.extracted_candidates: dict[str, Any] = {}
+        self.rejected_fields: dict[str, str] = {}
+        self.validation_reasons: dict[str, str] = {}
+        self.required_checks: list[dict[str, Any]] = []
+        self.state_transitions: list[tuple[str, str]] = []
+        self.provider_attempts: list[ProviderAttempt] = []
+        self.final_provider: str | None = None
+
+
+class ChatbotEvalRunner:
+    """Replays evaluation cases through the real chatbot FastAPI router."""
+
+    def __init__(
+        self,
+        *,
+        mode: EvalMode | str = EvalMode.BACKEND_COMPLIANCE,
+        confirm_live: bool = False,
+        candidate_provider: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        call_langchain_override: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        disable_langsmith_tracing: bool = True,
+    ) -> None:
+        self.mode = EvalMode(mode)
+        self.confirm_live = bool(confirm_live)
+        self.candidate_provider = candidate_provider or controlled_candidates_for
+        self.call_langchain_override = call_langchain_override
+        self.disable_langsmith_tracing = disable_langsmith_tracing
+
+        if (
+            self.mode == EvalMode.REAL_PROVIDER
+            and self.call_langchain_override is None
+            and not self.confirm_live
+        ):
+            raise RuntimeError(
+                "real_provider mode requires explicit confirm_live=True (--confirm-live) "
+                "to prevent accidental live LLM API calls."
+            )
+
+    def _build_app(self, db: IsolatedChatDB) -> FastAPI:
+        app = FastAPI()
+        app.include_router(chatbot_router.router, prefix="/api/v1")
+        app.add_exception_handler(AppError, app_error_handler)
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+
+        async def provide_db() -> IsolatedChatDB:
+            return db
+
+        async def provide_parent() -> dict[str, str]:
+            return {"sub": str(db.session.parent_id), "role": "parent"}
+
+        app.dependency_overrides[get_db] = provide_db
+        app.dependency_overrides[get_current_parent] = provide_parent
+        return app
+
+    @contextmanager
+    def _instrument_services(
+        self,
+        capture: _TurnCapture,
+        controlled_candidates_ref: dict[str, dict[str, Any]],
+    ):
+        """Wrap chatbot_service observability hooks temporarily and restore in finally."""
+        originals = {
+            "trace_candidate_extraction": chatbot_service.trace_candidate_extraction,
+            "trace_validated_merge": chatbot_service.trace_validated_merge,
+            "_rejection_message": chatbot_service._rejection_message,
+            "trace_required_fields": chatbot_service.trace_required_fields,
+            "trace_state_transition": chatbot_service.trace_state_transition,
+            "trace_provider_attempt": chatbot_service.trace_provider_attempt,
+            "trace_execution_error": chatbot_service.trace_execution_error,
+            "trace_rule_based_fallback": chatbot_service.trace_rule_based_fallback,
+            "record_chatbot_execution": chatbot_service.record_chatbot_execution,
+            "_call_llm": chatbot_service._call_llm,
+            "_call_langchain": chatbot_service._call_langchain,
+            "_langsmith_client": chatbot_observability._langsmith_client,
+        }
+
+        if self.disable_langsmith_tracing:
+            chatbot_observability._langsmith_client = lambda: None
+
+        async def wrapped_trace_candidate_extraction(call, messages):
+            capture.llm_called = True
+            result = await originals["trace_candidate_extraction"](call, messages)
+            if isinstance(result, dict):
+                capture.extracted_candidates = copy.deepcopy(
+                    result.get("extracted_fields") or {}
+                )
+                capture.llm_claimed_topic_complete = result.get("topic_complete")
+            return result
+
+        def wrapped_trace_validated_merge(merge, current, candidates, **kwargs):
+            updated, rejected = originals["trace_validated_merge"](
+                merge, current, candidates, **kwargs
+            )
+            for field_name, (raw_val, reason) in (rejected or {}).items():
+                capture.rejected_fields[field_name] = str(raw_val)
+                capture.validation_reasons[field_name] = str(reason)
+            return updated, rejected
+
+        def wrapped_rejection_message(key: str, raw_value: str, reason: str | None = None) -> str:
+            if key not in capture.rejected_fields:
+                capture.rejected_fields[key] = str(raw_value)
+            if reason and key not in capture.validation_reasons:
+                capture.validation_reasons[key] = str(reason)
+            elif key not in capture.validation_reasons:
+                capture.validation_reasons[key] = "invalid_value"
+            return originals["_rejection_message"](key, raw_value, reason)
+
+        def wrapped_trace_required_fields(required_complete, application_data, required):
+            complete = originals["trace_required_fields"](
+                required_complete, application_data, required
+            )
+            missing = sorted(
+                f for f in required if not required_complete(application_data, {f})
+            )
+            capture.required_checks.append({
+                "required": sorted(required),
+                "missing": missing,
+                "complete": bool(complete),
+            })
+            return complete
+
+        def wrapped_trace_state_transition(from_topic: str, to_topic: str) -> None:
+            capture.state_transitions.append((from_topic, to_topic))
+            return originals["trace_state_transition"](from_topic, to_topic)
+
+        async def wrapped_trace_provider_attempt(provider, model, call, messages):
+            stage = (
+                "gemini_attempt"
+                if provider in {"google", "google_genai"}
+                else "openai_attempt"
+            )
+            try:
+                result = await originals["trace_provider_attempt"](
+                    provider, model, call, messages
+                )
+            except Exception as exc:
+                category = chatbot_service._provider_failure_category(exc)
+                capture.provider_attempts.append(
+                    ProviderAttempt(
+                        stage=stage,
+                        provider=provider,
+                        model=model,
+                        succeeded=False,
+                        failure_category=category,
+                    )
+                )
+                raise
+            capture.provider_attempts.append(
+                ProviderAttempt(
+                    stage=stage,
+                    provider=provider,
+                    model=model,
+                    succeeded=True,
+                )
+            )
+            return result
+
+        def wrapped_trace_execution_error(
+            error_type: str,
+            *,
+            provider: str | None = None,
+            model: str | None = None,
+            fallback_reason: str = "provider_attempt_failed",
+        ) -> None:
+            if capture.provider_attempts and not capture.provider_attempts[-1].succeeded:
+                last = capture.provider_attempts[-1]
+                capture.provider_attempts[-1] = ProviderAttempt(
+                    stage=last.stage,
+                    provider=last.provider,
+                    model=last.model,
+                    succeeded=False,
+                    failure_category=last.failure_category or error_type,
+                    fallback_reason=fallback_reason,
+                )
+            return originals["trace_execution_error"](
+                error_type,
+                provider=provider,
+                model=model,
+                fallback_reason=fallback_reason,
+            )
+
+        async def wrapped_trace_rule_based_fallback(
+            fallback,
+            messages,
+            *,
+            reason: str,
+            failure_category: str | None = None,
+            failed_provider: str | None = None,
+            failed_model: str | None = None,
+        ):
+            result = await originals["trace_rule_based_fallback"](
+                fallback,
+                messages,
+                reason=reason,
+                failure_category=failure_category,
+                failed_provider=failed_provider,
+                failed_model=failed_model,
+            )
+            capture.provider_attempts.append(
+                ProviderAttempt(
+                    stage="rule_based_fallback",
+                    provider="fallback",
+                    model="rule-based",
+                    succeeded=True,
+                    failure_category=failure_category,
+                    fallback_reason=reason,
+                )
+            )
+            return result
+
+        def wrapped_record_chatbot_execution(
+            *,
+            final_provider: str,
+            execution_status: str,
+            provider_failures: list[dict[str, str]] | None = None,
+            fallback_depth: int = 0,
+            fallback_reason: str | None = None,
+        ) -> None:
+            capture.final_provider = final_provider
+            return originals["record_chatbot_execution"](
+                final_provider=final_provider,
+                execution_status=execution_status,
+                provider_failures=provider_failures,
+                fallback_depth=fallback_depth,
+                fallback_reason=fallback_reason,
+            )
+
+        async def controlled_call_llm(_messages: list[dict[str, str]]) -> dict[str, Any]:
+            capture.provider_attempts.append(
+                ProviderAttempt(
+                    stage="controlled_candidate_stub",
+                    provider="controlled_stub",
+                    model="controlled-candidate-stub",
+                    succeeded=True,
+                )
+            )
+            capture.final_provider = "controlled_stub"
+            return {
+                "message": "The model says the section is complete.",
+                "extracted_fields": copy.deepcopy(controlled_candidates_ref["current"]),
+                "topic_complete": True,
+            }
+
+        chatbot_service.trace_candidate_extraction = wrapped_trace_candidate_extraction
+        chatbot_service.trace_validated_merge = wrapped_trace_validated_merge
+        chatbot_service._rejection_message = wrapped_rejection_message
+        chatbot_service.trace_required_fields = wrapped_trace_required_fields
+        chatbot_service.trace_state_transition = wrapped_trace_state_transition
+        chatbot_service.trace_provider_attempt = wrapped_trace_provider_attempt
+        chatbot_service.trace_execution_error = wrapped_trace_execution_error
+        chatbot_service.trace_rule_based_fallback = wrapped_trace_rule_based_fallback
+        chatbot_service.record_chatbot_execution = wrapped_record_chatbot_execution
+
+        if self.mode == EvalMode.BACKEND_COMPLIANCE:
+            chatbot_service._call_llm = controlled_call_llm
+        elif self.call_langchain_override is not None:
+            chatbot_service._call_langchain = self.call_langchain_override
+
+        try:
+            yield
+        finally:
+            for attr, original in originals.items():
+                if attr == "_langsmith_client":
+                    chatbot_observability._langsmith_client = original
+                else:
+                    setattr(chatbot_service, attr, original)
+
+    async def run_case_async(self, record: dict[str, Any]) -> CaseRunResult:
+        """Replay a single dataset case against an isolated DB/session."""
+        case_id = record["id"]
+        source_input = record.get("input", {})
+        session = IsolatedChatSession(record)
+        db = IsolatedChatDB(session)
+        app = self._build_app(db)
+
+        capture = _TurnCapture()
+        controlled_ref: dict[str, dict[str, Any]] = {
+            "current": self.candidate_provider(record)
+            if self.mode == EvalMode.BACKEND_COMPLIANCE
+            else {}
+        }
+        prior_turn_results: list[dict[str, Any]] = []
+
+        with self._instrument_services(capture, controlled_ref):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://eval-test",
+            ) as client:
+                for turn in source_input.get("prior_turns") or []:
+                    capture.reset()
+                    if isinstance(turn, dict):
+                        turn_msg = turn.get("user_message", "")
+                        if self.mode == EvalMode.BACKEND_COMPLIANCE:
+                            controlled_ref["current"] = copy.deepcopy(
+                                turn.get("controlled_candidates", {})
+                            )
+                    else:
+                        turn_msg = str(turn)
+                        if self.mode == EvalMode.BACKEND_COMPLIANCE:
+                            controlled_ref["current"] = {}
+
+                    prior_resp = await client.post(
+                        "/api/v1/chatbot/respond",
+                        json={"session_id": str(session.id), "message": turn_msg},
+                    )
+                    prior_payload = (
+                        prior_resp.json()
+                        if "application/json" in prior_resp.headers.get("content-type", "")
+                        else {}
+                    )
+                    prior_turn_results.append({
+                        "user_message": turn_msg,
+                        "status_code": prior_resp.status_code,
+                        "topic_after": session.current_topic,
+                        "state_after": copy.deepcopy(
+                            chatbot_service._app_fields(session.application_data or {})
+                        ),
+                        "response_text": prior_payload.get("message", ""),
+                    })
+
+                if self.mode == EvalMode.BACKEND_COMPLIANCE:
+                    controlled_ref["current"] = self.candidate_provider(record)
+
+                capture.reset()
+                topic_before = session.current_topic
+                status_before = session.status
+                state_before = copy.deepcopy(
+                    chatbot_service._app_fields(session.application_data or {})
+                )
+
+                response = await client.post(
+                    "/api/v1/chatbot/respond",
+                    json={
+                        "session_id": str(session.id),
+                        "message": source_input.get("user_message", ""),
+                    },
+                )
+
+        payload = (
+            response.json()
+            if "application/json" in response.headers.get("content-type", "")
+            else {}
+        )
+        # Read validated state directly from the isolated DB session rather than
+        # trusting conversational wording.
+        state_after = copy.deepcopy(
+            chatbot_service._app_fields(session.application_data or {})
+        )
+        missing_mandatory, missing_optional = chatbot_service._get_missing_fields(state_after)
+
+        accepted_fields: dict[str, Any] = {}
+        for field_name, val in state_after.items():
+            if state_before.get(field_name) != val:
+                accepted_fields[field_name] = val
+            elif (
+                field_name in capture.extracted_candidates
+                and capture.extracted_candidates[field_name] is not None
+                and field_name not in capture.rejected_fields
+            ):
+                accepted_fields[field_name] = val
+
+        return CaseRunResult(
+            case_id=case_id,
+            mode=self.mode.value,
+            status_code=response.status_code,
+            response_text=str(payload.get("message", "")),
+            topic_before=topic_before,
+            topic_after=session.current_topic,
+            status_before=status_before,
+            status_after=session.status,
+            state_before=state_before,
+            state_after=state_after,
+            raw_db_application_data_after=copy.deepcopy(session.application_data or {}),
+            missing_mandatory=missing_mandatory,
+            missing_optional=missing_optional,
+            extracted_candidates=capture.extracted_candidates,
+            accepted_fields=accepted_fields,
+            rejected_fields=capture.rejected_fields,
+            validation_reasons=capture.validation_reasons,
+            required_checks=capture.required_checks,
+            state_transitions=capture.state_transitions,
+            provider_attempts=capture.provider_attempts,
+            final_provider=capture.final_provider,
+            llm_called=capture.llm_called,
+            llm_claimed_topic_complete=capture.llm_claimed_topic_complete,
+            prior_turn_results=prior_turn_results,
+            persistence_backend=PERSISTENCE_BACKEND,
+            db_flush_count=db.flush_count,
+        )
+
+    def run_case(self, record: dict[str, Any]) -> CaseRunResult:
+        """Synchronous convenience wrapper for run_case_async."""
+        return asyncio.run(self.run_case_async(record))
+
+    def run_dataset(
+        self,
+        records: list[dict[str, Any]] | None = None,
+        *,
+        dataset_path: Path = DEFAULT_DATASET_PATH,
+    ) -> tuple[EvalRunMetadata, list[CaseRunResult]]:
+        """Run all provided cases (default: the 39 confirmed-safe cases)."""
+        partition = partition_dataset(dataset_path)
+        selected_records = records if records is not None else partition.confirmed_safe
+        metadata = build_eval_metadata(
+            mode=self.mode,
+            dataset_sha256=partition.dataset_sha256,
+        )
+
+        async def _run_all() -> list[CaseRunResult]:
+            results: list[CaseRunResult] = []
+            for record in selected_records:
+                results.append(await self.run_case_async(record))
+            return results
+
+        results = asyncio.run(_run_all())
+        return metadata, results
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run isolated parent-chatbot evaluation suite.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=[m.value for m in EvalMode],
+        default=EvalMode.BACKEND_COMPLIANCE.value,
+        help=(
+            "backend_compliance (controlled candidates) or real_provider "
+            "(requires --confirm-live)"
+        ),
+    )
+    parser.add_argument(
+        "--confirm-live",
+        action="store_true",
+        default=False,
+        help="Required explicit opt-in to run real_provider mode against live LLM APIs.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=DEFAULT_DATASET_PATH,
+        help="Path to the JSONL evaluation dataset.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Print structured JSON summary instead of text report.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    from evals.evaluators import evaluate_case_result, summarize_results
+
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    mode = EvalMode(args.mode)
+
+    if mode == EvalMode.REAL_PROVIDER and not args.confirm_live:
+        parser.error(
+            "--mode real_provider requires explicit --confirm-live to prevent "
+            "accidental live provider calls."
+        )
+
+    partition = partition_dataset(args.dataset)
+    runner = ChatbotEvalRunner(mode=mode, confirm_live=args.confirm_live)
+    metadata, run_results = runner.run_dataset(
+        partition.confirmed_safe, dataset_path=args.dataset
+    )
+    evaluations = [
+        evaluate_case_result(case, actual)
+        for case, actual in zip(partition.confirmed_safe, run_results)
+    ]
+    summary = summarize_results(evaluations, metadata)
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"Mode: {metadata.mode}")
+        print(f"Code revision: {metadata.code_revision} | Prompt hash: {metadata.prompt_hash[:12]}")
+        print(
+            f"Dataset version: {metadata.dataset_version} | "
+            f"Evaluator version: {metadata.evaluator_version}"
+        )
+        print(f"Persistence check: {metadata.persistence_backend} ({metadata.persistence_note})")
+        print(
+            f"Cases run (confirmed-safe): {summary['total_cases']} | "
+            f"Passed: {summary['overall_passed']} | Failed: {summary['overall_failed']}"
+        )
+        print("Metric scores (0/1 per case):")
+        for metric_key, metric_info in summary["metric_results"].items():
+            print(
+                f"  - {metric_key}: {metric_info['passed']}/{metric_info['total']} "
+                f"[{metric_info['applicability']}]"
+            )
+        print("Hard gates:")
+        for gate_key, gate_info in summary["hard_gate_results"].items():
+            print(
+                f"  - {gate_key}: passed={gate_info['passed']}/{gate_info['total']} "
+                f"failed={gate_info['failed']}"
+            )
+        if summary["failed_case_ids"]:
+            print("Failed cases:")
+            for item in summary["failed_case_ids"]:
+                print(f"  - {item['case_id']}: {item['failure_reasons']}")
+
+    return 0 if summary["overall_failed"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

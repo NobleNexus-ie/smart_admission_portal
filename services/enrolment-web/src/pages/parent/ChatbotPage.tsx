@@ -485,7 +485,7 @@ export function ChatbotPage() {
   }
 
   function getSessionStatusLabel(s: SessionListItem) {
-    if (s.status === 'completed' && s.submitted_school_count > 0) {
+    if ((s.status === 'submitted' || s.status === 'completed') && s.submitted_school_count > 0) {
       return {
         label: `Submitted (${s.submitted_school_count} school${s.submitted_school_count > 1 ? 's' : ''})`,
         color: 'bg-purple-100 text-purple-700',

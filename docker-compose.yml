@@ -25,6 +25,9 @@ services:
         condition: service_started
     volumes:
       - ./services/enrolment-api:/app
+      - ./VedaAcademy_Parent_Chatbot_Evaluation_Dataset.jsonl:/VedaAcademy_Parent_Chatbot_Evaluation_Dataset.jsonl:ro
+      - ./services/enrolment-api:/workspace/services/enrolment-api
+      - ./VedaAcademy_Parent_Chatbot_Evaluation_Dataset.jsonl:/workspace/VedaAcademy_Parent_Chatbot_Evaluation_Dataset.jsonl:ro
     restart: unless-stopped
 
   enrolment-db:

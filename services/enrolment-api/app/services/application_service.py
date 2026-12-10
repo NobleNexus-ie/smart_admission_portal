@@ -27,6 +27,8 @@ from app.models.review_action import ReviewAction
 from app.models.parent import Parent
 from app.models.school import School
 from app.services.document_service import DocumentService
+from app.services.chatbot_validation import validate_application_form
+from app.services.chatbot_observability import trace_persistence
 from app.services.notification_service import notify
 from app.services.profile_service import ProfileService
 from app.utils.errors import AppError
@@ -91,7 +93,17 @@ class ApplicationService:
         }
 
     async def create(self, parent_id: UUID, school_id: UUID, form_data: dict, *, method: str | None = None) -> dict:
-        is_chatbot = method == ApplicationMethod.AGENTIC.value
+        # The current parent UI sends "chatbot" while the persisted enum is
+        # "agentic"; accept both representations as the same entry point.
+        is_chatbot = method in {ApplicationMethod.AGENTIC.value, "chatbot"}
+        if is_chatbot:
+            form_data, validation_errors = validate_application_form(form_data or {})
+            if validation_errors:
+                raise AppError(
+                    422,
+                    "Chatbot application contains invalid values",
+                    [{"field": key, "message": reason} for key, reason in validation_errors.items()],
+                )
         if not is_chatbot:
             await ProfileService(self.db).ensure_profile_complete(parent_id)
 
@@ -131,7 +143,7 @@ class ApplicationService:
             method=ApplicationMethod.AGENTIC.value if is_chatbot else ApplicationMethod.SCHOOL_FIRST.value,
         )
         self.db.add(app)
-        await self.db.flush()
+        await trace_persistence(self.db, "application_create")
 
         asch = ApplicationSchool(
             application_id=app.id,
@@ -139,7 +151,7 @@ class ApplicationService:
             status=ApplicationSchoolStatus.PENDING.value,
         )
         self.db.add(asch)
-        await self.db.flush()
+        await trace_persistence(self.db, "application_create")
 
         return await self.get(app.id, parent_id)
 
@@ -188,19 +200,27 @@ class ApplicationService:
             raise AppError(404, "Application not found")
 
         # Allow update only for draft, or when info_requested
-        if app.status == ApplicationStatus.DRAFT.value:
-            app.form_data = {**(app.form_data or {}), **form_data}
-        else:
+        if app.status != ApplicationStatus.DRAFT.value:
             info_requested = any(
                 a.status == ApplicationSchoolStatus.INFO_REQUESTED.value
                 for a in app.application_schools
             )
             if not info_requested:
                 raise AppError(403, "Application is locked and cannot be edited")
-            app.form_data = {**(app.form_data or {}), **form_data}
+
+        merged_form = {**(app.form_data or {}), **form_data}
+        if app.method == ApplicationMethod.AGENTIC.value:
+            merged_form, validation_errors = validate_application_form(merged_form)
+            if validation_errors:
+                raise AppError(
+                    422,
+                    "Chatbot application contains invalid values",
+                    [{"field": key, "message": reason} for key, reason in validation_errors.items()],
+                )
+        app.form_data = merged_form
 
         app.updated_at = datetime.now(timezone.utc)
-        await self.db.flush()
+        await trace_persistence(self.db, "application_update")
         return await self.get(application_id, parent_id)
 
     async def upload_document(
@@ -266,6 +286,25 @@ class ApplicationService:
 
         form = app.form_data or {}
         required = ["student_full_name", "date_of_birth", "gender", "grade_applying_for"]
+        if app.method == ApplicationMethod.AGENTIC.value:
+            form, validation_errors = validate_application_form(form, require_required=True)
+            if validation_errors:
+                raise AppError(
+                    422,
+                    "Chatbot application contains invalid or missing values",
+                    [{"field": key, "message": reason} for key, reason in validation_errors.items()],
+                )
+            uploaded_categories = {d.category for d in (app.documents or [])}
+            missing_docs = [
+                cat for cat in ("birth_cert", "photo") if cat not in uploaded_categories
+            ]
+            if missing_docs:
+                raise AppError(
+                    422,
+                    "Required documents are missing",
+                    [{"field": cat, "message": "Required document not uploaded"} for cat in missing_docs],
+                )
+            app.form_data = form
         missing = [f for f in required if not form.get(f)]
         if missing:
             raise AppError(
@@ -307,7 +346,7 @@ class ApplicationService:
                 },
             )
 
-        await self.db.flush()
+        await trace_persistence(self.db, "application_submit")
         return await self.get(application_id, parent_id)
 
     async def list_info_requests(self, application_id: UUID, parent_id: UUID) -> list[dict]:

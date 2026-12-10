@@ -244,6 +244,12 @@ export function ChatbotSummaryPage() {
         });
       }
 
+      try {
+        await chatbotApi.respond(sessionId, `__select_schools__:${activeSelected.join(',')}`);
+        await chatbotApi.respond(sessionId, '__application_submitted__');
+      } catch {
+        // Non-fatal: application submission itself succeeded
+      }
       navigate(`/enrolment/applications/${app.id}`);
     } catch (e) {
       setError(getErrorMessage(e));

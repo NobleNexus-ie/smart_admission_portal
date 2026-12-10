@@ -12,7 +12,7 @@ router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 
 class RespondRequest(BaseModel):
     session_id: UUID
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(max_length=2000)
 
 
 class SwitchToFormRequest(BaseModel):

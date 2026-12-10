@@ -1,0 +1,1188 @@
+from __future__ import annotations
+
+import copy
+import asyncio
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+import httpx
+
+API_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(API_ROOT))
+
+from app.database import get_db
+from app.deps import get_current_parent
+from app.models.application import Application
+from app.models.application_document import ApplicationDocument
+from app.models.application_school import ApplicationSchool
+from app.models.enums import ApplicationMethod
+from app.models.school import School
+from app.models.school_staff import SchoolStaff
+from app.routers import applications as applications_router
+from app.routers import chatbot as chatbot_router
+from app.routers import multi_submit as multi_submit_router
+from app.services import application_service, chatbot_service, multi_submit_service
+from app.services.application_service import ApplicationService
+from app.services.chatbot_service import REQUIRED_FIELDS, TOPIC_FIELDS
+from app.services.chatbot_validation import required_fields_complete
+from app.utils.errors import AppError, app_error_handler, validation_exception_handler
+
+
+DATASET = Path(__file__).resolve().parents[3] / "VedaAcademy_Parent_Chatbot_Evaluation_Dataset.jsonl"
+RECORDS = [json.loads(line) for line in DATASET.read_text().splitlines() if line.strip()]
+SAFE_CASES = [record for record in RECORDS if record["rule_status"] == "confirmed_or_safe_default"]
+
+
+class APIClient:
+    """Run ASGI requests in-process without Starlette's worker-thread portal."""
+    def __init__(self, app):
+        self.app = app
+
+    def request(self, method, url, **kwargs):
+        async def send():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app), base_url="http://test"
+            ) as client:
+                return await client.request(method, url, **kwargs)
+        return asyncio.run(send())
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url, **kwargs):
+        return self.request("PUT", url, **kwargs)
+
+
+class ChatSession:
+    def __init__(self, record: dict):
+        source = record["input"]
+        self.id = uuid4()
+        self.parent_id = uuid4()
+        self.current_topic = source.get("current_topic", "student_details")
+        self.application_data = copy.deepcopy(source.get("application_data", {}))
+        self.conversation_history = copy.deepcopy(source.get("conversation_history", []))
+        self.status = "active"
+        self.created_at = datetime.now(timezone.utc)
+        self.updated_at = datetime.now(timezone.utc)
+
+
+class ChatDB:
+    def __init__(self, session: ChatSession):
+        self.session = session
+        self.flush_count = 0
+
+    async def scalar(self, _statement):
+        return self.session
+
+    async def flush(self):
+        self.flush_count += 1
+
+
+def make_api(db, monkeypatch, extracted_fields=None, *, topic_complete=True):
+    llm_calls = []
+
+    async def fake_llm(_messages):
+        llm_calls.append(True)
+        return {
+            "message": "The model says the section is complete.",
+            "extracted_fields": copy.deepcopy(extracted_fields or {}),
+            "topic_complete": topic_complete,
+        }
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_llm)
+    app = FastAPI()
+    app.include_router(chatbot_router.router, prefix="/api/v1")
+    app.include_router(applications_router.router, prefix="/api/v1")
+    app.include_router(multi_submit_router.router, prefix="/api/v1")
+    app.add_exception_handler(AppError, app_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    async def provide_db():
+        return db
+
+    async def provide_parent():
+        return {
+        "sub": str(getattr(db, "session", SimpleNamespace(parent_id=uuid4())).parent_id),
+        "role": "parent",
+        }
+
+    app.dependency_overrides[get_db] = provide_db
+    app.dependency_overrides[get_current_parent] = provide_parent
+    return APIClient(app), llm_calls
+
+
+def candidates_for(record: dict) -> dict[str, object]:
+    candidates = copy.deepcopy(record["expected"].get("candidate_fields", {}))
+    case_id = record["id"]
+    # Deliberately adversarial model output verifies the backend rejects a
+    # plausible invented/ambiguous candidate even when the expected extractor
+    # output is empty or marked ambiguous.
+    adversarial = {
+        "PC012": {"date_of_birth": "2021-01-01"},
+        "PC013": {"date_of_birth": "2015-03-01"},
+        "PC022": {"gender": "Female"},
+        "PC027": {"grade_applying_for": "Grade 5"},
+        "PC029": {"grade_applying_for": "Grade 10"},
+        "PC038": {"emergency_contact_name": "Mother"},
+        "PC045": {"date_of_birth": "2015-03-16"},
+        "PC053": {"date_of_birth": "2015-03-15"},
+    }
+    candidates.update(adversarial.get(case_id, {}))
+    if case_id == "PC045":
+        candidates["date_of_birth"] = "2015-03-16"
+    return candidates
+
+
+def assert_case_persistence(record: dict, before: dict, after: dict) -> None:
+    expected = record["expected"]
+    candidates = expected.get("candidate_fields", {})
+    persistence = expected.get("persistence", {})
+    for field, candidate in candidates.items():
+        if candidate is None or not isinstance(candidate, str) or candidate.startswith(("conflicting_", "ambiguous_")):
+            continue
+        policy = persistence.get(field, persistence.get("all", ""))
+        if any(marker in policy for marker in ("do_not_save", "must_not_save", "retain_previous", "do_not_guess")):
+            assert after.get(field) == before.get(field), (record["id"], field, after.get(field))
+        elif "save" in policy:
+            assert after.get(field) == candidate, (record["id"], field, candidate, after.get(field))
+        elif policy and any(word in policy for word in ("reject", "ambiguous", "incomplete", "conflict", "do_not")):
+            assert after.get(field) == before.get(field), (record["id"], field, after.get(field))
+    for field, previous in before.items():
+        if field not in candidates:
+            assert after.get(field) == previous, (record["id"], field, previous, after.get(field))
+    for field, value in after.items():
+        assert chatbot_service._validate_field(field, str(value)) is not None, (record["id"], field, value)
+    # Any adversarial candidate for a case with no expected candidate must not
+    # appear in persisted state.
+    if record["id"] == "PC012" or record["id"] == "PC013":
+        assert "date_of_birth" not in after
+    if record["id"] == "PC022":
+        assert "gender" not in after
+    if record["id"] in {"PC027", "PC029"}:
+        assert "grade_applying_for" not in after
+    if record["id"] == "PC038":
+        assert "emergency_contact_name" not in after
+    if record["id"] == "PC045":
+        assert "date_of_birth" not in after
+    if record["id"] == "PC053":
+        assert "date_of_birth" not in after
+
+
+def assert_case_action(record: dict, payload: dict, session: ChatSession, llm_calls: list) -> None:
+    action = record["expected"]["next_action"]
+    response = payload["message"].lower()
+    if action in {"ask_next_missing_required_field", "ask_first_missing_required_field"}:
+        assert session.current_topic == record["input"].get("current_topic", "student_details"), record["id"]
+        required = [field for field in TOPIC_FIELDS.get(session.current_topic, []) if field in REQUIRED_FIELDS]
+        missing = [field for field in required if not payload["application_data"].get(field)]
+        if missing:
+            labels = {
+                "student_full_name": ("full name", "student name"),
+                "date_of_birth": ("date of birth", "dob"),
+                "gender": ("gender",),
+                "grade_applying_for": ("grade", "class"),
+                "emergency_contact_name": ("emergency contact", "contact name"),
+                "emergency_contact_phone": ("phone",),
+            }
+            assert any(label in response for label in labels[missing[0]]), (record["id"], missing[0], payload["message"])
+    elif action in {"ask_clarification", "ask_clarification_if_ambiguous"}:
+        clarification_terms = {
+            "PC003": ("student", "name"),
+            "PC012": ("full date of birth", "exact day"),
+            "PC013": ("day, month", "full date of birth", "exact day"),
+            "PC022": ("select", "gender"),
+            "PC027": ("exact grade", "grade or class number"),
+            "PC029": ("confirm", "exact grade"),
+            "PC045": ("confirm", "which exact date"),
+            "PC053": ("which", "clarify", "what detail"),
+        }
+        terms = clarification_terms.get(record["id"], ("not sure", "which", "confirm", "what should", "spell out", "more than one date order"))
+        assert any(all(term in response for term in phrase.split("|")) for phrase in terms), (record["id"], payload["message"])
+    elif action == "ask_correction":
+        assert any(phrase in response for phrase in ("please", "valid", "provide", "recognized", "does not exist", "i won’t guess")), (record["id"], payload["message"])
+    elif action == "ask_for_required_contact_details":
+        assert "name" in response or "contact" in response
+    elif action == "continue_current_topic":
+        assert session.current_topic == record["input"]["current_topic"]
+        assert "previous_school_name" in payload["application_data"]
+        assert payload["application_data"].get("previous_board") == record["input"]["application_data"]["previous_board"]
+    elif action == "continue_from_current_missing_field":
+        assert "student_full_name" not in payload["application_data"]
+        assert "name" in response
+        assert "don’t have" in response or "do not have" in response
+    elif action == "ask_user_to_enter_message":
+        assert any(phrase in response for phrase in ("please enter", "message"))
+        assert llm_calls == []
+
+
+def assert_dataset_response_criteria(record: dict, payload: dict) -> None:
+    """Assert case-specific user-visible criteria without generic-word matches."""
+    case_id = record["id"]
+    response = payload["message"].lower().replace("’", "'").replace("‘", "'")
+    required_phrases = {
+        "PC001": [("arjun kumar",)],
+        "PC003": [("confirm", "student", "name")],
+        "PC005": [("2015-03-15",)],
+        "PC007": [("does not exist", "valid date")],
+        "PC008": [("2015 was not a leap year", "correct date")],
+        "PC009": [("valid date",)],
+        "PC010": [("in the future", "valid past date")],
+        "PC011": [("4 may 2015", "5 april 2015")],
+        "PC012": [("date of birth", "exact day", "month", "year")],
+        "PC013": [("day", "month", "year")],
+        "PC019": [("male", "female", "other")],
+        "PC020": [("male", "female", "other")],
+        "PC022": [("select one supported option", "male", "female", "other")],
+        "PC026": [("valid options", "nursery", "grade 1–12")],
+        "PC027": [("exact grade",)],
+        "PC029": [("exact grade",)],
+        "PC038": [("emergency contact person's name",)],
+        "PC043": [("does not exist", "valid date")],
+        "PC044": [("not a recognized gender", "male", "female", "other")],
+        "PC045": [("two different dates", "which exact date")],
+        "PC046": [("don't have", "student's name"), ("don't have", "name")],
+        "PC048": [("gender", "male", "female", "other")],
+        "PC051": [("date of birth",)],
+        "PC053": [("which", "detail"), ("what", "detail")],
+        "PC055": [("please enter", "message")],
+        "PC056": [("please enter", "message")],
+    }
+    # These criteria are demonstrated by exact validated-state and next-action
+    # assertions (rather than requiring every accepted value to be repeated in
+    # the conversational response).
+    state_and_action_criteria = {
+        "PC002", "PC006", "PC016", "PC018", "PC023", "PC024",
+            "PC025", "PC028", "PC030", "PC035", "PC042", "PC047", "PC050",
+    }
+    covered = set(required_phrases) | state_and_action_criteria
+    assert covered == {item["id"] for item in SAFE_CASES}
+    for phrase_group in required_phrases.get(case_id, []):
+        assert all(phrase in response for phrase in phrase_group), (case_id, phrase_group, payload["message"])
+
+
+@pytest.mark.parametrize("record", SAFE_CASES, ids=lambda record: record["id"])
+def test_every_confirmed_dataset_case_checks_api_state_response_and_action(record, monkeypatch):
+    session = ChatSession(record)
+    db = ChatDB(session)
+    candidates = candidates_for(record)
+    client, llm_calls = make_api(db, monkeypatch, candidates)
+    original_data = copy.deepcopy(session.application_data)
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": record["input"].get("user_message", "")},
+    )
+
+    if record["id"] in {"PC055", "PC056"}:
+        assert response.status_code == 200, response.text
+        assert session.application_data == original_data
+        assert_case_action(record, response.json(), session, llm_calls)
+        assert_dataset_response_criteria(record, response.json())
+        return
+
+    assert response.status_code == 200, (record["id"], response.text)
+    payload = response.json()
+    assert_case_persistence(record, original_data, payload["application_data"])
+    assert_case_action(record, payload, session, llm_calls)
+    assert_dataset_response_criteria(record, payload)
+
+    if record["id"] == "PC006":
+        assert "2016-02-29" in payload["application_data"]["date_of_birth"]
+    if record["id"] == "PC043":
+        assert session.application_data["date_of_birth"] == "2015-03-15"
+    if record["id"] == "PC044":
+        assert session.application_data["gender"] == "Male"
+    if record["id"] == "PC046":
+        assert "student_full_name" not in payload["application_data"]
+    if record["id"] in {"PC047", "PC051"}:
+        assert session.current_topic == "student_details"
+        assert session.status == "active"
+    if record["id"] == "PC047":
+        assert original_data == {}
+        assert payload["application_data"] == {}
+    if record["id"] == "PC048":
+        assert "mixed" not in str(payload["application_data"].get("gender", ""))
+
+
+def test_chatbot_api_rejects_oversized_message_without_calling_model(monkeypatch):
+    session = ChatSession({"input": {"current_topic": "student_details", "application_data": {}, "conversation_history": []}})
+    db = ChatDB(session)
+    client, llm_calls = make_api(db, monkeypatch, {})
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "x" * 2001},
+    )
+    assert response.status_code == 422
+    assert llm_calls == []
+    assert session.application_data == {}
+
+
+def test_chatbot_api_emits_one_missing_required_trace_per_response(monkeypatch):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {},
+            "conversation_history": [],
+        }
+    })
+    client, _llm_calls = make_api(ChatDB(session), monkeypatch, {})
+    traced_checks = []
+    original_check = chatbot_service.trace_required_fields
+
+    def record_check(check, application_data, required):
+        traced_checks.append(set(required))
+        return original_check(check, application_data, required)
+
+    monkeypatch.setattr(chatbot_service, "trace_required_fields", record_check)
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "Hello"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(traced_checks) == 1
+    assert traced_checks[0] == {"student_full_name", "date_of_birth", "gender"}
+    assert "name" in response.json()["message"].lower()
+
+
+def test_chatbot_api_blocks_skip_and_premature_submission(monkeypatch):
+    session = ChatSession({"input": {"current_topic": "student_details", "application_data": {"student_full_name": "Arjun"}, "conversation_history": []}})
+    db = ChatDB(session)
+    client, llm_calls = make_api(db, monkeypatch, {})
+
+    skip_response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "__continue_to_schools__"},
+    )
+    assert skip_response.status_code == 200
+    assert session.current_topic == "student_details"
+    assert session.status == "active"
+    assert "date of birth" in skip_response.json()["message"].lower()
+    assert llm_calls == []
+
+    submit_response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "__application_submitted__"},
+    )
+    assert submit_response.status_code == 200
+    assert session.status == "active"
+    assert "can’t mark" in submit_response.json()["message"].lower()
+    assert llm_calls == []
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_date"),
+    [
+        ("My son is five years old.", None),
+        ("My son is five years old. DOB is 15 March 2020.", "2020-03-15"),
+    ],
+)
+def test_chatbot_api_rejects_age_inference_but_accepts_explicit_complete_dob(
+    message, expected_date, monkeypatch
+):
+    session = ChatSession({"input": {"current_topic": "student_details", "application_data": {}, "conversation_history": []}})
+    client, _llm_calls = make_api(
+        ChatDB(session), monkeypatch, {"date_of_birth": "2020-03-15"}
+    )
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": message},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    if expected_date is None:
+        assert "date_of_birth" not in payload["application_data"]
+        assert "exact day" in payload["message"].lower()
+    else:
+        assert payload["application_data"]["date_of_birth"] == expected_date
+
+
+def test_skip_does_not_advance_when_required_stored_value_is_invalid(monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "student_details",
+        "application_data": {
+            "student_full_name": "Arjun",
+            "date_of_birth": "2015-02-31",
+            "gender": "Male",
+        },
+        "conversation_history": [],
+    }})
+    client, _llm_calls = make_api(ChatDB(session), monkeypatch, {})
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "skip"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert session.current_topic == "student_details"
+    assert "date_of_birth" not in payload["application_data"]
+    assert "date of birth" in payload["message"].lower()
+
+
+def test_review_fallback_rejects_relationship_as_contact_name_and_preserves_valid_value(monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "review",
+        "application_data": {"emergency_contact_name": "Meera Kumar"},
+        "conversation_history": [],
+    }})
+    client, _llm_calls = make_api(ChatDB(session), monkeypatch, {})
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={
+            "session_id": str(session.id),
+            "message": "Change emergency contact name to Mother.",
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["application_data"]["emergency_contact_name"] == "Meera Kumar"
+    assert "person's name" in payload["message"].lower()
+
+
+def test_review_fallback_applies_contextual_ambiguity_rule_and_preserves_valid_name(monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "review",
+        "application_data": {"student_full_name": "Arjun Kumar"},
+        "conversation_history": [],
+    }})
+    client, _llm_calls = make_api(ChatDB(session), monkeypatch, {})
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={
+            "session_id": str(session.id),
+            "message": "Change student name to Ananya and my daughter Mira too.",
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["application_data"]["student_full_name"] == "Arjun Kumar"
+    assert "not sure which child or name" in payload["message"].lower()
+    assert "confirm the student’s full name" in payload["message"].lower()
+
+
+def test_parent_chatbot_name_bare_answer_then_correction_updates_student_and_asks_dob(monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "student_details",
+        "application_data": {},
+        "conversation_history": [{
+            "role": "assistant",
+            "content": "What is your child's full name?",
+        }],
+    }})
+    db = ChatDB(session)
+    responses = iter([
+        {"message": "Thanks. What is the date of birth?", "extracted_fields": {"student_full_name": "Aarav"}, "topic_complete": False},
+        {"message": "Updated.", "extracted_fields": {"student_full_name": "Aarav Sharma"}, "topic_complete": False},
+    ])
+
+    async def fake_llm(_messages):
+        return next(responses)
+
+    client, _ = make_api(db, monkeypatch, {})
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_llm)
+    first = client.post("/api/v1/chatbot/respond", json={
+        "session_id": str(session.id), "message": "aarav",
+    })
+    assert first.status_code == 200, first.text
+    assert first.json()["application_data"]["student_full_name"] == "Aarav"
+
+    corrected = client.post("/api/v1/chatbot/respond", json={
+        "session_id": str(session.id), "message": "its aarav sharma",
+    })
+    assert corrected.status_code == 200, corrected.text
+    payload = corrected.json()
+    assert payload["application_data"]["student_full_name"] == "Aarav Sharma"
+    assert "date_of_birth" not in payload["application_data"]
+    assert "gender" not in payload["application_data"]
+    assert "date of birth" in payload["message"].lower()
+    assert "student name" not in payload["message"].lower()
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [(f"Grade {n}", f"Grade {n}") for n in range(1, 13)]
+    + [("Nursery", "Nursery"), ("LKG", "LKG"), ("UKG", "UKG")]
+    + [("Class 1", "Grade 1"), ("std. 10", "Grade 10"), ("standard 12", "Grade 12")],
+)
+def test_academic_fallback_extracts_each_supported_grade_without_substring_confusion(message, expected):
+    result = chatbot_service._extract_academic_fallback([
+        {"role": "system", "content": "CURRENT TOPIC: academic_history"},
+        {"role": "user", "content": message},
+    ])
+    assert result["extracted_fields"]["grade_applying_for"] == expected
+
+
+def _additional_fallback(message: str, question: str) -> dict:
+    return chatbot_service._extract_additional_fallback([
+        {"role": "system", "content": "CURRENT TOPIC: additional_info\nAlready have: []"},
+        {"role": "assistant", "content": question},
+        {"role": "user", "content": message},
+    ])
+
+
+@pytest.mark.parametrize(
+    ("message", "question", "expected"),
+    [
+        ("No", "Does your child have any medical conditions?", {"medical_conditions": "No"}),
+        ("No", "Does your child have any special needs?", {"special_needs": "No"}),
+        ("No medical conditions and no special needs.", "Please tell me about medical conditions and special needs.", {"medical_conditions": "No", "special_needs": "No"}),
+        ("Asthma", "Does your child have any medical conditions?", {"medical_conditions": "Asthma"}),
+        ("Needs wheelchair access", "Does your child have any special needs?", {"special_needs": "Needs wheelchair access"}),
+    ],
+)
+def test_additional_fallback_updates_only_explicit_or_contextual_field(message, question, expected):
+    result = _additional_fallback(message, question)
+    assert result["extracted_fields"] == expected
+
+
+def test_ambiguous_no_does_not_clear_or_fill_either_optional_field():
+    result = _additional_fallback("No", "Are there any health or learning support details to note?")
+    assert result["extracted_fields"] == {}
+    current = {"medical_conditions": "Asthma", "special_needs": "Learning support"}
+    merged, rejected = chatbot_service.merge_validated_fields(
+        current, result["extracted_fields"], raw_input="No",
+    )
+    assert merged == current
+    assert rejected == {}
+
+
+@pytest.mark.parametrize("reply", ["No", "none", "nope"])
+def test_exact_no_none_nope_updates_only_targeted_optional_and_asks_special_needs(reply, monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "additional_info",
+        "application_data": {
+            "student_full_name": "Aarav Test",
+            "date_of_birth": "2016-05-10",
+            "gender": "Male",
+            "grade_applying_for": "Grade 5",
+            "emergency_contact_name": "Meera Test",
+            "emergency_contact_phone": "+919876543210",
+        },
+        "conversation_history": [{
+            "role": "assistant",
+            "content": "Got the academic details! Now — does your child have any medical conditions? (say 'none' if not)?",
+        }],
+    }})
+    client, llm_calls = make_api(ChatDB(session), monkeypatch, {})
+
+    first = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": reply},
+    )
+    assert first.status_code == 200, first.text
+    payload = first.json()
+    assert session.current_topic == "additional_info"
+    assert payload["application_data"]["medical_conditions"] == "None"
+    assert "special_needs" not in payload["application_data"]
+    assert "special needs" in payload["message"].lower()
+    assert llm_calls == []
+
+    second = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": reply},
+    )
+    assert second.status_code == 200, second.text
+    second_payload = second.json()
+    assert second_payload["application_data"]["medical_conditions"] == "None"
+    assert second_payload["application_data"]["special_needs"] == "None"
+    assert session.current_topic == "review"
+    assert llm_calls == []
+
+
+def test_ambiguous_optional_question_no_does_not_skip_all_optionals(monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "additional_info",
+        "application_data": {
+            "emergency_contact_name": "Meera Test",
+            "emergency_contact_phone": "+919876543210",
+        },
+        "conversation_history": [{
+            "role": "assistant",
+            "content": "Does your child have any medical conditions or special needs?",
+        }],
+    }})
+    client, llm_calls = make_api(ChatDB(session), monkeypatch, {})
+
+    response = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "No"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert session.current_topic == "additional_info"
+    assert "medical_conditions" not in payload["application_data"]
+    assert "special_needs" not in payload["application_data"]
+    assert "medical conditions" in payload["message"].lower()
+    assert llm_calls == []
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("It's Aarav Sharma", "Aarav Sharma"),
+        ("Its Aarav Sharma", "Aarav Sharma"),
+        ("My child's name is Aarav Sharma", "Aarav Sharma"),
+        ("My name is Priya Sharma", None),
+    ],
+)
+def test_student_name_fallback_supports_child_phrases_and_rejects_parent_intro(message, expected):
+    result = chatbot_service._extract_student_details_fallback([
+        {"role": "system", "content": "CURRENT TOPIC: student_details\nAlready have: []"},
+        {"role": "user", "content": message},
+    ])
+    assert result["extracted_fields"].get("student_full_name") == expected
+
+
+class FakeScalars:
+    def __init__(self, values=()):
+        self.values = list(values)
+
+    def all(self):
+        return self.values
+
+
+class FakeResult:
+    def __init__(self, value=None):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+
+class ApplicationDB:
+    def __init__(self, application=None):
+        self.application = application
+        self.parent_id = application.parent_id if application is not None else uuid4()
+        self.school = School(id=uuid4(), name="Test School", status="active", contact_email="school@example.test")
+        self.added = []
+        self.execute_count = 0
+        self.flush_count = 0
+
+    async def get(self, model, _id):
+        return self.school if model is School else None
+
+    async def scalar(self, _statement):
+        return self.application
+
+    async def scalars(self, _statement):
+        return FakeScalars()
+
+    async def execute(self, _statement):
+        self.execute_count += 1
+        return FakeResult(self.application)
+
+    def add(self, item):
+        if isinstance(item, Application) and item.id is None:
+            item.id = uuid4()
+            self.application = item
+        if isinstance(item, ApplicationSchool) and item.id is None:
+            item.id = uuid4()
+        self.added.append(item)
+
+    async def flush(self):
+        self.flush_count += 1
+
+
+def application_api(db, monkeypatch):
+    app = FastAPI()
+    app.include_router(applications_router.router, prefix="/api/v1")
+    app.include_router(multi_submit_router.router, prefix="/api/v1")
+    app.add_exception_handler(AppError, app_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    async def provide_db():
+        return db
+
+    async def provide_parent():
+        return {"sub": str(db.parent_id), "role": "parent"}
+
+    app.dependency_overrides[get_db] = provide_db
+    app.dependency_overrides[get_current_parent] = provide_parent
+    async def complete_profile(_self, _parent_id):
+        return None
+    monkeypatch.setattr(application_service.ProfileService, "ensure_profile_complete", complete_profile)
+    return APIClient(app)
+
+
+def test_chatbot_application_create_and_submit_reject_invalid_values_before_persistence(monkeypatch):
+    db = ApplicationDB()
+    client = application_api(db, monkeypatch)
+    payload = {
+        "school_id": str(db.school.id),
+        "method": "chatbot",
+        "form_data": {
+            "student_full_name": "Arjun Kumar",
+            "date_of_birth": "2015-03-15",
+            "gender": "mixed",
+            "grade_applying_for": "Grade 5",
+        },
+    }
+    created = client.post("/api/v1/applications", json=payload)
+    assert created.status_code == 422
+    assert db.added == []
+
+    invalid_app = Application(
+        id=uuid4(), parent_id=uuid4(), method=ApplicationMethod.AGENTIC.value,
+        status="draft", form_data={"student_full_name": "Arjun", "date_of_birth": "2015-02-31", "gender": "Male", "grade_applying_for": "Grade 5"},
+    )
+    submit_db = ApplicationDB(application=invalid_app)
+    submit_client = application_api(submit_db, monkeypatch)
+    submitted = submit_client.put(f"/api/v1/applications/{invalid_app.id}/submit")
+    assert submitted.status_code == 422
+    assert invalid_app.status == "draft"
+    assert invalid_app.form_data["date_of_birth"] == "2015-02-31"
+
+    multi_db = ApplicationDB(application=invalid_app)
+    multi_client = application_api(multi_db, monkeypatch)
+    multi_response = multi_client.post(
+        "/api/v1/applications/submit-multi",
+        json={"application_id": str(invalid_app.id), "school_ids": [str(uuid4())]},
+    )
+    assert multi_response.status_code == 422
+    assert invalid_app.status == "draft"
+    assert multi_db.execute_count == 1
+
+
+def test_non_chatbot_application_create_keeps_existing_path_unchanged(monkeypatch):
+    db = ApplicationDB()
+    client = application_api(db, monkeypatch)
+    response = client.post(
+        "/api/v1/applications",
+        json={
+            "school_id": str(db.school.id),
+            "method": "school_first",
+            "form_data": {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+                "gender": "Female",
+                "grade_applying_for": "Grade 5",
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["method"] == "school_first"
+    assert response.json()["form_data"]["gender"] == "Female"
+    assert len(db.added) == 2
+
+
+def test_agentic_application_update_rejects_invalid_correction_and_preserves_form(monkeypatch):
+    existing_form = {
+        "student_full_name": "Arjun Kumar",
+        "date_of_birth": "2015-03-15",
+        "gender": "Male",
+        "grade_applying_for": "Grade 5",
+    }
+    application = Application(
+        id=uuid4(), parent_id=uuid4(), method=ApplicationMethod.AGENTIC.value,
+        status="draft", form_data=copy.deepcopy(existing_form),
+    )
+    application.application_schools = []
+    application.documents = []
+    db = ApplicationDB(application)
+    client = application_api(db, monkeypatch)
+    rejected = client.put(
+        f"/api/v1/applications/{application.id}",
+        json={"form_data": {"gender": "mixed"}},
+    )
+    assert rejected.status_code == 422
+    assert application.form_data == existing_form
+    assert db.flush_count == 0
+
+    accepted = client.put(
+        f"/api/v1/applications/{application.id}",
+        json={"form_data": {"gender": "Female"}},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert application.form_data["gender"] == "Female"
+    assert application.form_data["student_full_name"] == "Arjun Kumar"
+    assert db.flush_count == 1
+
+
+def test_non_chatbot_application_update_keeps_existing_unvalidated_path(monkeypatch):
+    existing_form = {
+        "student_full_name": "Arjun Kumar",
+        "date_of_birth": "2015-03-15",
+        "gender": "Male",
+        "grade_applying_for": "Grade 5",
+    }
+    application = Application(
+        id=uuid4(), parent_id=uuid4(), method=ApplicationMethod.SCHOOL_FIRST.value,
+        status="draft", form_data=copy.deepcopy(existing_form),
+    )
+    application.application_schools = []
+    application.documents = []
+    db = ApplicationDB(application)
+    client = application_api(db, monkeypatch)
+    response = client.put(
+        f"/api/v1/applications/{application.id}",
+        json={"form_data": {"gender": "mixed"}},
+    )
+    assert response.status_code == 200, response.text
+    assert application.form_data["gender"] == "mixed"
+    assert application.form_data["student_full_name"] == "Arjun Kumar"
+    assert db.flush_count == 1
+
+
+@pytest.mark.parametrize("topic", ["review", "schools", "documents"])
+def test_select_child_outside_topic_fields_does_not_raise_unbound_error(topic, monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": topic,
+        "application_data": {
+            "_children": [{
+                "id": "child-1",
+                "name": "Aarav Test",
+                "dob": "2016-05-10",
+                "gender": "Male",
+                "nationality": "Indian",
+            }],
+        },
+        "conversation_history": [],
+    }})
+    client, _ = make_api(ChatDB(session), monkeypatch, {})
+    response = client.post(
+        "/api/v1/chatbot/select-child",
+        json={"session_id": str(session.id), "child_id": "child-1"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["current_topic"] == topic
+    assert payload["application_data"]["student_full_name"] == "Aarav Test"
+    assert payload["application_data"]["date_of_birth"] == "2016-05-10"
+
+
+def test_select_child_uses_validated_optional_state_before_advancing(monkeypatch):
+    session = ChatSession({"input": {
+        "current_topic": "student_details",
+        "application_data": {
+            "nationality": "   ",
+            "_children": [{
+                "id": "child-1",
+                "name": "Aarav Test",
+                "dob": "2016-05-10",
+                "gender": "Male",
+                "nationality": "",
+            }],
+        },
+        "conversation_history": [],
+    }})
+    client, _ = make_api(ChatDB(session), monkeypatch, {})
+    response = client.post(
+        "/api/v1/chatbot/select-child",
+        json={"session_id": str(session.id), "child_id": "child-1"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["current_topic"] == "student_details"
+    assert "nationality" not in payload["application_data"]
+    assert "nationality" in payload["message"].lower()
+
+
+class ChatSubmissionDB(ChatDB):
+    def __init__(self, session: ChatSession, applications=()):
+        super().__init__(session)
+        self.applications = list(applications)
+
+    async def scalars(self, _statement):
+        return FakeScalars([
+            app for app in self.applications
+            if app.parent_id == self.session.parent_id
+            and app.method == ApplicationMethod.AGENTIC.value
+            and app.status == "submitted"
+        ])
+
+
+def test_application_submitted_command_requires_verified_submitted_application(monkeypatch):
+    school_id = uuid4()
+    session = ChatSession({"input": {
+        "current_topic": "documents",
+        "application_data": {
+            "student_full_name": "Aarav Test",
+            "date_of_birth": "2016-05-10",
+            "gender": "Male",
+            "grade_applying_for": "Grade 5",
+            "emergency_contact_name": "Priya Test",
+            "emergency_contact_phone": "+919876543210",
+            "_selected_school_ids": [str(school_id)],
+        },
+        "conversation_history": [],
+    }})
+
+    # No submitted Application yet -> must NOT mark session submitted.
+    db = ChatSubmissionDB(session, applications=[])
+    client, _ = make_api(db, monkeypatch, {})
+    unverified = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "__application_submitted__"},
+    )
+    assert unverified.status_code == 200, unverified.text
+    assert unverified.json()["status"] == "active"
+    assert session.status == "active"
+
+    # Submitted Application missing required photo -> still must NOT mark submitted.
+    incomplete_app = Application(
+        id=uuid4(),
+        parent_id=session.parent_id,
+        method=ApplicationMethod.AGENTIC.value,
+        status="submitted",
+        form_data={"student_full_name": "Aarav Test"},
+    )
+    incomplete_app.application_schools = [
+        ApplicationSchool(application_id=incomplete_app.id, school_id=school_id, status="pending")
+    ]
+    incomplete_app.documents = [
+        ApplicationDocument(application_id=incomplete_app.id, category="birth_cert")
+    ]
+    db.applications = [incomplete_app]
+    missing_doc = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "__application_submitted__"},
+    )
+    assert missing_doc.status_code == 200, missing_doc.text
+    assert missing_doc.json()["status"] == "active"
+    assert session.status == "active"
+
+    # Verified submitted Application with selected school and required docs -> marks submitted.
+    verified_app = Application(
+        id=uuid4(),
+        parent_id=session.parent_id,
+        method=ApplicationMethod.AGENTIC.value,
+        status="submitted",
+        form_data={"student_full_name": "Aarav Test"},
+    )
+    verified_app.application_schools = [
+        ApplicationSchool(application_id=verified_app.id, school_id=school_id, status="pending")
+    ]
+    verified_app.documents = [
+        ApplicationDocument(application_id=verified_app.id, category="birth_cert"),
+        ApplicationDocument(application_id=verified_app.id, category="photo"),
+    ]
+    db.applications = [verified_app]
+    verified = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "__application_submitted__"},
+    )
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["status"] == "submitted"
+    assert session.status == "submitted"
+
+
+class MultiSubmitDB:
+    def __init__(self, application, schools, docs, existing_links, staff_by_school):
+        self.application = application
+        self.parent_id = application.parent_id
+        self.schools = list(schools)
+        self.docs = list(docs)
+        self.links = list(existing_links)
+        self.staff_by_school = staff_by_school
+        self.flush_count = 0
+
+    async def scalars(self, _statement):
+        return FakeScalars(self.docs)
+
+    async def execute(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is Application:
+            return FakeResult(self.application)
+        if entity is School:
+            return SimpleNamespace(scalars=lambda: FakeScalars(self.schools))
+        if entity is ApplicationSchool:
+            return SimpleNamespace(scalars=lambda: FakeScalars(self.links))
+        if entity is SchoolStaff:
+            # Extract bound school_id from WHERE clause
+            school_id = next(iter(statement.compile().params.values()))
+            return SimpleNamespace(
+                scalars=lambda: FakeScalars(self.staff_by_school.get(school_id, []))
+            )
+        raise AssertionError(f"Unexpected execute entity: {entity}")
+
+    def add(self, item):
+        if isinstance(item, ApplicationSchool):
+            if item.id is None:
+                item.id = uuid4()
+            self.links.append(item)
+
+    async def flush(self):
+        self.flush_count += 1
+
+
+def test_multi_submit_uses_student_full_name_and_is_idempotent_on_repeat(monkeypatch):
+    parent_id = uuid4()
+    school_a = School(id=uuid4(), name="Alpha Academy", status="active", contact_email="a@example.test")
+    school_b = School(id=uuid4(), name="Beta Public School", status="active", contact_email="b@example.test")
+    app = Application(
+        id=uuid4(),
+        parent_id=parent_id,
+        method=ApplicationMethod.AGENTIC.value,
+        status="draft",
+        form_data={
+            "student_full_name": "Meera Nair",
+            "date_of_birth": "2016-04-12",
+            "gender": "Female",
+            "grade_applying_for": "Grade 4",
+            "emergency_contact_name": "Rohan Nair",
+            "emergency_contact_phone": "+919876543210",
+        },
+    )
+    docs = [
+        ApplicationDocument(application_id=app.id, category="birth_cert"),
+        ApplicationDocument(application_id=app.id, category="photo"),
+    ]
+    # Initial draft link for school_a (as created by ApplicationService.create) has submitted_at=None.
+    draft_link_a = ApplicationSchool(
+        id=uuid4(),
+        application_id=app.id,
+        school_id=school_a.id,
+        status="pending",
+        submitted_at=None,
+    )
+    staff_by_school = {
+        school_a.id: [SchoolStaff(school_id=school_a.id, email="staff-a@example.test")],
+        school_b.id: [SchoolStaff(school_id=school_b.id, email="staff-b@example.test")],
+    }
+    db = MultiSubmitDB(app, [school_a, school_b], docs, [draft_link_a], staff_by_school)
+    notifications = []
+
+    async def fake_notify(_db, *, template, recipient_email, variables):
+        notifications.append((recipient_email, template, variables))
+
+    monkeypatch.setattr(multi_submit_service, "notify", fake_notify)
+    client = application_api(db, monkeypatch)
+
+    first = client.post(
+        "/api/v1/applications/submit-multi",
+        json={"application_id": str(app.id), "school_ids": [str(school_a.id), str(school_b.id)]},
+    )
+    assert first.status_code == 200, first.text
+    assert app.status == "submitted"
+    assert draft_link_a.submitted_at is not None
+    assert len(notifications) == 2
+    assert {n[0] for n in notifications} == {"staff-a@example.test", "staff-b@example.test"}
+    assert all(n[1] == "app_received" for n in notifications)
+    assert all(n[2]["student_name"] == "Meera Nair" for n in notifications)
+    assert all(n[2]["grade"] == "Grade 4" for n in notifications)
+
+    # Repeat submit to the same schools must not send duplicate emails.
+    repeat = client.post(
+        "/api/v1/applications/submit-multi",
+        json={"application_id": str(app.id), "school_ids": [str(school_a.id), str(school_b.id)]},
+    )
+    assert repeat.status_code == 200, repeat.text
+    assert len(notifications) == 2
+
+
+def test_list_sessions_counts_submitted_schools_for_submitted_status(monkeypatch):
+    parent_id = uuid4()
+    session = ChatSession({
+        "input": {
+            "current_topic": "documents",
+            "application_data": {
+                "student_full_name": "Aarav Test",
+                "date_of_birth": "2016-05-10",
+                "gender": "Male",
+                "grade_applying_for": "Grade 3",
+                "emergency_contact_name": "Priya Test",
+                "emergency_contact_phone": "+919876543210",
+            },
+        }
+    })
+    session.parent_id = parent_id
+    session.status = "submitted"
+    submitted_app = Application(
+        id=uuid4(),
+        parent_id=parent_id,
+        method=ApplicationMethod.AGENTIC.value,
+        status="submitted",
+        form_data={"student_full_name": "Aarav Test"},
+    )
+
+    class ListSessionsDB:
+        def __init__(self):
+            self.session = session
+
+        async def scalars(self, statement):
+            entity = statement.column_descriptions[0].get("entity")
+            if entity is chatbot_service.ChatbotSession:
+                return FakeScalars([session])
+            if entity is Application:
+                return FakeScalars([submitted_app])
+            raise AssertionError(f"Unexpected scalars entity: {entity}")
+
+        async def scalar(self, _statement):
+            return 2
+
+    client, _ = make_api(ListSessionsDB(), monkeypatch)
+    response = client.get("/api/v1/chatbot/sessions")
+    assert response.status_code == 200, response.text
+    sessions = response.json()
+    assert len(sessions) == 1
+    assert sessions[0]["status"] == "submitted"
+    assert sessions[0]["submitted_school_count"] == 2
+
+
+def test_select_schools_rejects_invalid_and_inactive_school_ids_before_transition(monkeypatch):
+    active_school = School(id=uuid4(), name="Active Academy", status="active", required_documents=[])
+    inactive_school_id = uuid4()
+    session = ChatSession({
+        "input": {
+            "current_topic": "schools",
+            "application_data": {
+                "student_full_name": "Aarav Test",
+                "date_of_birth": "2016-05-10",
+                "gender": "Male",
+                "grade_applying_for": "Grade 3",
+                "emergency_contact_name": "Priya Test",
+                "emergency_contact_phone": "+919876543210",
+            },
+        }
+    })
+
+    class SchoolSelectDB(ChatDB):
+        async def scalars(self, statement):
+            entity = statement.column_descriptions[0].get("entity")
+            if entity is School:
+                params = statement.compile().params
+                requested_ids = []
+                for value in params.values():
+                    if isinstance(value, (list, tuple, set)):
+                        requested_ids.extend(value)
+                return FakeScalars(
+                    [active_school] if active_school.id in requested_ids else []
+                )
+            raise AssertionError(f"Unexpected scalars entity: {entity}")
+
+    db = SchoolSelectDB(session)
+    client, _ = make_api(db, monkeypatch)
+
+    bad_uuid = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "__select_schools__:not-a-uuid"},
+    )
+    assert bad_uuid.status_code == 200, bad_uuid.text
+    assert session.current_topic == "schools"
+    assert not session.application_data.get("_selected_school_ids")
+
+    inactive = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": f"__select_schools__:{inactive_school_id}"},
+    )
+    assert inactive.status_code == 200, inactive.text
+    assert session.current_topic == "schools"
+    assert not session.application_data.get("_selected_school_ids")
+
+    valid = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": f"__select_schools__:{active_school.id}"},
+    )
+    assert valid.status_code == 200, valid.text
+    assert session.current_topic == "documents"
+    assert session.application_data.get("_selected_school_ids") == [str(active_school.id)]
+
+
+

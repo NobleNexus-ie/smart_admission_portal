@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timezone
+import calendar
+from datetime import date, datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -17,6 +18,27 @@ from app.models.child import Child
 from app.models.parent import Parent
 from app.models.parent_profile import ParentProfile
 from app.models.school import School
+from app.services.chatbot_validation import (
+    date_of_birth_issue_from_message,
+    grade_input_issue_from_message,
+    has_conflicting_date_mentions,
+    merge_validated_fields,
+    required_fields_complete,
+    validate_field as _deterministic_validate_field,
+)
+from app.services.chatbot_observability import (
+    record_chatbot_execution,
+    run_parent_chatbot_request,
+    trace_candidate_extraction,
+    trace_execution_error,
+    trace_parent_chatbot_operation,
+    trace_persistence,
+    trace_provider_attempt,
+    trace_required_fields,
+    trace_rule_based_fallback,
+    trace_state_transition,
+    trace_validated_merge,
+)
 from app.utils.errors import AppError
 
 logger = logging.getLogger(__name__)
@@ -115,7 +137,7 @@ RULES:
 - IMPORTANT: Distinguish between the PARENT introducing themselves ("I am Samitha", "this is Ravi") and the CHILD's name. This form collects the CHILD's details, not the parent's. If the parent introduces themselves, greet them but still ask for the child's name.
 - If the parent CORRECTS a field (e.g., "actually his name is X", "no, the name is Y"), update extracted_fields with the new value and acknowledge the correction.
 - If the parent gives an approximate age (e.g., "he is around 5", "she's 7 years old"), do NOT convert that to a date_of_birth — ask for the exact date of birth instead.
-- NEVER accept a future date of birth or a date that makes the child less than 2 years old. If the date is invalid, do NOT put it in extracted_fields — tell the parent the date is invalid and ask them to correct it.
+- NEVER accept a future date of birth. Require an exact, unambiguous calendar date; do not turn an approximate age into a birth date.
 - NEVER skip optional fields silently. For optional fields (nationality, previous_school_name, previous_board, previous_marks, medical_conditions, special_needs), ask the parent explicitly. If they say "none" or "no", record "No" in extracted_fields to indicate the parent explicitly confirmed there is none.
 - NEVER ask for information already provided in the parent context below.
 
@@ -147,7 +169,7 @@ TOPIC_PROMPTS: dict[str, str] = {
         "If the parent corrects the name, use the corrected name in extracted_fields.\n"
         "If date_of_birth is given in any format, convert to YYYY-MM-DD.\n"
         "If only an age is given (e.g., 'he is 5'), do NOT guess a date — ask for the exact date of birth.\n"
-        "If gender can be inferred (e.g., 'my son' / 'his' → Male, 'my daughter' / 'her' → Female), extract it.\n"
+        "Do not infer gender from a name, relationship term, or pronoun. Extract gender only when the parent explicitly states it.\n"
         "For nationality, if not mentioned, ask once. If parent says nothing or 'Indian', set nationality to 'Indian'.\n"
     ),
     "academic_history": (
@@ -202,6 +224,17 @@ TOPIC_TRANSITIONS: dict[str, str] = {
 
 def _build_dynamic_transition(topic: str, app_data: dict) -> str:
     """Build a transition message that asks about only the FIRST missing field."""
+    if topic == "student_details":
+        if not app_data.get("student_full_name"):
+            return "What is your child's full name?"
+        if not app_data.get("date_of_birth"):
+            return "What is your child's exact date of birth? Please include the day, month, and year."
+        if not app_data.get("gender"):
+            return "What is your child's gender? Please say Male, Female, or Other."
+        if not app_data.get("nationality"):
+            return "What is your child's nationality? You can say 'skip' if you prefer not to provide it."
+        return "I have the student details. Let's continue."
+
     if topic == "academic_history":
         first_missing = None
         if not app_data.get("grade_applying_for"):
@@ -352,21 +385,105 @@ def _build_messages(
 # ---------------------------------------------------------------------------
 
 async def _call_llm(messages: list[dict[str, str]]) -> dict[str, Any]:
-    if not settings.OPENAI_API_KEY and not settings.GOOGLE_API_KEY:
-        return _fallback_response(messages)
+    # OpenAI is the primary stage even when its credential is missing. In that
+    # case model construction reports a configuration failure before Gemini is
+    # attempted, preserving the required ordering without mutating settings.
+    providers = [("openai", settings.LLM_MODEL)]
+    if settings.GOOGLE_API_KEY:
+        providers.append(("google", settings.LLM_FALLBACK_MODEL))
 
+    failures = []
+    for index, (provider, model) in enumerate(providers):
+        try:
+            result = await trace_provider_attempt(
+                provider,
+                model,
+                lambda prompt, selected=provider: _call_langchain(prompt, selected),
+                messages,
+            )
+        except Exception as exc:
+            category = _provider_failure_category(exc)
+            next_stage = "gemini_attempt" if provider == "openai" and len(providers) > index + 1 else "rule_based_fallback"
+            fallback_reason = f"{provider}_failed_try_{next_stage}"
+            logger.warning("%s chatbot provider failed (%s)", provider, category)
+            failures.append({"provider": provider, "category": category})
+            trace_execution_error(
+                category,
+                provider=provider,
+                model=model,
+                fallback_reason=fallback_reason,
+            )
+            continue
+
+        record_chatbot_execution(
+            final_provider=provider,
+            execution_status="success",
+            provider_failures=failures,
+            fallback_depth=len(failures),
+        )
+        return result
+
+    last_failure = failures[-1] if failures else {}
+    record_chatbot_execution(
+        final_provider="fallback",
+        execution_status="success",
+        provider_failures=failures,
+        fallback_depth=len(failures),
+        fallback_reason="all_ai_providers_failed" if failures else "no_provider_configured",
+    )
+    return await trace_rule_based_fallback(
+        _fallback_response,
+        messages,
+        reason="all_ai_providers_failed" if failures else "no_provider_configured",
+        failure_category=last_failure.get("category"),
+        failed_provider=last_failure.get("provider"),
+        failed_model=next((model for provider, model in providers if provider == last_failure.get("provider")), None),
+    )
+
+
+class ProviderConfigurationError(RuntimeError):
+    """A configured fallback provider is missing the required credential."""
+
+
+def _provider_failure_category(exc: Exception) -> str:
+    """Map provider exceptions to a small, safe diagnostic vocabulary."""
+    class_names = {cls.__name__.casefold() for cls in type(exc).__mro__}
+    status_code = getattr(exc, "status_code", None)
     try:
-        return await _call_langchain(messages)
-    except Exception as exc:
-        logger.warning("LangChain call failed: %s", exc)
-        return _fallback_response(messages)
+        from openai import APIConnectionError as OpenAIAPIConnectionError
+    except ImportError:
+        OpenAIAPIConnectionError = ()
+    try:
+        from google.api_core.exceptions import ResourceExhausted, ServiceUnavailable
+    except ImportError:
+        ResourceExhausted = ServiceUnavailable = ()
+
+    if any("providerconfiguration" in name for name in class_names):
+        return "configuration"
+    if isinstance(exc, TimeoutError) or any("timeout" in name for name in class_names):
+        return "timeout"
+    if status_code in {401, 403} or any(
+        marker in name for name in class_names
+        for marker in ("authentication", "unauthorized", "permissiondenied", "forbidden")
+    ):
+        return "authentication"
+    if (status_code == 429 or any("ratelimit" in name for name in class_names)
+            or (ResourceExhausted and isinstance(exc, ResourceExhausted))):
+        return "rate_limit"
+    if ((OpenAIAPIConnectionError and isinstance(exc, OpenAIAPIConnectionError))
+            or (ServiceUnavailable and isinstance(exc, ServiceUnavailable))):
+        return "network"
+    if any(marker in name for name in class_names
+           for marker in ("validationerror", "outputparser", "jsondecode", "malformed", "invalidresponse")):
+        return "malformed_response"
+    return "unexpected"
 
 
-async def _call_langchain(messages: list[dict[str, str]]) -> dict[str, Any]:
-    """Use LangChain with structured output for field extraction."""
+async def _call_langchain(messages: list[dict[str, str]], provider: str | None = None) -> dict[str, Any]:
+    """Use the explicitly selected LangChain provider for one extraction attempt."""
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-    llm = _get_langchain_llm()
+    llm = _get_langchain_llm(provider)
 
     structured_llm = llm.with_structured_output(ChatbotExtraction, method="function_calling")
 
@@ -388,9 +505,12 @@ async def _call_langchain(messages: list[dict[str, str]]) -> dict[str, Any]:
     }
 
 
-def _get_langchain_llm():
-    """Create the appropriate LangChain chat model based on available API keys."""
-    if settings.OPENAI_API_KEY:
+def _get_langchain_llm(provider: str | None = None):
+    """Create the requested provider model, defaulting to configured priority."""
+    selected = provider or ("openai" if settings.OPENAI_API_KEY else "google")
+    if selected == "openai":
+        if not settings.OPENAI_API_KEY:
+            raise ProviderConfigurationError("OpenAI API key is not configured")
         from langchain_openai import ChatOpenAI
         return ChatOpenAI(
             model=settings.LLM_MODEL,
@@ -398,19 +518,23 @@ def _get_langchain_llm():
             temperature=0.3,
             max_tokens=500,
             request_timeout=settings.LLM_TIMEOUT,
+            max_retries=max(0, settings.LLM_MAX_RETRIES),
         )
 
-    if settings.GOOGLE_API_KEY:
+    if selected in {"google", "google_genai", "gemini"}:
+        if not settings.GOOGLE_API_KEY:
+            raise ProviderConfigurationError("Google API key is not configured")
         from langchain_google_genai import ChatGoogleGenerativeAI
         return ChatGoogleGenerativeAI(
             model=settings.LLM_FALLBACK_MODEL,
             google_api_key=settings.GOOGLE_API_KEY,
             temperature=0.3,
-            max_tokens=500,
+            max_output_tokens=500,
             timeout=float(settings.LLM_TIMEOUT),
+            max_retries=max(0, settings.LLM_MAX_RETRIES),
         )
 
-    raise RuntimeError("No LLM API key configured")
+    raise ValueError("Unsupported chatbot provider")
 
 
 # ---------------------------------------------------------------------------
@@ -424,8 +548,7 @@ def _fallback_response(messages: list[dict[str, str]]) -> dict[str, Any]:
         return {
             "message": (
                 "Welcome to VedaAcademy! I'm here to help you apply to schools. "
-                "Let's start with your child's details — what is your child's full name, "
-                "date of birth, and gender?"
+                "To get started, what is your child's full name?"
             ),
             "extracted_fields": {},
             "topic_complete": True,
@@ -466,6 +589,57 @@ def _get_recent_user_text(messages: list[dict[str, str]]) -> str | None:
     return None
 
 
+def _previous_assistant_question(messages: list[dict[str, str]]) -> str:
+    """Return the assistant question immediately preceding the current user turn."""
+    saw_current_user = False
+    for entry in reversed(messages):
+        if entry.get("role") == "user":
+            if not saw_current_user:
+                saw_current_user = True
+            continue
+        if saw_current_user and entry.get("role") == "assistant":
+            return str(entry.get("content") or "")
+    return ""
+
+
+def _asked_for_student_name(question: str) -> bool:
+    text = question.casefold()
+    return (
+        "?" in question
+        and "name" in text
+        and any(word in text for word in ("child", "student"))
+    )
+
+
+_OPTIONAL_QUESTION_CUES: dict[str, tuple[str, ...]] = {
+    "nationality": ("nationality", "citizen"),
+    "previous_school_name": ("attend a previous school", "previous school name", "what was the school name", "school name"),
+    "previous_board": ("which board", "previous board", "school board"),
+    "previous_marks": ("previous marks", "marks or percentage", "percentage"),
+    "medical_conditions": ("medical condition", "health condition"),
+    "special_needs": ("special need", "support need"),
+}
+
+
+def _targeted_optional_field_from_question(
+    question: str,
+    topic: str,
+    answered_fields: dict[str, Any] | None = None,
+) -> str | None:
+    if not question or topic not in TOPIC_FIELDS:
+        return None
+    q_lower = question.casefold()
+    answered = answered_fields or {}
+    matches = [
+        field
+        for field in TOPIC_FIELDS[topic]
+        if field in OPTIONAL_FIELDS
+        and not answered.get(field)
+        and any(cue in q_lower for cue in _OPTIONAL_QUESTION_CUES.get(field, ()))
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _parse_already_have(system_msg: str) -> set[str]:
     """Parse 'Already have' fields from the system message."""
     m = re.search(r"Already have:\s*\[([^\]]*)\]", system_msg)
@@ -501,14 +675,20 @@ def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[st
             fields["gender"] = {"boy": "Male", "girl": "Female"}.get(g, g.capitalize())
             break
 
-    cleaned = re.sub(r"[^\w\s]", " ", raw_text).strip()
-
     name_patterns = [
-        r"(?:name\s+is|called|named|i\s*am)\s+(\w+(?:\s+\w+)*)",
-        r"(?:child|kid|son|daughter)\s+(?:is\s+)?(\w+(?:\s+\w+)*)",
+        r"(?:my\s+child(?:['’]s)?|my\s+(?:son|daughter)|the\s+child)['’]?s?\s+name\s+is\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
+        r"(?:child|kid|son|daughter)\s+(?:is\s+)?([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
+        r"\b(?:it['’]?s)\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
+        r"(?<!my\s)\bname\s+is\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
+        r"\b(?:called|named)\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
     ]
+    parent_intro = re.search(r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]m|this\s+is)\b", raw_text)
+    prior_question = _previous_assistant_question(messages)
+    bare_name = re.fullmatch(r"[A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3}[.!]?", raw_text.strip())
+    if bare_name and _asked_for_student_name(prior_question):
+        fields["student_full_name"] = raw_text.strip().rstrip(".!?").title()
     for pattern in name_patterns:
-        m = re.search(pattern, cleaned, re.IGNORECASE)
+        m = re.search(pattern, raw_text, re.IGNORECASE)
         if m:
             name = m.group(1).strip()
             stop_words = {"and", "is", "was", "born", "on", "in", "he", "she", "his", "her", "the", "a", "my", "dob", "date", "of", "gender", "male", "female", "boy", "girl", "other", "old", "years", "year"}
@@ -520,6 +700,11 @@ def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[st
             if parts:
                 fields["student_full_name"] = " ".join(parts)
                 break
+    if parent_intro and not re.search(r"(?i)\b(?:my\s+child(?:['’]s)?|my\s+(?:son|daughter)|the\s+child)['’]?s?\s+name\s+is\b", raw_text):
+        # A parent's self-introduction is not a student name. An explicit
+        # child-name phrase above remains usable in a combined message.
+        if not re.search(r"(?i)\b(?:child|kid|son|daughter)\s+(?:is\s+)?", raw_text):
+            fields.pop("student_full_name", None)
 
     dob_match = re.search(r'(?<!\d)(\d{4}[-/:.]\d{1,2}[-/:.]\d{1,2})(?!\d)', text)
     if not dob_match:
@@ -572,10 +757,19 @@ def _extract_academic_fallback(messages: list[dict[str, str]]) -> dict[str, Any]
     text = last_msg.lower()
     fields: dict[str, str] = {}
 
-    for grade in VALID_GRADES:
-        if grade.lower() in text:
-            fields["grade_applying_for"] = grade
-            break
+    grade_match = re.search(
+        r"(?i)(?<![a-z0-9])(?:grade|class|standard|std\.?)[\s:#-]*(\d{1,2})\b",
+        last_msg,
+    )
+    if grade_match:
+        grade_value = _validate_field("grade_applying_for", grade_match.group(1))
+        if grade_value:
+            fields["grade_applying_for"] = grade_value
+    else:
+        for grade in ("Nursery", "LKG", "UKG"):
+            if re.search(rf"(?i)(?<![a-z]){re.escape(grade)}(?![a-z])", last_msg):
+                fields["grade_applying_for"] = grade
+                break
 
     for alias, board_val in _BOARD_ALIASES.items():
         if alias in text:
@@ -625,10 +819,16 @@ def _extract_additional_fallback(messages: list[dict[str, str]]) -> dict[str, An
             fields["emergency_contact_phone"] = validated_ph
 
     cleaned_raw = re.sub(r"[^\w\s]", " ", raw_text).strip()
+    question = _previous_assistant_question(messages).casefold()
+    asks_contact_name = (
+        "contact" in question
+        and any(word in question for word in ("name", "person", "guardian"))
+    )
     name_patterns = [
         r"(?:contact\s+(?:(?:name\s+)?is\s+)?|emergency\s+contact\s+)([a-zA-Z]+(?:\s+[a-zA-Z]+)*)",
-        r"^([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)+)",
     ]
+    if asks_contact_name:
+        name_patterns.append(r"^([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)+)")
     for pat in name_patterns:
         name_match = re.search(pat, cleaned_raw, re.IGNORECASE)
         if name_match:
@@ -643,14 +843,41 @@ def _extract_additional_fallback(messages: list[dict[str, str]]) -> dict[str, An
                 fields["emergency_contact_name"] = " ".join(parts)
                 break
 
-    none_words = {"none", "no", "nil", "nothing", "nope", "na", "n/a"}
-    if any(w in re.findall(r'[a-zA-Z]+', text) for w in none_words):
-        fields.setdefault("medical_conditions", "No")
-        fields.setdefault("special_needs", "No")
+    asks_medical = "medical condition" in question or "health condition" in question
+    asks_special = "special need" in question or "support need" in question
+    words = re.findall(r"[a-zA-Z]+", text)
+    explicit_medical = bool(re.search(r"(?i)\bmedical\s+conditions?\b", raw_text))
+    explicit_special = bool(re.search(r"(?i)\bspecial\s+needs?\b", raw_text))
+    both_explicit = explicit_medical and explicit_special
+    negative = bool(re.fullmatch(r"\s*(?:no|none|nil|nothing|nope|na|n/?a)[.!\s]*", text))
+    negative = negative or bool(re.search(r"(?i)\b(?:no|none|nil|nothing|doesn['’]?t have|do not have|don't have)\b", raw_text))
+    positive = raw_text.strip()
+
+    if both_explicit:
+        if re.search(r"(?i)\b(?:no|none|nil|nothing|doesn['’]?t have|do not have|don't have)\b", raw_text):
+            fields["medical_conditions"] = "No"
+            fields["special_needs"] = "No"
+        else:
+            # Multiple positive values without a clear field-to-value mapping
+            # are left for clarification.
+            pass
+    elif asks_medical and asks_special and negative:
+        # A bare negative cannot answer two different questions safely.
+        pass
+    elif asks_medical or explicit_medical:
+        if negative:
+            fields["medical_conditions"] = "No"
+        elif positive and words:
+            fields["medical_conditions"] = positive
+    elif asks_special or explicit_special:
+        if negative:
+            fields["special_needs"] = "No"
+        elif positive and words:
+            fields["special_needs"] = positive
 
     all_have = already_have | set(fields.keys())
     have_required = "emergency_contact_name" in all_have and "emergency_contact_phone" in all_have
-    have_optional = "medical_conditions" in all_have
+    have_optional = {"medical_conditions", "special_needs"}.issubset(all_have)
 
     if have_required and have_optional:
         return {
@@ -659,8 +886,13 @@ def _extract_additional_fallback(messages: list[dict[str, str]]) -> dict[str, An
             "topic_complete": True,
         }
     if have_required:
+        next_question = (
+            "Does your child have any medical conditions? (say 'none' if not)"
+            if "medical_conditions" not in all_have
+            else "Does your child have any special needs? (say 'none' if not)"
+        )
         return {
-            "message": "Thanks! Any medical conditions or special needs to note? If not, just say 'none'.",
+            "message": f"Thanks! {next_question}",
             "extracted_fields": fields,
             "topic_complete": False,
         }
@@ -676,8 +908,13 @@ def _extract_additional_fallback(messages: list[dict[str, str]]) -> dict[str, An
                 "extracted_fields": fields,
                 "topic_complete": False,
             }
+        next_question = (
+            "Does your child have any medical conditions? (say 'none' if not)"
+            if "medical_conditions" not in all_have
+            else "Does your child have any special needs? (say 'none' if not)"
+        )
         return {
-            "message": "Thanks! Any medical conditions or special needs to note? If not, just say 'none'.",
+            "message": f"Thanks! {next_question}",
             "extracted_fields": fields,
             "topic_complete": False,
         }
@@ -700,95 +937,8 @@ def _raw_input_has_gender_hint(raw_msg: str) -> bool:
 
 
 def _validate_field(key: str, value: str, *, raw_input: str = "") -> str | None:
-    if key == "gender" and value.lower() not in VALID_GENDERS:
-        return None
-    if key == "gender":
-        if raw_input and not _raw_input_has_gender_hint(raw_input):
-            return None
-        return value.capitalize()
-    if key == "grade_applying_for":
-        normalized = value.strip()
-        for g in VALID_GRADES:
-            if g.lower() == normalized.lower():
-                return g
-        normalized = re.sub(r"(?i)^class\s+", "Grade ", normalized)
-        normalized = re.sub(r"(?i)^std\.?\s*", "Grade ", normalized)
-        normalized = re.sub(r"(?i)^standard\s+", "Grade ", normalized)
-        for g in VALID_GRADES:
-            if g.lower() == normalized.lower():
-                return g
-        digit_match = re.search(r"\d+", normalized)
-        if digit_match:
-            num = int(digit_match.group())
-            if 1 <= num <= 12:
-                return f"Grade {num}"
-        lower = normalized.lower()
-        if lower in ("nursery", "pre-nursery", "prenursery"):
-            return "Nursery"
-        if lower in ("lkg", "lower kg", "lower kindergarten"):
-            return "LKG"
-        if lower in ("ukg", "upper kg", "upper kindergarten"):
-            return "UKG"
-        return None
-    if key == "date_of_birth":
-        cleaned = value.strip().replace(":", "").strip()
-        dt = None
-        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%m/%d/%Y"):
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                break
-            except ValueError:
-                continue
-        if dt is None:
-            return None
-        now = datetime.now()
-        if dt > now:
-            return None
-        age_years = (now - dt).days / 365.25
-        if age_years < 2:
-            return None
-        return dt.strftime("%Y-%m-%d")
-    if key == "emergency_contact_phone":
-        cleaned = value.strip().replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
-        if cleaned.startswith("+"):
-            digits = "".join(c for c in cleaned[1:] if c.isdigit())
-            cc = cleaned[1:]
-            if cc.startswith("91") and len(digits) == 12:
-                return f"+91{digits[2:]}"
-            if cc.startswith("1") and len(digits) == 11:
-                return f"+1{digits[1:]}"
-            if cc.startswith("44") and 12 <= len(digits) <= 13:
-                return f"+44{digits[2:]}"
-            if cc.startswith("61") and len(digits) == 11:
-                return f"+61{digits[2:]}"
-            if cc.startswith("971") and len(digits) in (12, 13):
-                return f"+971{digits[3:]}"
-            if cc.startswith("65") and len(digits) == 10:
-                return f"+65{digits[2:]}"
-            if 7 <= len(digits) <= 15:
-                return f"+{digits}"
-            return None
-        digits = "".join(c for c in cleaned if c.isdigit())
-        if len(digits) == 10:
-            return digits
-        if len(digits) == 12 and digits.startswith("91"):
-            return f"+91{digits[2:]}"
-        if len(digits) == 11 and digits.startswith("0"):
-            return digits[1:]
-        return None
-    if key == "previous_board":
-        normalized = value.lower().replace(" board", "").strip()
-        if normalized in _BOARD_ALIASES:
-            return _BOARD_ALIASES[normalized]
-        for board in VALID_BOARDS:
-            if board.lower() == normalized:
-                return board
-        return "Other"
-    if key == "nationality":
-        return value.strip().title() if value.strip() else "Indian"
-    if key == "previous_marks":
-        return value.strip() if value.strip() else None
-    return value
+    result = _deterministic_validate_field(key, value, raw_input=raw_input)
+    return result.value if result.valid else None
 
 
 _FIELD_ALIASES: dict[str, str] = {
@@ -843,15 +993,51 @@ def _match_field_from_text(text: str) -> str | None:
     return best_match
 
 
-def _rejection_message(key: str, raw_value: str) -> str:
+def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> str:
     """Return a user-friendly message explaining why a value was rejected."""
     label = key.replace("_", " ").title()
+    if key == "student_full_name" and reason == "parent_name_not_student_name":
+        return "Nice to meet you! This application is for your child — could you please tell me your child's full name?"
+    if key == "student_full_name" and reason in {"ambiguous_student_name", "ambiguous_student_referent"}:
+        return "I’m not sure which child or name you mean. Please confirm the student’s full name."
+    if reason == "ambiguous_referent":
+        return f'I am not sure what you mean by "{raw_value}" here. Please tell me the specific {label.lower()} to use.'
+    if reason in {"grade_needs_current_class_context", "uncertain_grade_phrase"}:
+        return "I can’t determine the grade from that phrase. Please tell me the exact grade or class number."
+    if reason == "contact_name_missing":
+        return "Please provide the emergency contact person's name, not only their relationship to the child."
+    if reason == "gender_inference_requires_confirmation":
+        return "I won’t guess your child’s gender. Please select one supported option: Male, Female, or Other."
     if key == "date_of_birth":
+        if reason == "invalid_calendar_date":
+            leap_day = re.fullmatch(r"\s*(\d{4})-02-29\s*", raw_value)
+            if leap_day and not calendar.isleap(int(leap_day.group(1))):
+                return f"The year {leap_day.group(1)} was not a leap year, so 29 February did not exist. Please provide the correct date of birth."
+            return f'The date "{raw_value}" does not exist on the calendar. Please provide a valid date.'
+        if reason == "ambiguous_day_month_order":
+            numeric = re.fullmatch(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*", raw_value)
+            if numeric:
+                first, second, year = map(int, numeric.groups())
+                if first <= 12 and second <= 12 and first != second:
+                    try:
+                        day_first = date(year, second, first).strftime("%-d %B %Y")
+                        month_first = date(year, first, second).strftime("%-d %B %Y")
+                    except ValueError:
+                        pass
+                    else:
+                        return f'Does "{raw_value}" mean {day_first} or {month_first}? Please confirm the correct date of birth.'
+            return f'I can read "{raw_value}" in more than one date order. Please spell out the month (for example, 5 April 2015).'
+        if reason == "approximate_age_is_not_a_date":
+            return "An age alone is not enough to record a date of birth. Please provide the exact day, month, and year."
+        if reason == "incomplete_date":
+            return "That date is incomplete. Please provide the exact day, month, and year."
+        if reason == "conflicting_date_mentions":
+            return "I found two different dates of birth in your message. Which exact date should I use?"
         try:
             dt = datetime.strptime(raw_value, "%Y-%m-%d")
             if dt > datetime.now():
                 return f'The date of birth "{raw_value}" is in the future. Please provide a valid past date (e.g., 15/03/2010).'
-            return f'The date of birth "{raw_value}" would make the child less than 2 years old. Please check and try again.'
+            return f'The date "{raw_value}" is not valid. Please provide a valid date of birth.'
         except ValueError:
             return f'I couldn\'t parse "{raw_value}" as a date. Please use a format like DD/MM/YYYY (e.g., 15/03/2010).'
     if key == "emergency_contact_phone":
@@ -861,7 +1047,7 @@ def _rejection_message(key: str, raw_value: str) -> str:
     if key == "grade_applying_for":
         return f'"{raw_value}" is not a recognized grade. Valid options: Nursery, LKG, UKG, Grade 1–12.'
     if key == "previous_board":
-        return f'"{raw_value}" — I\'ll record it as "Other". Valid boards: CBSE, ICSE, Matriculation, State Board, International.'
+        return f'I could not read the previous board value "{raw_value}". Please provide the board name, such as CBSE or ICSE.'
     if key == "nationality":
         return f'Could not set nationality from "{raw_value}". Please provide your child\'s nationality (e.g., Indian).'
     return f'I couldn\'t validate the {label} value "{raw_value}". Could you please provide it again?'
@@ -899,7 +1085,14 @@ def _get_missing_fields(app_data: dict) -> tuple[list[str], list[str]]:
 
 
 def _app_fields(app_data: dict) -> dict:
-    return {k: v for k, v in (app_data or {}).items() if k not in _INTERNAL_KEYS}
+    fields: dict[str, str] = {}
+    for key, value in (app_data or {}).items():
+        if key in _INTERNAL_KEYS or key not in ALL_FIELDS or value is None:
+            continue
+        validated = _validate_field(key, str(value))
+        if validated is not None:
+            fields[key] = validated
+    return fields
 
 
 def _next_topic(current: str) -> str | None:
@@ -932,6 +1125,12 @@ class ChatbotService:
         return profile, children
 
     async def start_conversation(self, parent_id: UUID) -> dict:
+        return await trace_parent_chatbot_operation(
+            "chatbot.start",
+            lambda: self._start_conversation(parent_id),
+        )
+
+    async def _start_conversation(self, parent_id: UUID) -> dict:
         today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         count = await self.db.scalar(
             select(func.count())
@@ -953,7 +1152,7 @@ class ChatbotService:
         for old in active_sessions:
             old.status = "abandoned"
         if active_sessions:
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
 
         profile, children = await self._load_parent_context(parent_id)
 
@@ -993,21 +1192,27 @@ class ChatbotService:
             },
         )
         self.db.add(session)
-        await self.db.flush()
+        await trace_persistence(self.db, "chatbot_session_flush")
 
         messages = _build_messages(session)
-        llm_result = await _call_llm(messages)
+        llm_result = await trace_candidate_extraction(_call_llm, messages)
 
         session.conversation_history = [
             {"role": "assistant", "content": llm_result["message"]}
         ]
         session.current_topic = "student_details"
         session.updated_at = datetime.now(timezone.utc)
-        await self.db.flush()
+        await trace_persistence(self.db, "chatbot_session_flush")
 
         return self._session_to_response(session)
 
     async def select_child(self, session_id: UUID, parent_id: UUID, child_id: str) -> dict:
+        return await trace_parent_chatbot_operation(
+            "chatbot.select_child",
+            lambda: self._select_child(session_id, parent_id, child_id),
+        )
+
+    async def _select_child(self, session_id: UUID, parent_id: UUID, child_id: str) -> dict:
         session = await self._get_session(session_id, parent_id)
         app_data = dict(session.application_data or {})
         children = app_data.get("_children") or []
@@ -1046,12 +1251,18 @@ class ChatbotService:
         })
 
         current_topic = session.current_topic
+        if current_topic == "welcome":
+            current_topic = "student_details"
+        validated_fields = _app_fields(app_data)
         while True:
             advanced = False
             if current_topic in TOPIC_FIELDS:
                 required_here = [f for f in TOPIC_FIELDS[current_topic] if f in REQUIRED_FIELDS]
-                optional_unanswered = [f for f in TOPIC_FIELDS[current_topic] if f in OPTIONAL_FIELDS and not app_data.get(f)]
-                if all(app_data.get(f) for f in required_here) and not optional_unanswered:
+                optional_unanswered = [
+                    f for f in TOPIC_FIELDS[current_topic]
+                    if f in OPTIONAL_FIELDS and not validated_fields.get(f)
+                ]
+                if trace_required_fields(required_fields_complete, validated_fields, set(required_here)) and not optional_unanswered:
                     nxt = _next_topic(current_topic)
                     if nxt:
                         current_topic = nxt
@@ -1060,20 +1271,28 @@ class ChatbotService:
                 break
 
         if current_topic in TOPIC_FIELDS:
-            missing = [f for f in TOPIC_FIELDS[current_topic] if not app_data.get(f)]
+            missing = [f for f in TOPIC_FIELDS[current_topic] if not validated_fields.get(f)]
             if missing:
-                transition = _build_dynamic_transition(current_topic, app_data)
+                transition = _build_dynamic_transition(current_topic, validated_fields)
                 history.append({"role": "assistant", "content": transition})
 
         session.conversation_history = history
         session.application_data = app_data
+        if session.current_topic != current_topic:
+            trace_state_transition(session.current_topic, current_topic)
         session.current_topic = current_topic
         session.updated_at = datetime.now(timezone.utc)
-        await self.db.flush()
+        await trace_persistence(self.db, "chatbot_session_flush")
 
         return self._session_to_response(session)
 
     async def search_schools(self, session_id: UUID, parent_id: UUID, **filters) -> list[dict]:
+        return await trace_parent_chatbot_operation(
+            "chatbot.search_schools",
+            lambda: self._search_schools(session_id, parent_id, **filters),
+        )
+
+    async def _search_schools(self, session_id: UUID, parent_id: UUID, **filters) -> list[dict]:
         await self._get_session(session_id, parent_id)
         q = select(School).where(
             School.status.in_(["active", "inactive"])
@@ -1165,6 +1384,63 @@ class ChatbotService:
             return filters
         return None
 
+    async def _has_verified_submitted_application(
+        self, session: ChatbotSession, school_ids: list[str]
+    ) -> bool:
+        from sqlalchemy.orm import selectinload
+
+        from app.models.application import Application
+
+        if not school_ids:
+            return False
+        try:
+            expected_school_ids = {UUID(str(sid)) for sid in school_ids}
+        except ValueError:
+            return False
+
+        student_name = (
+            _app_fields(session.application_data or {})
+            .get("student_full_name", "")
+            .strip()
+            .lower()
+        )
+        if not student_name:
+            return False
+
+        apps = (
+            await self.db.scalars(
+                select(Application)
+                .options(
+                    selectinload(Application.application_schools),
+                    selectinload(Application.documents),
+                )
+                .where(
+                    Application.parent_id == session.parent_id,
+                    Application.method == "agentic",
+                    Application.status == "submitted",
+                )
+            )
+        ).all()
+
+        for app in apps:
+            app_student = (
+                (app.form_data or {})
+                .get("student_full_name", "")
+                .strip()
+                .lower()
+            )
+            if app_student != student_name:
+                continue
+            app_school_ids = {
+                asch.school_id for asch in (app.application_schools or [])
+            }
+            if not expected_school_ids.issubset(app_school_ids):
+                continue
+            doc_categories = {doc.category for doc in (app.documents or [])}
+            if {"birth_cert", "photo"}.issubset(doc_categories):
+                return True
+        return False
+
     async def _get_already_submitted_school_ids(self, session: ChatbotSession) -> list[str]:
         from app.models.application import Application
         from app.models.application_school import ApplicationSchool
@@ -1214,12 +1490,31 @@ class ChatbotService:
         return results
 
     async def process_response(self, session_id: UUID, parent_id: UUID, message: str) -> dict:
+        return await run_parent_chatbot_request(self, session_id, parent_id, message)
+
+    async def _process_response(self, session_id: UUID, parent_id: UUID, message: str) -> dict:
         session = await self._get_session(session_id, parent_id)
 
         history = list(session.conversation_history or [])
+        previous_assistant_question = next(
+            (
+                str(entry.get("content") or "")
+                for entry in reversed(history)
+                if entry.get("role") == "assistant"
+            ),
+            "",
+        )
+        allow_bare_student_name = _asked_for_student_name(previous_assistant_question)
         msg_count = sum(1 for h in history if h["role"] == "user")
         if msg_count >= settings.CHATBOT_MAX_MESSAGES_PER_SESSION:
             raise AppError(429, "Session message limit reached. Please review your application or switch to the form.")
+
+        if not message.strip():
+            history.append({"role": "assistant", "content": "Please enter a message so I can help with the application."})
+            session.conversation_history = history
+            session.updated_at = datetime.now(timezone.utc)
+            await trace_persistence(self.db, "chatbot_session_flush")
+            return self._session_to_response(session)
 
         if message == "__new_child__":
             app_data = dict(session.application_data or {})
@@ -1229,7 +1524,7 @@ class ChatbotService:
             history.append({"role": "assistant", "content": "No problem! Let's start fresh. Please tell me your child's full name."})
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         if message == "__edit_details__":
@@ -1256,10 +1551,29 @@ class ChatbotService:
             })
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         if message == "__continue_to_schools__":
+            fields = _app_fields(session.application_data or {})
+            missing_required, _ = _get_missing_fields(fields)
+            if missing_required:
+                first_missing = next(
+                    (field for topic_fields in TOPIC_FIELDS.values() for field in topic_fields if field in missing_required),
+                    missing_required[0],
+                )
+                session.current_topic = next(
+                    (topic for topic, topic_fields in TOPIC_FIELDS.items() if first_missing in topic_fields),
+                    session.current_topic,
+                )
+                history.append({
+                    "role": "assistant",
+                    "content": f"I still need {first_missing.replace('_', ' ')} before we can continue. Please provide it first.",
+                })
+                session.conversation_history = history
+                session.updated_at = datetime.now(timezone.utc)
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return self._session_to_response(session)
             session.current_topic = "schools"
             app_data = dict(session.application_data or {})
             app_data["_selected_school_ids"] = []
@@ -1272,30 +1586,81 @@ class ChatbotService:
             })
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         if message.startswith("__select_schools__:"):
+            missing_required, _ = _get_missing_fields(_app_fields(session.application_data or {}))
+            if missing_required:
+                history.append({
+                    "role": "assistant",
+                    "content": "Please complete the required student details before selecting schools.",
+                })
+                session.conversation_history = history
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return self._session_to_response(session)
             school_ids_str = message.split(":", 1)[1]
-            school_ids = [sid.strip() for sid in school_ids_str.split(",") if sid.strip()]
-            if not school_ids:
+            raw_school_ids = [sid.strip() for sid in school_ids_str.split(",") if sid.strip()]
+            if not raw_school_ids:
                 history.append({"role": "assistant", "content": "Please select at least one school to continue."})
                 session.conversation_history = history
-                await self.db.flush()
+                await trace_persistence(self.db, "chatbot_session_flush")
                 return self._session_to_response(session)
+            parsed_school_ids: list[UUID] = []
+            seen_uuids: set[UUID] = set()
+            invalid_ids = False
+            for sid in raw_school_ids:
+                try:
+                    parsed_id = UUID(sid)
+                except ValueError:
+                    invalid_ids = True
+                    break
+                if parsed_id not in seen_uuids:
+                    seen_uuids.add(parsed_id)
+                    parsed_school_ids.append(parsed_id)
+            if invalid_ids:
+                history.append({
+                    "role": "assistant",
+                    "content": "One or more selected school IDs are invalid. Please choose schools from the active list.",
+                })
+                session.conversation_history = history
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return self._session_to_response(session)
+
+            active_schools = list(
+                (
+                    await self.db.scalars(
+                        select(School).where(
+                            School.id.in_(parsed_school_ids),
+                            School.status == "active",
+                        )
+                    )
+                ).all()
+            )
+            schools_by_id = {s.id: s for s in active_schools}
+            if len(schools_by_id) != len(parsed_school_ids):
+                history.append({
+                    "role": "assistant",
+                    "content": "Some selected schools are unavailable or inactive. Please choose only active schools.",
+                })
+                session.conversation_history = history
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return self._session_to_response(session)
+
+            school_ids = [str(uid) for uid in parsed_school_ids]
             app_data = dict(session.application_data or {})
             app_data["_selected_school_ids"] = school_ids
             session.application_data = app_data
+            prev_topic = session.current_topic
             session.current_topic = "documents"
-            schools = await self._fetch_schools_for_session(session)
-            selected_names = []
+            if prev_topic != "documents":
+                trace_state_transition(prev_topic, "documents")
+            selected_names = [schools_by_id[uid].name for uid in parsed_school_ids]
             extra_docs = set()
-            for s in schools:
-                if s["id"] in school_ids and s["status"] == "active":
-                    selected_names.append(s["name"])
-                    for d in s.get("required_documents") or []:
-                        if d not in ("birth_cert", "photo", "transcript"):
-                            extra_docs.add(d)
+            for uid in parsed_school_ids:
+                for d in schools_by_id[uid].required_documents or []:
+                    if d not in ("birth_cert", "photo", "transcript"):
+                        extra_docs.add(d)
             doc_msg = "Please upload the following documents:\n• Birth Certificate (required)\n• Recent Photograph (required)\n• Previous Transcripts (optional)"
             if extra_docs:
                 for d in sorted(extra_docs):
@@ -1309,10 +1674,28 @@ class ChatbotService:
             })
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         if message == "__application_submitted__":
+            selected_school_ids = (session.application_data or {}).get("_selected_school_ids") or []
+            missing_required, _ = _get_missing_fields(_app_fields(session.application_data or {}))
+            if missing_required or not selected_school_ids:
+                history.append({
+                    "role": "assistant",
+                    "content": "I can’t mark this chat as submitted until the required details and school selection are complete.",
+                })
+                session.conversation_history = history
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return self._session_to_response(session)
+            if not await self._has_verified_submitted_application(session, selected_school_ids):
+                history.append({
+                    "role": "assistant",
+                    "content": "I couldn’t verify a submitted application with required documents for the selected schools yet. Please submit your application first.",
+                })
+                session.conversation_history = history
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return self._session_to_response(session)
             session.status = "submitted"
             history.append({
                 "role": "assistant",
@@ -1324,7 +1707,7 @@ class ChatbotService:
             })
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         if message == "__apply_more_schools__":
@@ -1341,7 +1724,7 @@ class ChatbotService:
             })
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         # Conversational school filtering: parse natural language filters during school selection
@@ -1379,12 +1762,22 @@ class ChatbotService:
                 session.application_data = app_data
                 session.conversation_history = history
                 session.updated_at = datetime.now(timezone.utc)
-                await self.db.flush()
+                await trace_persistence(self.db, "chatbot_session_flush")
                 resp = self._session_to_response(session)
                 resp["school_filters"] = filters
                 return resp
 
         history.append({"role": "user", "content": message})
+
+        if re.search(r"(?i)^\s*same as before[.!?\s]*$", message):
+            history.append({
+                "role": "assistant",
+                "content": "What should be the same as before? Please tell me which detail you mean.",
+            })
+            session.conversation_history = history
+            session.updated_at = datetime.now(timezone.utc)
+            await trace_persistence(self.db, "chatbot_session_flush")
+            return self._session_to_response(session)
 
         removal_keywords = ("remove", "clear", "delete", "blank", "erase", "reset")
         msg_lower = message.strip().lower()
@@ -1418,7 +1811,7 @@ class ChatbotService:
                     session.application_data = app_data
                     session.conversation_history = history
                     session.updated_at = datetime.now(timezone.utc)
-                    await self.db.flush()
+                    await trace_persistence(self.db, "chatbot_session_flush")
                     return self._session_to_response(session)
                 else:
                     label = target_field.replace("_", " ").title()
@@ -1428,7 +1821,7 @@ class ChatbotService:
                     })
                     session.conversation_history = history
                     session.updated_at = datetime.now(timezone.utc)
-                    await self.db.flush()
+                    await trace_persistence(self.db, "chatbot_session_flush")
                     return self._session_to_response(session)
 
         matched_child = self._match_child_by_name(session, message)
@@ -1437,7 +1830,7 @@ class ChatbotService:
             app_data.pop("_skip_child_match", None)
             session.application_data = app_data
             session.conversation_history = history
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return await self.select_child(session.id, session.parent_id, matched_child["id"])
 
         skip_words = {"skip", "no", "none", "no thanks", "nope", "na", "nah", "nothing"}
@@ -1445,33 +1838,57 @@ class ChatbotService:
             "i dont know", "i don't know", "dont know", "don't know",
             "not sure", "no idea", "i have no idea", "i am not sure",
             "im not sure", "i'm not sure", "no clue",
+            "skip all", "skip optional", "skip optionals",
         }
-        msg_lower_stripped = message.strip().lower()
+        msg_lower_stripped = message.strip().lower().rstrip(".!")
         is_skip = msg_lower_stripped in skip_words or msg_lower_stripped in skip_phrases
         if is_skip and session.current_topic in TOPIC_FIELDS:
             app_data = dict(session.application_data or {})
 
             required_here = [f for f in TOPIC_FIELDS[session.current_topic] if f in REQUIRED_FIELDS]
-            missing_required = [f for f in required_here if not app_data.get(f)]
+            validated_fields = _app_fields(app_data)
+            missing_required = [f for f in required_here if not validated_fields.get(f)]
 
             if not missing_required:
-                skipped_any = False
-                for f in TOPIC_FIELDS[session.current_topic]:
-                    if f in OPTIONAL_FIELDS and not app_data.get(f):
-                        app_data[f] = "None"
-                        skipped_any = True
-                if skipped_any:
+                target_opt = _targeted_optional_field_from_question(
+                    previous_assistant_question,
+                    session.current_topic,
+                    answered_fields=validated_fields,
+                )
+                explicit_multi_skip = (
+                    msg_lower_stripped in {"skip all", "skip optional", "skip optionals"}
+                    or (
+                        msg_lower_stripped == "skip"
+                        and "say 'skip' to continue" in previous_assistant_question.lower()
+                    )
+                )
+                updated_optional = False
+                if target_opt and not validated_fields.get(target_opt):
+                    app_data[target_opt] = "None"
+                    updated_optional = True
+                elif explicit_multi_skip:
+                    for f in TOPIC_FIELDS[session.current_topic]:
+                        if f in OPTIONAL_FIELDS and not validated_fields.get(f):
+                            app_data[f] = "None"
+                            updated_optional = True
+
+                validated_after = _app_fields(app_data)
+                remaining_in_topic = [
+                    f for f in TOPIC_FIELDS[session.current_topic]
+                    if not validated_after.get(f)
+                ]
+                if not remaining_in_topic:
                     nxt = _next_topic(session.current_topic)
                     if nxt:
+                        trace_state_transition(session.current_topic, nxt)
                         session.current_topic = nxt
                     if session.current_topic == "review":
-                        fields = _app_fields(app_data)
-                        missing_m, _ = _get_missing_fields(fields)
+                        missing_m, _ = _get_missing_fields(validated_after)
                         if not missing_m:
                             summary_lines = []
                             for f in ALL_FIELDS:
                                 label = f.replace("_", " ").title()
-                                val = fields.get(f, "—")
+                                val = validated_after.get(f, "—")
                                 opt = " (Optional)" if f in OPTIONAL_FIELDS else ""
                                 summary_lines.append(f"  {label}{opt}: {val}")
                             history.append({
@@ -1481,12 +1898,24 @@ class ChatbotService:
                         else:
                             history.append({"role": "assistant", "content": "No problem! Let's move on."})
                     else:
-                        transition = _build_dynamic_transition(session.current_topic, app_data)
+                        transition = _build_dynamic_transition(session.current_topic, validated_after)
                         history.append({"role": "assistant", "content": transition})
                     session.application_data = app_data
                     session.conversation_history = history
                     session.updated_at = datetime.now(timezone.utc)
-                    await self.db.flush()
+                    await trace_persistence(self.db, "chatbot_session_flush")
+                    return self._session_to_response(session)
+
+                if updated_optional or remaining_in_topic:
+                    next_prompt = _build_dynamic_transition(session.current_topic, validated_after)
+                    if updated_optional and target_opt:
+                        label = target_opt.replace("_", " ").title()
+                        next_prompt = f"Got it, noted {label}: None. {next_prompt}"
+                    history.append({"role": "assistant", "content": next_prompt})
+                    session.application_data = app_data
+                    session.conversation_history = history
+                    session.updated_at = datetime.now(timezone.utc)
+                    await trace_persistence(self.db, "chatbot_session_flush")
                     return self._session_to_response(session)
             # else: required fields still missing — fall through to LLM
 
@@ -1496,14 +1925,41 @@ class ChatbotService:
             changed_fields: list[str] = []
             review_rejected: dict[str, str] = {}
 
-            llm_result = await _call_llm(_build_messages(session, message))
-            for key, value in (llm_result.get("extracted_fields") or {}).items():
-                if value is not None and value != "":
-                    validated = _validate_field(key, str(value), raw_input=message)
-                    if validated is not None:
-                        app_data[key] = validated
-                    else:
-                        review_rejected[key] = str(value)
+            llm_result = await trace_candidate_extraction(_call_llm, _build_messages(session, message))
+            app_data, rejected = trace_validated_merge(merge_validated_fields,
+                app_data,
+                llm_result.get("extracted_fields") or {},
+                raw_input=message,
+                allow_bare_name=allow_bare_student_name,
+            )
+            review_rejected = {
+                key: raw_value for key, (raw_value, _reason) in rejected.items()
+            }
+            review_reasons = {key: reason for key, (_raw_value, reason) in rejected.items()}
+
+            def merge_review_candidate(field: str, value: str) -> None:
+                nonlocal app_data
+                app_data, candidate_rejections = trace_validated_merge(merge_validated_fields,
+                    app_data,
+                    {field: value},
+                    raw_input=message,
+                    allow_bare_name=allow_bare_student_name,
+                )
+                if field in candidate_rejections:
+                    rejected_value, reason = candidate_rejections[field]
+                    review_rejected[field] = rejected_value
+                    review_reasons[field] = reason
+                else:
+                    review_rejected.pop(field, None)
+                    review_reasons.pop(field, None)
+
+            raw_date_issue = date_of_birth_issue_from_message(message)
+            if raw_date_issue and "date_of_birth" not in review_rejected:
+                review_rejected["date_of_birth"] = message.strip()
+                review_reasons["date_of_birth"] = raw_date_issue
+            elif has_conflicting_date_mentions(message) and "date_of_birth" not in review_rejected:
+                review_rejected["date_of_birth"] = message.strip()
+                review_reasons["date_of_birth"] = "conflicting_date_mentions"
 
             # Rule-based fallback: try to extract fields the LLM missed
             target_field = _match_field_from_text(message)
@@ -1517,39 +1973,23 @@ class ChatbotService:
                     if colon_match:
                         raw_val = colon_match.group(1).strip()
                 if raw_val:
-                    validated = _validate_field(target_field, raw_val, raw_input=message)
-                    if validated is not None:
-                        app_data[target_field] = validated
-                    else:
-                        review_rejected[target_field] = raw_val
+                    merge_review_candidate(target_field, raw_val)
 
             # Direct DOB extraction from the message
             dob_m = re.search(r'(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})', message)
-            if dob_m:
+            if dob_m and not date_of_birth_issue_from_message(message) and not has_conflicting_date_mentions(message):
                 raw_dob = f"{dob_m.group(1)}/{dob_m.group(2)}/{dob_m.group(3)}"
-                validated_dob = _validate_field("date_of_birth", raw_dob)
-                if validated_dob:
-                    app_data["date_of_birth"] = validated_dob
-                    review_rejected.pop("date_of_birth", None)
-                elif "date_of_birth" not in review_rejected:
-                    review_rejected["date_of_birth"] = raw_dob
-            elif not dob_m:
+                merge_review_candidate("date_of_birth", raw_dob)
+            elif not dob_m and not date_of_birth_issue_from_message(message) and not has_conflicting_date_mentions(message):
                 dob_m2 = re.search(r'(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})', message)
                 if dob_m2:
                     raw_dob = f"{dob_m2.group(1)}-{dob_m2.group(2)}-{dob_m2.group(3)}"
-                    validated_dob = _validate_field("date_of_birth", raw_dob)
-                    if validated_dob:
-                        app_data["date_of_birth"] = validated_dob
-                        review_rejected.pop("date_of_birth", None)
-                    elif "date_of_birth" not in review_rejected:
-                        review_rejected["date_of_birth"] = raw_dob
+                    merge_review_candidate("date_of_birth", raw_dob)
 
             # Direct phone extraction (supports +CC formats and plain 10-digit)
             phone_m = re.search(r'(\+?\d[\d\s\-]{7,15}\d)', message)
             if phone_m and "emergency_contact_phone" not in (llm_result.get("extracted_fields") or {}):
-                validated_phone = _validate_field("emergency_contact_phone", phone_m.group(1))
-                if validated_phone:
-                    app_data["emergency_contact_phone"] = validated_phone
+                merge_review_candidate("emergency_contact_phone", phone_m.group(1))
 
             new_fields = _app_fields(app_data)
             for f in ALL_FIELDS:
@@ -1559,7 +1999,7 @@ class ChatbotService:
             missing_m, _ = _get_missing_fields(new_fields)
 
             if review_rejected:
-                rejection_parts = [_rejection_message(k, v) for k, v in review_rejected.items()]
+                rejection_parts = [_rejection_message(k, v, review_reasons.get(k)) for k, v in review_rejected.items()]
                 if changed_fields:
                     labels = [f.replace("_", " ").title() for f in changed_fields]
                     history.append({
@@ -1598,25 +2038,32 @@ class ChatbotService:
             session.conversation_history = history
             session.application_data = app_data
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
         messages = _build_messages(session, message)
-        llm_result = await _call_llm(messages)
+        llm_result = await trace_candidate_extraction(_call_llm, messages)
 
         app_data = dict(session.application_data or {})
-        rejected_fields = {}
-        for key, value in (llm_result.get("extracted_fields") or {}).items():
-            if value is None or value == "":
-                continue
-            if app_data.get(key) and str(value).lower() == str(app_data[key]).lower():
-                continue
-            validated = _validate_field(key, str(value), raw_input=message)
-            if validated is not None:
-                app_data[key] = validated
-            else:
-                if not app_data.get(key):
-                    rejected_fields[key] = str(value)
+        fields_before_turn = _app_fields(app_data)
+        app_data, rejected = trace_validated_merge(merge_validated_fields,
+            app_data,
+            llm_result.get("extracted_fields") or {},
+            raw_input=message,
+            allow_bare_name=allow_bare_student_name,
+        )
+        rejected_fields = {key: raw for key, (raw, _reason) in rejected.items()}
+        rejected_reasons = {key: reason for key, (_raw, reason) in rejected.items()}
+
+        # A date may be rejected from the raw input even if the model failed to
+        # return a DOB candidate; keep the correction request deterministic.
+        raw_date_issue = date_of_birth_issue_from_message(message)
+        if raw_date_issue and "date_of_birth" not in rejected_fields:
+            rejected_fields["date_of_birth"] = message.strip()
+            rejected_reasons["date_of_birth"] = raw_date_issue
+        elif has_conflicting_date_mentions(message) and "date_of_birth" not in rejected_fields:
+            rejected_fields["date_of_birth"] = message.strip()
+            rejected_reasons["date_of_birth"] = "conflicting_date_mentions"
 
         # Rule-based fallback: catch fields the LLM missed
         msg_stripped = message.strip()
@@ -1632,14 +2079,7 @@ class ChatbotService:
                     app_data["grade_applying_for"] = grade_val
                     fallback_extracted.append("grade_applying_for")
 
-        if not app_data.get("gender") and "gender" not in (llm_result.get("extracted_fields") or {}):
-            msg_lower = msg_stripped.lower()
-            if any(w in msg_lower for w in ("my son", "his name", "boy", "he is", "he's")):
-                app_data["gender"] = "Male"
-                fallback_extracted.append("gender")
-            elif any(w in msg_lower for w in ("my daughter", "her name", "girl", "she is", "she's")):
-                app_data["gender"] = "Female"
-                fallback_extracted.append("gender")
+        # Do not infer a gender value from relationship words or pronouns.
 
         phone_match_fb = re.search(r'(\+?\d[\d\s\-]{7,15}\d)', msg_stripped)
         if phone_match_fb and "emergency_contact_phone" not in (llm_result.get("extracted_fields") or {}):
@@ -1648,7 +2088,7 @@ class ChatbotService:
                 app_data["emergency_contact_phone"] = validated_phone
                 fallback_extracted.append("emergency_contact_phone")
 
-        if "date_of_birth" not in (llm_result.get("extracted_fields") or {}) and "date_of_birth" not in rejected_fields:
+        if "date_of_birth" not in (llm_result.get("extracted_fields") or {}) and "date_of_birth" not in rejected_fields and not date_of_birth_issue_from_message(message) and not has_conflicting_date_mentions(message):
             dob_m = re.search(r'(?<!\d)(\d{4})[-/:.](\d{1,2})[-/:.](\d{1,2})(?!\d)', msg_stripped)
             if not dob_m:
                 dob_m2 = re.search(r'(?<!\d)(\d{1,2})[-/:.](\d{1,2})[-/:.](\d{4})(?!\d)', msg_stripped)
@@ -1685,8 +2125,38 @@ class ChatbotService:
                 bot_message = f"Got it, noted {', '.join(labels)}! Let me check what's next."
 
         if rejected_fields:
-            rejection_parts = [_rejection_message(k, v) for k, v in rejected_fields.items()]
+            rejection_parts = [_rejection_message(k, v, rejected_reasons.get(k)) for k, v in rejected_fields.items()]
             bot_message = " ".join(rejection_parts)
+        required_completion_cache: dict[tuple[str, frozenset[str]], bool] = {}
+        already_gave_details = bool(
+            re.search(r"(?i)\b(already gave|already told|provided).{0,30}\b(name|details)\b", message)
+        )
+        if session.current_topic in TOPIC_FIELDS and not rejected_fields:
+            required_for_topic = {
+                field for field in TOPIC_FIELDS[session.current_topic]
+                if field in REQUIRED_FIELDS
+            }
+            completion_key = (session.current_topic, frozenset(required_for_topic))
+            required_complete = trace_required_fields(
+                required_fields_complete, app_data, required_for_topic
+            )
+            required_completion_cache[completion_key] = required_complete
+            if not required_complete:
+                next_question = _build_dynamic_transition(session.current_topic, app_data)
+                updated_labels = [
+                    f"{field.replace('_', ' ').title()}: {app_data[field]}"
+                    for field in ALL_FIELDS
+                    if fields_before_turn.get(field) != app_data.get(field) and app_data.get(field)
+                ]
+                acknowledgement = (
+                    f"Thanks, I’ve noted {', '.join(updated_labels)}. "
+                    if updated_labels else ""
+                )
+                if already_gave_details and not app_data.get("student_full_name"):
+                    acknowledgement = "I’m sorry, I don’t have the student’s name saved in this chat. "
+                bot_message = acknowledgement + next_question
+        if already_gave_details and not rejected_fields and session.current_topic not in TOPIC_FIELDS:
+            bot_message = _build_dynamic_transition(session.current_topic, _app_fields(app_data))
         last_bot = next(
             (m["content"] for m in reversed(history) if m["role"] == "assistant"),
             None,
@@ -1721,34 +2191,42 @@ class ChatbotService:
                     f for f in TOPIC_FIELDS[current_topic]
                     if f in REQUIRED_FIELDS
                 ]
-                all_required_done = all(app_data.get(f) for f in required_for_topic)
-                if all_required_done:
+                completion_key = (current_topic, frozenset(required_for_topic))
+                if completion_key in required_completion_cache:
+                    all_required_done = required_completion_cache.pop(completion_key)
+                else:
+                    all_required_done = trace_required_fields(
+                        required_fields_complete, app_data, set(required_for_topic)
+                    )
+                if all_required_done and not rejected_fields:
+                    validated_now = _app_fields(app_data)
                     optional_for_topic = [
                         f for f in TOPIC_FIELDS[current_topic]
-                        if f in OPTIONAL_FIELDS and not app_data.get(f)
+                        if f in OPTIONAL_FIELDS and not validated_now.get(f)
                     ]
                     if optional_for_topic:
-                        opt_labels = [f.replace("_", " ").title() for f in optional_for_topic]
-                        history.append({
+                        next_opt_q = _build_dynamic_transition(current_topic, validated_now)
+                        updated_labels = [
+                            f"{field.replace('_', ' ').title()}: {validated_now[field]}"
+                            for field in ALL_FIELDS
+                            if fields_before_turn.get(field) != validated_now.get(field) and validated_now.get(field)
+                        ]
+                        ack = (
+                            f"Thanks, I’ve noted {', '.join(updated_labels)}. "
+                            if updated_labels and not topic_advanced else ""
+                        )
+                        history[-1] = {
                             "role": "assistant",
-                            "content": (
-                                f"Before we move on — these are optional but helpful: "
-                                f"{', '.join(opt_labels)}. "
-                                f"Would you like to provide any of these, or say 'skip' to continue?"
-                            ),
-                        })
+                            "content": ack + next_opt_q,
+                        }
                         break
                     nxt = _next_topic(current_topic)
                     if nxt:
                         current_topic = nxt
                         topic_advanced = True
                         advanced_this_round = True
-            elif llm_result.get("topic_complete") and current_topic not in TOPIC_FIELDS:
-                nxt = _next_topic(current_topic)
-                if nxt:
-                    current_topic = nxt
-                    topic_advanced = True
-                    advanced_this_round = True
+            # Topic advancement is derived from backend state and explicit
+            # workflow actions. The model's topic_complete is advisory only.
             if not advanced_this_round:
                 break
 
@@ -1778,13 +2256,21 @@ class ChatbotService:
 
         session.conversation_history = history
         session.application_data = app_data
+        if session.current_topic != current_topic:
+            trace_state_transition(session.current_topic, current_topic)
         session.current_topic = current_topic
         session.updated_at = datetime.now(timezone.utc)
-        await self.db.flush()
+        await trace_persistence(self.db, "chatbot_session_flush")
 
         return self._session_to_response(session)
 
     async def get_summary(self, session_id: UUID, parent_id: UUID) -> dict:
+        return await trace_parent_chatbot_operation(
+            "chatbot.summary",
+            lambda: self._get_summary(session_id, parent_id),
+        )
+
+    async def _get_summary(self, session_id: UUID, parent_id: UUID) -> dict:
         session = await self._get_session(session_id, parent_id)
         raw = session.application_data or {}
         fields = _app_fields(raw)
@@ -1800,6 +2286,12 @@ class ChatbotService:
         }
 
     async def switch_to_form(self, session_id: UUID, parent_id: UUID) -> dict:
+        return await trace_parent_chatbot_operation(
+            "chatbot.switch_to_form",
+            lambda: self._switch_to_form(session_id, parent_id),
+        )
+
+    async def _switch_to_form(self, session_id: UUID, parent_id: UUID) -> dict:
         session = await self.db.scalar(
             select(ChatbotSession).where(
                 ChatbotSession.id == session_id,
@@ -1813,7 +2305,7 @@ class ChatbotService:
         if session.status in ("active", "completed"):
             session.status = "switched_to_form"
             session.updated_at = datetime.now(timezone.utc)
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
 
         return {
             "form_data": app_data,
@@ -1821,6 +2313,12 @@ class ChatbotService:
         }
 
     async def list_sessions(self, parent_id: UUID) -> list[dict]:
+        return await trace_parent_chatbot_operation(
+            "chatbot.sessions.list",
+            lambda: self._list_sessions(parent_id),
+        )
+
+    async def _list_sessions(self, parent_id: UUID) -> list[dict]:
         from app.models.application import Application
         from app.models.application_school import ApplicationSchool
 
@@ -1842,7 +2340,7 @@ class ChatbotService:
                 continue
 
             submitted_count = 0
-            if s.status == "completed" and student_name:
+            if s.status in ("submitted", "completed") and student_name:
                 apps = (await self.db.scalars(
                     select(Application).where(
                         Application.parent_id == parent_id,
@@ -1872,6 +2370,12 @@ class ChatbotService:
         return result
 
     async def delete_sessions(self, session_ids: list[UUID], parent_id: UUID) -> dict:
+        return await trace_parent_chatbot_operation(
+            "chatbot.sessions.delete",
+            lambda: self._delete_sessions(session_ids, parent_id),
+        )
+
+    async def _delete_sessions(self, session_ids: list[UUID], parent_id: UUID) -> dict:
         from sqlalchemy import delete as sa_delete
         result = await self.db.execute(
             sa_delete(ChatbotSession).where(
@@ -1879,10 +2383,16 @@ class ChatbotService:
                 ChatbotSession.parent_id == parent_id,
             )
         )
-        await self.db.flush()
+        await trace_persistence(self.db, "chatbot_session_flush")
         return {"deleted": result.rowcount}
 
     async def resume_session(self, session_id: UUID, parent_id: UUID) -> dict:
+        return await trace_parent_chatbot_operation(
+            "chatbot.resume",
+            lambda: self._resume_session(session_id, parent_id),
+        )
+
+    async def _resume_session(self, session_id: UUID, parent_id: UUID) -> dict:
         session = await self.db.scalar(
             select(ChatbotSession).where(
                 ChatbotSession.id == session_id,
@@ -1921,7 +2431,7 @@ class ChatbotService:
                     for c in children
                 ]
             session.application_data = app_data
-            await self.db.flush()
+            await trace_persistence(self.db, "chatbot_session_flush")
         return self._session_to_response(session)
 
     async def _get_session(self, session_id: UUID, parent_id: UUID) -> ChatbotSession:
