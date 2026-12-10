@@ -43,4 +43,5 @@
 - Do not replace existing JSONL/guide/coverage files.
 
 ## Output format per phase
-End each phase with: files changed, tests run (collected/passed/failed/skipped), what is still unverified. Be brief.
+End each phase with: files changed, tests run (collected/passed/failed/skipped), what is still unverified. Be brief.Never read API_KEYS_AND_SERVICES.md or any file containing key values.
+Test venv: /tmp/enrolment-test-venv only. No --upload, no --confirm-live without explicit user approval.
