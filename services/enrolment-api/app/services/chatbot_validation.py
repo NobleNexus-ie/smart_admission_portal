@@ -47,6 +47,16 @@ class FieldValidation:
         return self.value is not None
 
 
+def _normalize_name(text: str) -> str:
+    """Collapse internal whitespace and title-case name tokens."""
+    return re.sub(r"\s+", " ", text).strip().title()
+
+
+def _name_key(value: object) -> str:
+    """Case- and whitespace-insensitive comparison key for names."""
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
 def _parse_date(value: str) -> tuple[date | None, str | None]:
     """Parse unambiguous date forms; numeric day/month ambiguity is rejected."""
     raw = re.sub(r"(?i)(\d)(st|nd|rd|th)\b", r"\1", value.strip())
@@ -221,10 +231,12 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         return FieldValidation(BOARD_ALIASES.get(board, text))
     if key == "nationality":
         return FieldValidation(text.title())
+    if key in {"student_full_name", "emergency_contact_name"}:
+        return FieldValidation(_normalize_name(text))
     if key == "previous_marks":
         return FieldValidation(text)
-    # Names, contact names, school names, and sensitive free-text answers have
-    # no approved character/range restrictions; reject only empty values.
+    # School names and sensitive free-text answers have no approved
+    # character/range restrictions; reject only empty values.
     return FieldValidation(text)
 
 
@@ -272,6 +284,11 @@ def merge_validated_fields(
             if re.search(r"(?i)\b(?:both need admission|and my (?:son|daughter|child))\b", raw_input):
                 rejected[key] = (str(value), "ambiguous_student_referent")
                 continue
+            existing_name = updated.get("student_full_name")
+            if existing_name and _name_key(value) == _name_key(existing_name):
+                # Redundant re-extraction of the already-stored name must not
+                # trigger a name conflict or block other valid fields.
+                continue
             has_parent_intro = bool(re.search(
                 r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]m|this\s+is)\b",
                 raw_input,
@@ -284,12 +301,13 @@ def merge_validated_fields(
                 rejected[key] = (str(value), "parent_name_not_student_name")
                 continue
             is_bare_name = bool(re.fullmatch(r"[\w.'’\-]+(?:\s+[\w.'’\-]+){0,3}[.!]?", raw_input.strip()))
-            # Name-introduction phrases carry an explicit field relation; do
-            # not mistake them for context-dependent one-word answers.
-            is_bare_name = is_bare_name and not bool(re.match(
-                r"(?i)^\s*(?:it['’]?s|my\s+(?:child(?:['’]s)?|son|daughter)(?:['’]s)?\s+name\s+is)\b",
+            # Name-introduction or correction phrases carry an explicit field
+            # relation; do not mistake them for context-dependent bare names.
+            has_explicit_name_phrase = bool(re.search(
+                r"(?i)\b(?:it['’]?s|its|(?:child|student|son|daughter|his|her|full)?\s*name\s+(?:is|to)|(?:change|update|correct|fix|set|edit)\s+(?:the\s+|student['’]?s?\s+|child['’]?s?\s+)?(?:full\s+)?name\s+(?:to|is)|(?:called|named))\b",
                 raw_input,
             ))
+            is_bare_name = is_bare_name and not has_explicit_name_phrase
             if is_bare_name and not allow_bare_name:
                 rejected[key] = (str(value), "ambiguous_student_name")
                 continue

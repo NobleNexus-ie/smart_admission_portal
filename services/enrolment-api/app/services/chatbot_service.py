@@ -1033,6 +1033,8 @@ def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> s
             return "That date is incomplete. Please provide the exact day, month, and year."
         if reason == "conflicting_date_mentions":
             return "I found two different dates of birth in your message. Which exact date should I use?"
+        if reason == "future_date":
+            return f'The date of birth "{raw_value}" is in the future. Please provide a valid past date (e.g., 15/03/2010).'
         try:
             dt = datetime.strptime(raw_value, "%Y-%m-%d")
             if dt > datetime.now():
@@ -2089,25 +2091,30 @@ class ChatbotService:
                 fallback_extracted.append("emergency_contact_phone")
 
         if "date_of_birth" not in (llm_result.get("extracted_fields") or {}) and "date_of_birth" not in rejected_fields and not date_of_birth_issue_from_message(message) and not has_conflicting_date_mentions(message):
+            raw_dob_candidate: str | None = None
             dob_m = re.search(r'(?<!\d)(\d{4})[-/:.](\d{1,2})[-/:.](\d{1,2})(?!\d)', msg_stripped)
-            if not dob_m:
+            if dob_m:
+                raw_dob_candidate = f"{dob_m.group(1)}-{dob_m.group(2).zfill(2)}-{dob_m.group(3).zfill(2)}"
+            else:
                 dob_m2 = re.search(r'(?<!\d)(\d{1,2})[-/:.](\d{1,2})[-/:.](\d{4})(?!\d)', msg_stripped)
                 if dob_m2:
-                    raw = f"{dob_m2.group(3)}-{dob_m2.group(2).zfill(2)}-{dob_m2.group(1).zfill(2)}"
-                    validated_dob = _validate_field("date_of_birth", raw)
-                    if validated_dob:
-                        app_data["date_of_birth"] = validated_dob
-                        fallback_extracted.append("date_of_birth")
-                    else:
-                        rejected_fields["date_of_birth"] = raw
-            else:
-                raw = f"{dob_m.group(1)}-{dob_m.group(2).zfill(2)}-{dob_m.group(3).zfill(2)}"
-                validated_dob = _validate_field("date_of_birth", raw)
-                if validated_dob:
-                    app_data["date_of_birth"] = validated_dob
+                    raw_dob_candidate = f"{dob_m2.group(1)}/{dob_m2.group(2)}/{dob_m2.group(3)}"
+                else:
+                    dob_spelled = re.search(
+                        r'(?i)\b(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4})\b',
+                        msg_stripped,
+                    )
+                    if dob_spelled:
+                        raw_dob_candidate = dob_spelled.group(0)
+            if raw_dob_candidate:
+                dob_result = _deterministic_validate_field("date_of_birth", raw_dob_candidate, raw_input=message)
+                if dob_result.valid:
+                    app_data["date_of_birth"] = dob_result.value
                     fallback_extracted.append("date_of_birth")
                 else:
-                    rejected_fields["date_of_birth"] = raw
+                    rejected_fields["date_of_birth"] = raw_dob_candidate
+                    if dob_result.reason:
+                        rejected_reasons["date_of_birth"] = dob_result.reason
 
         bot_message = llm_result["message"]
 
@@ -2126,7 +2133,15 @@ class ChatbotService:
 
         if rejected_fields:
             rejection_parts = [_rejection_message(k, v, rejected_reasons.get(k)) for k, v in rejected_fields.items()]
-            bot_message = " ".join(rejection_parts)
+            updated_labels = [
+                f"{field.replace('_', ' ').title()}: {app_data[field]}"
+                for field in ALL_FIELDS
+                if fields_before_turn.get(field) != app_data.get(field) and app_data.get(field)
+            ]
+            if updated_labels:
+                bot_message = f"Thanks, I’ve noted {', '.join(updated_labels)}. " + " ".join(rejection_parts)
+            else:
+                bot_message = " ".join(rejection_parts)
         required_completion_cache: dict[tuple[str, frozenset[str]], bool] = {}
         already_gave_details = bool(
             re.search(r"(?i)\b(already gave|already told|provided).{0,30}\b(name|details)\b", message)
@@ -2453,7 +2468,15 @@ class ChatbotService:
         raw_data = session.application_data or {}
         fields = _app_fields(raw_data)
         missing_m, missing_o = _get_missing_fields(fields)
-        children = [] if raw_data.get("_skip_child_match") else (raw_data.get("_children") or [])
+        has_student_progress = any(
+            fields.get(field)
+            for field in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
+        )
+        children = (
+            []
+            if raw_data.get("_skip_child_match") or has_student_progress
+            else (raw_data.get("_children") or [])
+        )
         selected_school_ids = raw_data.get("_selected_school_ids") or []
         already_submitted_school_ids = raw_data.get("_already_submitted_school_ids") or []
         return {

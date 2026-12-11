@@ -174,14 +174,9 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.resume(id);
       applyResponse(res);
-      if (
-        res.children &&
-        res.children.length > 0 &&
-        !res.application_data?.student_full_name &&
-        res.status === 'active'
-      ) {
-        setShowChildPicker(true);
-      }
+      setShowChildPicker(
+        Boolean(res.children && res.children.length > 0 && res.status === 'active'),
+      );
       if (res.current_topic === 'schools' || res.current_topic === 'documents') {
         await loadSchools(id);
       }
@@ -201,9 +196,7 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.start();
       applyResponse(res);
-      if (res.children && res.children.length > 0) {
-        setShowChildPicker(true);
-      }
+      setShowChildPicker(Boolean(res.children && res.children.length > 0));
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
@@ -218,7 +211,11 @@ export function ChatbotPage() {
     setCompleteness(res.completeness);
     setAppData(res.application_data);
     setSessionStatus(res.status);
-    setChildren(res.children || []);
+    const nextChildren = res.children || [];
+    setChildren(nextChildren);
+    if (nextChildren.length === 0) {
+      setShowChildPicker(false);
+    }
     setMissingMandatory(res.missing_mandatory || []);
     if (res.selected_school_ids?.length) {
       setSelectedSchoolIds(new Set(res.selected_school_ids));

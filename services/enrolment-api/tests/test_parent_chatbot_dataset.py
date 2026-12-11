@@ -1185,4 +1185,329 @@ def test_select_schools_rejects_invalid_and_inactive_school_ids_before_transitio
     assert session.application_data.get("_selected_school_ids") == [str(active_school.id)]
 
 
+class ChildPickerFlowDB:
+    def __init__(self, saved_children):
+        self.parent_id = uuid4()
+        self.session = SimpleNamespace(parent_id=self.parent_id)
+        self.saved_children = saved_children
+        self.flush_count = 0
+
+    def add(self, obj):
+        if getattr(obj, "id", None) is None:
+            obj.id = uuid4()
+        self.session = obj
+
+    async def flush(self):
+        self.flush_count += 1
+
+    async def scalar(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is chatbot_service.ChatbotSession:
+            return self.session
+        if entity is chatbot_service.ParentProfile:
+            return None
+        return 0
+
+    async def scalars(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is chatbot_service.ChatbotSession:
+            return FakeScalars([])
+        if entity is chatbot_service.Child:
+            return FakeScalars(self.saved_children)
+        raise AssertionError(f"Unexpected scalars entity: {entity}")
+
+
+def _synthetic_saved_child():
+    return SimpleNamespace(
+        id=uuid4(),
+        full_name="Aarav Test",
+        date_of_birth="2016-05-10",
+        gender="Male",
+        nationality="Indian",
+        previous_school_name=None,
+        previous_board=None,
+        previous_grade=None,
+        previous_marks=None,
+        medical_conditions=None,
+        special_needs=None,
+    )
+
+
+def test_child_picker_present_on_start_and_greeting_then_hidden_after_name_turn(monkeypatch):
+    saved_child = _synthetic_saved_child()
+    db = ChildPickerFlowDB([saved_child])
+    client, _ = make_api(db, monkeypatch, extracted_fields={}, topic_complete=False)
+
+    llm_outputs = iter([
+        {"message": "Welcome! Select a child or tell me their name.", "extracted_fields": {}, "topic_complete": False},
+        {"message": "Hello! Please share your child's full name.", "extracted_fields": {}, "topic_complete": False},
+        {
+            "message": "Thanks! What is Riya Patel's date of birth?",
+            "extracted_fields": {"student_full_name": "Riya Patel"},
+            "topic_complete": False,
+        },
+    ])
+
+    async def fake_llm(_messages):
+        return next(llm_outputs)
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_llm)
+
+    start_res = client.post("/api/v1/chatbot/start")
+    assert start_res.status_code == 200, start_res.text
+    start_body = start_res.json()
+    session_id = start_body["session_id"]
+    assert len(start_body["children"]) == 1
+    assert start_body["children"][0]["id"] == str(saved_child.id)
+
+    greeting_res = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": session_id, "message": "hi"},
+    )
+    assert greeting_res.status_code == 200, greeting_res.text
+    greeting_body = greeting_res.json()
+    assert greeting_body["application_data"] == {}
+    assert len(greeting_body["children"]) == 1
+    assert greeting_body["children"][0]["id"] == str(saved_child.id)
+
+    name_res = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": session_id, "message": "My child's name is Riya Patel"},
+    )
+    assert name_res.status_code == 200, name_res.text
+    name_body = name_res.json()
+    assert name_body["application_data"]["student_full_name"] == "Riya Patel"
+    assert name_body["children"] == []
+
+
+def test_child_picker_select_child_on_fresh_session_still_prefills(monkeypatch):
+    saved_child = _synthetic_saved_child()
+    db = ChildPickerFlowDB([saved_child])
+    client, _ = make_api(db, monkeypatch, extracted_fields={}, topic_complete=False)
+
+    start_res = client.post("/api/v1/chatbot/start")
+    assert start_res.status_code == 200, start_res.text
+    start_body = start_res.json()
+    session_id = start_body["session_id"]
+    assert len(start_body["children"]) == 1
+
+    select_res = client.post(
+        "/api/v1/chatbot/select-child",
+        json={"session_id": session_id, "child_id": str(saved_child.id)},
+    )
+    assert select_res.status_code == 200, select_res.text
+    select_body = select_res.json()
+    assert select_body["application_data"]["student_full_name"] == "Aarav Test"
+    assert select_body["application_data"]["date_of_birth"] == "2016-05-10"
+    assert select_body["application_data"]["gender"] == "Male"
+    assert select_body["application_data"]["nationality"] == "Indian"
+    assert select_body["children"] == []
+
+
+def test_exact_magesh_dob_flow_with_reextracted_name_accepts_dob(monkeypatch):
+    """Reproduce: 'hi' -> 'its magesh' -> '09/08/2006' -> '8 august 2006' with re-extracted 'Magesh'."""
+    db = ChildPickerFlowDB([])
+    client, _ = make_api(db, monkeypatch, extracted_fields={}, topic_complete=False)
+
+    llm_outputs = iter([
+        {"message": "Welcome! What is your child's full name?", "extracted_fields": {}, "topic_complete": False},
+        {"message": "Hello! What is your child's full name?", "extracted_fields": {}, "topic_complete": False},
+        {"message": "Thanks! What is the date of birth?", "extracted_fields": {"student_full_name": "magesh"}, "topic_complete": False},
+        {"message": "Got it.", "extracted_fields": {"date_of_birth": "09/08/2006"}, "topic_complete": False},
+        {
+            "message": "Thanks!",
+            "extracted_fields": {"student_full_name": "Magesh", "date_of_birth": "2006-08-08"},
+            "topic_complete": False,
+        },
+    ])
+
+    async def fake_llm(_messages):
+        return next(llm_outputs)
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_llm)
+
+    start_res = client.post("/api/v1/chatbot/start")
+    assert start_res.status_code == 200, start_res.text
+    session_id = start_res.json()["session_id"]
+
+    r1 = client.post("/api/v1/chatbot/respond", json={"session_id": session_id, "message": "hi"})
+    assert r1.status_code == 200
+    assert r1.json()["application_data"] == {}
+
+    r2 = client.post("/api/v1/chatbot/respond", json={"session_id": session_id, "message": "its magesh"})
+    assert r2.status_code == 200
+    assert r2.json()["application_data"]["student_full_name"] == "Magesh"
+
+    r3 = client.post("/api/v1/chatbot/respond", json={"session_id": session_id, "message": "09/08/2006"})
+    assert r3.status_code == 200
+    assert "date_of_birth" not in r3.json()["application_data"]
+    r3_reply = r3.json()["conversation_history"][-1]["content"].lower()
+    assert "9 august 2006" in r3_reply or "spell out the month" in r3_reply
+
+    r4 = client.post("/api/v1/chatbot/respond", json={"session_id": session_id, "message": "8 august 2006"})
+    assert r4.status_code == 200
+    r4_body = r4.json()
+    assert r4_body["application_data"]["student_full_name"] == "Magesh"
+    assert r4_body["application_data"]["date_of_birth"] == "2006-08-08"
+    r4_reply = r4_body["conversation_history"][-1]["content"].lower()
+    assert "not sure which child" not in r4_reply
+
+
+def test_conflicting_name_candidate_does_not_block_valid_dob_in_same_turn(monkeypatch):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {"student_full_name": "magesh"},
+            "conversation_history": [
+                {"role": "assistant", "content": "What is Magesh's date of birth?"},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(
+        db,
+        monkeypatch,
+        extracted_fields={"student_full_name": "Kiran", "date_of_birth": "2006-08-08"},
+        topic_complete=False,
+    )
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "8 august 2006"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["application_data"]["student_full_name"] == "Magesh"
+    assert body["application_data"]["date_of_birth"] == "2006-08-08"
+    reply = body["conversation_history"][-1]["content"]
+    assert "2006-08-08" in reply
+
+
+def test_same_name_repeated_with_case_and_whitespace_variants_does_not_conflict(monkeypatch):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {"student_full_name": "magesh"},
+            "conversation_history": [
+                {"role": "assistant", "content": "What is your child's date of birth?"},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(
+        db,
+        monkeypatch,
+        extracted_fields={"student_full_name": "  MAGESH  "},
+        topic_complete=False,
+    )
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "  MAGESH  "},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["application_data"]["student_full_name"] == "Magesh"
+    reply = body["conversation_history"][-1]["content"].lower()
+    assert "not sure which child" not in reply
+
+
+def test_name_correction_with_different_name_updates_and_title_cases(monkeypatch):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {"student_full_name": "Magesh"},
+            "conversation_history": [
+                {"role": "assistant", "content": "What is your child's date of birth?"},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(
+        db,
+        monkeypatch,
+        extracted_fields={"student_full_name": "  ravi   kumar "},
+        topic_complete=False,
+    )
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "change name to ravi kumar"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["application_data"]["student_full_name"] == "Ravi Kumar"
+    reply = body["conversation_history"][-1]["content"].lower()
+    assert "not sure which child" not in reply
+
+
+@pytest.mark.parametrize(
+    ("user_message", "extracted", "expected_dob"),
+    [
+        ("8 august 2006", {"date_of_birth": "8 august 2006"}, "2006-08-08"),
+        ("8 august 2006", {}, "2006-08-08"),
+        ("25/12/2010", {"date_of_birth": "25/12/2010"}, "2010-12-25"),
+        ("25-12-2010", {"date_of_birth": "25-12-2010"}, "2010-12-25"),
+        ("25/12/2010", {}, "2010-12-25"),
+        ("25-12-2010", {}, "2010-12-25"),
+    ],
+)
+def test_dob_spelled_out_and_unambiguous_numeric_formats_accepted(
+    monkeypatch, user_message, extracted, expected_dob
+):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {"student_full_name": "Magesh"},
+            "conversation_history": [
+                {"role": "assistant", "content": "What is Magesh's date of birth?"},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(db, monkeypatch, extracted_fields=extracted, topic_complete=False)
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": user_message},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["application_data"]["date_of_birth"] == expected_dob
+
+
+@pytest.mark.parametrize(
+    ("user_message", "extracted"),
+    [
+        ("25/12/2035", {"date_of_birth": "2035-12-25"}),
+        ("25/12/2035", {}),
+        ("15 August 2035", {"date_of_birth": "15 August 2035"}),
+    ],
+)
+def test_future_dob_rejected_and_not_saved(monkeypatch, user_message, extracted):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {"student_full_name": "Magesh"},
+            "conversation_history": [
+                {"role": "assistant", "content": "What is Magesh's date of birth?"},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(db, monkeypatch, extracted_fields=extracted, topic_complete=False)
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": user_message},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "date_of_birth" not in body["application_data"]
+    reply = body["conversation_history"][-1]["content"].lower()
+    assert "future" in reply
+
+
+
+
 
