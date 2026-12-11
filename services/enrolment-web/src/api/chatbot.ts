@@ -18,6 +18,23 @@ export interface ChildOption {
   special_needs: string | null;
 }
 
+export interface SchoolFilters {
+  board: string;
+  city: string;
+  name: string;
+}
+
+export interface SchoolSearchResponse {
+  school_filters: SchoolFilters;
+  schools: SchoolResult[];
+}
+
+export interface RejectedCorrection {
+  kept_value: string;
+  attempted_value: string;
+  reason?: string;
+}
+
 export interface ChatbotResponse {
   session_id: string;
   message: string;
@@ -31,7 +48,9 @@ export interface ChatbotResponse {
   children: ChildOption[];
   selected_school_ids: string[];
   already_submitted_school_ids: string[];
-  school_filters?: { board?: string; city?: string; area?: string };
+  school_filters?: SchoolFilters;
+  schools?: SchoolResult[];
+  rejected_corrections?: Record<string, RejectedCorrection>;
 }
 
 export interface ChatSummary {
@@ -42,6 +61,7 @@ export interface ChatSummary {
   missing_mandatory: string[];
   missing_optional: string[];
   status: string;
+  rejected_corrections?: Record<string, RejectedCorrection>;
 }
 
 export interface SwitchToFormResponse {
@@ -128,8 +148,9 @@ export const chatbotApi = {
     board?: string;
     city?: string;
     area?: string;
+    name?: string;
   }) => {
-    const { data } = await apiClient.get<SchoolResult[]>(
+    const { data } = await apiClient.get<SchoolSearchResponse>(
       '/chatbot/search-schools',
       { params: { session_id, ...filters } },
     );

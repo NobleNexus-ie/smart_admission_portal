@@ -111,8 +111,9 @@ async def search_schools(
     board: str | None = Query(None),
     city: str | None = Query(None),
     area: str | None = Query(None),
+    name: str | None = Query(None),
 ):
     return await ChatbotService(db).search_schools(
         session_id, parent_id_from(current),
-        grade=grade, board=board, city=city, area=area,
+        grade=grade, board=board, city=city, area=area, name=name,
     )

@@ -40,6 +40,8 @@ const OPTIONAL_FIELDS = new Set([
   'special_needs',
 ]);
 
+const NONE_ANSWER_FIELDS = new Set(['medical_conditions', 'special_needs']);
+
 const SECTIONS = [
   {
     title: 'Student Details',
@@ -342,21 +344,42 @@ export function ChatbotSummaryPage() {
             </h2>
           </div>
           <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
-            {section.fields.map((field) => (
-              <div key={field}>
-                <dt className="text-slate-500">
-                  {FIELD_LABELS[field] || field}
-                  {OPTIONAL_FIELDS.has(field) && (
-                    <span className="ml-1 text-xs text-slate-400">
-                      (Optional)
-                    </span>
+            {section.fields.map((field) => {
+              const value = summary.application_data[field];
+              const isOptional = OPTIONAL_FIELDS.has(field);
+              const isEmpty = !value;
+              const isNoneVal = value === 'None' || value === 'No';
+              const isSkippedOptional =
+                isOptional && (isEmpty || (isNoneVal && !NONE_ANSWER_FIELDS.has(field)));
+              const isExplicitNone = isOptional && isNoneVal && NONE_ANSWER_FIELDS.has(field);
+              const displayValue = isSkippedOptional
+                ? 'Not provided'
+                : isExplicitNone
+                  ? 'None'
+                  : value || '—';
+              const isMuted = isSkippedOptional || isExplicitNone || isEmpty;
+              const rejectedNote = summary.rejected_corrections?.[field];
+              return (
+                <div key={field}>
+                  <dt className="text-slate-500">
+                    {FIELD_LABELS[field] || field}
+                    {isOptional && (
+                      <span className="ml-1 text-xs text-slate-400">
+                        (Optional)
+                      </span>
+                    )}
+                  </dt>
+                  <dd className={`font-medium ${isMuted ? 'text-slate-400' : 'text-slate-900'}`}>
+                    {displayValue}
+                  </dd>
+                  {rejectedNote && (
+                    <p className="mt-0.5 text-xs text-amber-700">
+                      Kept {rejectedNote.kept_value} (ignored invalid update: &ldquo;{rejectedNote.attempted_value}&rdquo;)
+                    </p>
                   )}
-                </dt>
-                <dd className="font-medium text-slate-900">
-                  {summary.application_data[field] || '—'}
-                </dd>
-              </div>
-            ))}
+                </div>
+              );
+            })}
           </dl>
         </section>
       ))}

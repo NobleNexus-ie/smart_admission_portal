@@ -9,6 +9,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
+
+from app.config import get_settings
 
 
 CHATBOT_FIELDS = frozenset({
@@ -19,6 +22,17 @@ CHATBOT_FIELDS = frozenset({
 })
 
 VALID_GENDERS = {"male": "Male", "female": "Female", "other": "Other"}
+GENDER_ALIASES = {"boy": "Male", "girl": "Female"}
+_GENDER_CONTENT_WORDS = frozenset({
+    "gender", "sex", "male", "female", "other", "boy", "girl",
+    "son", "daughter", "he", "she", "him", "her", "his",
+    "man", "woman", "ladka", "ladki", "beta", "beti",
+    "mixed", "nonbinary", "trans", "transgender",
+})
+_NEGATED_GENDER_RE = re.compile(
+    r"(?i)(?<![a-z])(?:not|no|isn['’]t|is\s+not|ain['’]t|aren['’]t|are\s+not|wasn['’]t|was\s+not|never)"
+    r"\s+(?:a\s+|an\s+|the\s+)?(?:male|female|other|boy|girl)(?![a-z])"
+)
 VALID_GRADES = {
     "nursery": "Nursery", "lkg": "LKG", "ukg": "UKG",
     **{f"grade {n}": f"Grade {n}" for n in range(1, 13)},
@@ -37,6 +51,19 @@ BOARD_ALIASES = {
 }
 
 
+_MONTH_NAMES = frozenset({
+    "january", "jan", "february", "feb", "march", "mar", "april", "apr",
+    "may", "june", "jun", "july", "jul", "august", "aug",
+    "september", "sep", "sept", "october", "oct", "november", "nov",
+    "december", "dec",
+})
+_TWO_DIGIT_DATE_PATTERNS = (
+    r"(?<!\d)\d{1,2}[/.-]\d{1,2}[/.-]\d{2}(?!\d)",
+    r"(?i)\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{2}\b",
+    r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{2}\b",
+)
+
+
 @dataclass(frozen=True)
 class FieldValidation:
     value: str | None
@@ -45,6 +72,71 @@ class FieldValidation:
     @property
     def valid(self) -> bool:
         return self.value is not None
+
+
+@dataclass(frozen=True)
+class GradeAgeCheck:
+    fits: bool
+    dob: str
+    grade: str
+    cutoff_date: str
+    age_years: int
+    age_months: int
+    min_age_years: int
+    relaxation_months: int
+
+
+def _now_utc() -> datetime:
+    """Return current UTC time; isolated as a helper for deterministic clock mocking."""
+    return datetime.now(timezone.utc)
+
+
+def today_in_app_tz() -> date:
+    """Return today's date in the configured application timezone."""
+    settings = get_settings()
+    return _now_utc().astimezone(ZoneInfo(settings.APP_TIMEZONE)).date()
+
+
+def admission_cutoff_date() -> date:
+    """Return the configured admission cut-off date for ADMISSION_SESSION_YEAR."""
+    settings = get_settings()
+    month_str, day_str = settings.ADMISSION_CUTOFF_MONTH_DAY.split("-", 1)
+    return date(settings.ADMISSION_SESSION_YEAR, int(month_str), int(day_str))
+
+
+def age_at_date(dob: date, reference: date) -> tuple[int, int]:
+    """Return completed (years, months) of age on reference date."""
+    years = reference.year - dob.year
+    months = reference.month - dob.month
+    if reference.day < dob.day:
+        months -= 1
+    if months < 0:
+        years -= 1
+        months += 12
+    return years, months
+
+
+def check_grade_age_fit(dob_iso: str, grade: str) -> GradeAgeCheck | None:
+    """Evaluate Layer 2 grade-age fit against the configured session cut-off."""
+    settings = get_settings()
+    min_age = settings.GRADE_MIN_AGE.get(grade)
+    if min_age is None:
+        return None
+    dob = date.fromisoformat(dob_iso)
+    cutoff = admission_cutoff_date()
+    age_years, age_months = age_at_date(dob, cutoff)
+    actual_months = age_years * 12 + age_months
+    min_months = min_age * 12 - settings.RELAXATION_MONTHS
+    return GradeAgeCheck(
+        fits=actual_months >= min_months,
+        dob=dob_iso,
+        grade=grade,
+        cutoff_date=cutoff.isoformat(),
+        age_years=age_years,
+        age_months=age_months,
+        min_age_years=min_age,
+        relaxation_months=settings.RELAXATION_MONTHS,
+    )
 
 
 def _normalize_name(text: str) -> str:
@@ -58,10 +150,11 @@ def _name_key(value: object) -> str:
 
 
 def _parse_date(value: str) -> tuple[date | None, str | None]:
-    """Parse unambiguous date forms; numeric day/month ambiguity is rejected."""
+    """Parse unambiguous date forms; apply Layer 1 sanity checks."""
     raw = re.sub(r"(?i)(\d)(st|nd|rd|th)\b", r"\1", value.strip())
     iso = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
     numeric = re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})", raw)
+    numeric_two_digit = re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{2})", raw)
     formats = ("%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y")
     parsed: date | None = None
     if iso:
@@ -80,6 +173,8 @@ def _parse_date(value: str) -> tuple[date | None, str | None]:
             parsed = date(year, month_num, day_num)
         except ValueError:
             return None, "invalid_calendar_date"
+    elif numeric_two_digit:
+        return None, "two_digit_year"
     else:
         normalized = re.sub(r"[,]+", " ", raw)
         normalized = re.sub(r"\s+", " ", normalized)
@@ -90,11 +185,34 @@ def _parse_date(value: str) -> tuple[date | None, str | None]:
             except ValueError:
                 continue
         if parsed is None:
+            two_digit_spelled = re.fullmatch(
+                r"(?i)(?:\d{1,2}\s+([a-z]+)\s+\d{2}|([a-z]+)\s+\d{1,2}\s+\d{2})",
+                normalized,
+            )
+            if two_digit_spelled:
+                month_token = (two_digit_spelled.group(1) or two_digit_spelled.group(2) or "").casefold()
+                if month_token in _MONTH_NAMES:
+                    return None, "two_digit_year"
+            four_digit_spelled = re.fullmatch(
+                r"(?i)(?:\d{1,2}\s+([a-z]+)\s+\d{4}|([a-z]+)\s+\d{1,2}\s+\d{4})",
+                normalized,
+            )
+            if four_digit_spelled:
+                month_token = (four_digit_spelled.group(1) or four_digit_spelled.group(2) or "").casefold()
+                if month_token in _MONTH_NAMES:
+                    return None, "invalid_calendar_date"
             return None, "incomplete_or_unrecognized_date"
-    if parsed > datetime.now(timezone.utc).date():
+    today = today_in_app_tz()
+    if parsed > today:
         return None, "future_date"
-    # The previously implemented two-year minimum is intentionally omitted:
-    # the supplied guide marks that admission rule as awaiting product approval.
+    if parsed == today:
+        return None, "today_date"
+    settings = get_settings()
+    age_years, _ = age_at_date(parsed, admission_cutoff_date())
+    if age_years < settings.MIN_PLAUSIBLE_AGE_YEARS:
+        return None, "implausible_age_too_young"
+    if age_years > settings.MAX_PLAUSIBLE_AGE_YEARS:
+        return None, "implausible_age_too_old"
     return parsed, None
 
 
@@ -139,6 +257,8 @@ def date_of_birth_issue_from_message(raw_input: str) -> str | None:
         rf"(?i)\b(?:he|she|they|my\s+(?:son|daughter|child)|the\s+child)\s+(?:is|turns|has\s+turned)\s+{age_number}\s*(?:years?|yrs?)(?:\s+old)?\b",
         rf"(?i)\b(?:he|she|they|my\s+(?:son|daughter|child)|the\s+child)\s+(?:is|turns|has\s+turned)\s+{age_number}\b",
     )
+    if not has_explicit_date and any(re.search(pattern, raw_input) for pattern in _TWO_DIGIT_DATE_PATTERNS):
+        return "two_digit_year"
     if not has_explicit_date and any(re.search(pattern, raw_input) for pattern in age_patterns):
         return "approximate_age_is_not_a_date"
     return None
@@ -169,6 +289,80 @@ def grade_input_issue_from_message(raw_input: str) -> str | None:
     return None
 
 
+def message_has_gender_content(raw_input: str) -> bool:
+    """Return True when the user's message mentions gender or gender-related terms."""
+    if not raw_input:
+        return False
+    words = set(re.findall(r"[a-zA-Z]+", raw_input.casefold()))
+    return bool(words & _GENDER_CONTENT_WORDS) or "non-binary" in raw_input.casefold()
+
+
+def has_negated_gender_mention(raw_input: str) -> bool:
+    """Return True when the user's message explicitly negates a gender term."""
+    return bool(raw_input and _NEGATED_GENDER_RE.search(raw_input))
+
+
+def _message_targets_field(
+    key: str, raw_value: str, raw_input: str, reason: str | None = None
+) -> bool:
+    """Return True only when raw_input plausibly attempted to set the given field."""
+    if not raw_input or not raw_input.strip():
+        return True
+    if reason == "ambiguous_referent":
+        return True
+    lowered = raw_input.casefold()
+    val_clean = raw_value.strip().casefold()
+    if len(val_clean) >= 2 and val_clean in lowered:
+        return True
+
+    if key == "gender":
+        return message_has_gender_content(raw_input)
+    if key == "date_of_birth":
+        return bool(
+            date_of_birth_issue_from_message(raw_input)
+            or has_conflicting_date_mentions(raw_input)
+            or re.search(
+                r"(?i)\b(?:dob|birth|birthday|born|age|years?|yrs?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\d",
+                raw_input,
+            )
+        )
+    if key == "student_full_name":
+        if re.search(
+            r"(?i)\b(?:name|child|student|son|daughter|kid|called|named|my\s+name|i\s+am|i['’]m|this\s+is)\b",
+            raw_input,
+        ):
+            return True
+        val_tokens = {w for w in re.findall(r"[a-zA-Z]+", val_clean) if len(w) >= 2}
+        msg_tokens = set(re.findall(r"[a-zA-Z]+", lowered))
+        return bool(val_tokens and (val_tokens & msg_tokens))
+    if key == "grade_applying_for":
+        return bool(
+            grade_input_issue_from_message(raw_input)
+            or re.search(r"(?i)\b(?:grade|class|std|standard|nursery|lkg|ukg|kg|kindergarten)\b|\d", raw_input)
+        )
+    if key == "emergency_contact_phone":
+        return bool(re.search(r"(?i)\b(?:phone|mobile|contact|number|call)\b|\d", raw_input))
+    if key == "emergency_contact_name":
+        if re.search(
+            r"(?i)\b(?:emergency|contact|mother|mom|father|dad|parent|guardian|uncle|aunt|grandparent|call|name)\b",
+            raw_input,
+        ):
+            return True
+        val_tokens = {w for w in re.findall(r"[a-zA-Z]+", val_clean) if len(w) >= 2}
+        msg_tokens = set(re.findall(r"[a-zA-Z]+", lowered))
+        return bool(val_tokens and (val_tokens & msg_tokens))
+    if key == "nationality":
+        if re.search(r"(?i)\b(?:nationality|citizen|country)\b", raw_input):
+            return True
+        val_tokens = {w for w in re.findall(r"[a-zA-Z]+", val_clean) if len(w) >= 2}
+        msg_tokens = set(re.findall(r"[a-zA-Z]+", lowered))
+        return bool(val_tokens and (val_tokens & msg_tokens))
+
+    val_tokens = {w for w in re.findall(r"[a-zA-Z0-9]+", val_clean) if len(w) >= 2}
+    msg_tokens = set(re.findall(r"[a-zA-Z0-9]+", lowered))
+    return bool(val_tokens and (val_tokens & msg_tokens))
+
+
 def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldValidation:
     """Return a normalized value only when it passes deterministic checks."""
     if key not in CHATBOT_FIELDS:
@@ -180,11 +374,14 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         return FieldValidation(None, "empty_value")
 
     if key == "gender":
-        normalized = VALID_GENDERS.get(text.casefold())
+        if has_negated_gender_mention(raw_input):
+            return FieldValidation(None, "negated_gender_mention")
+        cf = text.casefold()
+        normalized = VALID_GENDERS.get(cf) or GENDER_ALIASES.get(cf)
         if not normalized:
             return FieldValidation(None, "unsupported_gender")
         # Relationship words are not treated as an explicit gender answer.
-        explicit = re.search(r"(?i)(?<![a-z])(male|female|other)(?![a-z])", raw_input)
+        explicit = re.search(r"(?i)(?<![a-z])(male|female|other|boy|girl)(?![a-z])", raw_input)
         if raw_input and not explicit:
             return FieldValidation(None, "gender_inference_requires_confirmation")
         return FieldValidation(normalized)
@@ -274,15 +471,24 @@ def merge_validated_fields(
     rejected: dict[str, tuple[str, str]] = {}
     date_issue = date_of_birth_issue_from_message(raw_input)
     conflicting_dates = has_conflicting_date_mentions(raw_input)
+    def _record_rejection(field_key: str, raw_val: object, reason: str) -> None:
+        raw_str = str(raw_val)
+        if _message_targets_field(field_key, raw_str, raw_input, reason):
+            rejected[field_key] = (raw_str, reason)
+
     for key, value in candidates.items():
         if value is None or value == "":
             continue
+        if key == "gender" and updated.get("gender") and raw_input and not message_has_gender_content(raw_input):
+            # Drop empty/stale/unsupported gender candidates silently when a
+            # valid gender is already stored and the message has no gender content.
+            continue
         if re.search(r"(?i)\bsame as before\b", raw_input):
-            rejected[key] = (str(value), "ambiguous_referent")
+            _record_rejection(key, value, "ambiguous_referent")
             continue
         if key == "student_full_name":
             if re.search(r"(?i)\b(?:both need admission|and my (?:son|daughter|child))\b", raw_input):
-                rejected[key] = (str(value), "ambiguous_student_referent")
+                _record_rejection(key, value, "ambiguous_student_referent")
                 continue
             existing_name = updated.get("student_full_name")
             if existing_name and _name_key(value) == _name_key(existing_name):
@@ -298,7 +504,7 @@ def merge_validated_fields(
                 raw_input,
             ))
             if has_parent_intro and not has_child_referent:
-                rejected[key] = (str(value), "parent_name_not_student_name")
+                _record_rejection(key, value, "parent_name_not_student_name")
                 continue
             is_bare_name = bool(re.fullmatch(r"[\w.'’\-]+(?:\s+[\w.'’\-]+){0,3}[.!]?", raw_input.strip()))
             # Name-introduction or correction phrases carry an explicit field
@@ -309,21 +515,25 @@ def merge_validated_fields(
             ))
             is_bare_name = is_bare_name and not has_explicit_name_phrase
             if is_bare_name and not allow_bare_name:
-                rejected[key] = (str(value), "ambiguous_student_name")
+                _record_rejection(key, value, "ambiguous_student_name")
                 continue
         if key == "grade_applying_for":
             grade_issue = grade_input_issue_from_message(raw_input)
             if grade_issue:
-                rejected[key] = (str(value), grade_issue)
+                _record_rejection(key, value, grade_issue)
                 continue
         if key == "date_of_birth" and (date_issue or conflicting_dates):
-            rejected[key] = (str(value), "conflicting_date_mentions" if conflicting_dates else date_issue or "invalid_date")
+            _record_rejection(
+                key,
+                value,
+                "conflicting_date_mentions" if conflicting_dates else date_issue or "invalid_date",
+            )
             continue
         result = validate_field(key, value, raw_input=raw_input)
         if result.valid:
             updated[key] = result.value
         else:
-            rejected[key] = (str(value), result.reason or "invalid_value")
+            _record_rejection(key, value, result.reason or "invalid_value")
     return updated, rejected
 
 

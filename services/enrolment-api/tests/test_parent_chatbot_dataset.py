@@ -1508,6 +1508,567 @@ def test_future_dob_rejected_and_not_saved(monkeypatch, user_message, extracted)
     assert "future" in reply
 
 
+@pytest.mark.parametrize(
+    "junk_gender",
+    ["Male", "unknown", "mixed", "   ", "", None],
+)
+def test_gender_saved_then_nationality_with_junk_gender_candidate_has_no_stale_rejection(
+    monkeypatch, junk_gender
+):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+            },
+            "conversation_history": [
+                {"role": "assistant", "content": "What is your child's gender? Please say Male, Female, or Other."},
+            ],
+        }
+    })
+    db = ChatDB(session)
+
+    # Turn 1: user provides gender -> saved as Male, bot asks nationality.
+    client1, _ = make_api(
+        db,
+        monkeypatch,
+        extracted_fields={"gender": "Male"},
+        topic_complete=False,
+    )
+    resp1 = client1.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "Male"},
+    )
+    assert resp1.status_code == 200, resp1.text
+    body1 = resp1.json()
+    assert body1["application_data"]["gender"] == "Male"
+    assert "nationality" in body1["conversation_history"][-1]["content"].lower()
+
+    # Turn 2: user sends "america" while model also emits a stale/junk/empty gender candidate.
+    client2, _ = make_api(
+        db,
+        monkeypatch,
+        extracted_fields={"nationality": "America", "gender": junk_gender},
+        topic_complete=False,
+    )
+    resp2 = client2.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "america"},
+    )
+    assert resp2.status_code == 200, resp2.text
+    body2 = resp2.json()
+    assert body2["application_data"]["gender"] == "Male"
+    assert body2["application_data"]["nationality"] == "America"
+    reply2 = body2["conversation_history"][-1]["content"].lower()
+    assert "won't guess" not in reply2
+    assert "won’t guess" not in reply2
+    assert "not a recognized gender" not in reply2
+    assert "supported option" not in reply2
+
+
+@pytest.mark.parametrize(
+    ("user_message", "extracted"),
+    [
+        ("not female", {"gender": "Female"}),
+        ("not female", {"gender": "Male"}),
+        ("no male", {"gender": "Male"}),
+        ("isn't male", {"gender": "Male"}),
+        ("isn't male", {}),
+    ],
+)
+def test_negated_gender_mentions_are_not_saved_and_ask_confirmation(
+    monkeypatch, user_message, extracted
+):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+            },
+            "conversation_history": [
+                {"role": "assistant", "content": "What is your child's gender? Please say Male, Female, or Other."},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(db, monkeypatch, extracted_fields=extracted, topic_complete=False)
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": user_message},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "gender" not in body["application_data"]
+    reply = body["conversation_history"][-1]["content"].lower()
+    assert "male" in reply and "female" in reply and "other" in reply
+
+
+@pytest.mark.parametrize(
+    ("user_message", "extracted", "expected_gender"),
+    [
+        ("female", {"gender": "Female"}, "Female"),
+        ("boy", {"gender": "Male"}, "Male"),
+        ("boy", {"gender": "boy"}, "Male"),
+        ("it's female", {"gender": "Female"}, "Female"),
+    ],
+)
+def test_plain_gender_mentions_still_save(
+    monkeypatch, user_message, extracted, expected_gender
+):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+            },
+            "conversation_history": [
+                {"role": "assistant", "content": "What is your child's gender? Please say Male, Female, or Other."},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    client, _ = make_api(db, monkeypatch, extracted_fields=extracted, topic_complete=False)
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": user_message},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["application_data"]["gender"] == expected_gender
+    reply = body["conversation_history"][-1]["content"].lower()
+    assert "won't guess" not in reply
+    assert "won’t guess" not in reply
+    assert "not a recognized gender" not in reply
+
+
+def test_academic_topic_transition_preface_appears_only_on_topic_change(monkeypatch):
+    session = ChatSession({
+        "input": {
+            "current_topic": "student_details",
+            "application_data": {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+                "gender": "Male",
+            },
+            "conversation_history": [
+                {"role": "assistant", "content": chatbot_service._FIELD_PROMPTS["nationality"]},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    preface = chatbot_service._TOPIC_PREFACES["academic_history"]
+
+    # Turn 1: complete student_details -> transitions to academic_history with preface once.
+    client1, _ = make_api(db, monkeypatch, extracted_fields={"nationality": "Indian"}, topic_complete=False)
+    resp1 = client1.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": "Indian"})
+    assert resp1.status_code == 200, resp1.text
+    body1 = resp1.json()
+    assert body1["current_topic"] == "academic_history"
+    reply1 = body1["conversation_history"][-1]["content"]
+    assert preface in reply1
+
+    # Turn 2: answer grade within academic_history -> preface must NOT repeat.
+    client2, _ = make_api(db, monkeypatch, extracted_fields={"grade_applying_for": "Grade 6"}, topic_complete=False)
+    resp2 = client2.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": "6"})
+    assert resp2.status_code == 200, resp2.text
+    body2 = resp2.json()
+    assert body2["current_topic"] == "academic_history"
+    assert body2["application_data"]["grade_applying_for"] == "Grade 6"
+    reply2 = body2["conversation_history"][-1]["content"]
+    assert preface not in reply2
+    assert reply2.strip() != reply1.strip()
+
+
+def test_bare_affirmative_to_optional_question_narrows_to_single_detail_without_loop(monkeypatch):
+    initial_q = chatbot_service._FIELD_PROMPTS["previous_school_name"]
+    session = ChatSession({
+        "input": {
+            "current_topic": "academic_history",
+            "application_data": {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+                "gender": "Male",
+                "nationality": "Indian",
+                "grade_applying_for": "Grade 6",
+            },
+            "conversation_history": [
+                {"role": "assistant", "content": initial_q},
+            ],
+        }
+    })
+    db = ChatDB(session)
+
+    # Turn 1: bare "yes" must not save "Yes" and must narrow instead of repeating the identical question.
+    client1, _ = make_api(db, monkeypatch, extracted_fields={}, topic_complete=False)
+    resp1 = client1.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": "yes"})
+    assert resp1.status_code == 200, resp1.text
+    body1 = resp1.json()
+    assert "previous_school_name" not in body1["application_data"]
+    reply1 = body1["conversation_history"][-1]["content"]
+    assert reply1.strip() != initial_q.strip()
+    assert "school" in reply1.lower()
+    assert "board" not in reply1.lower() and "marks" not in reply1.lower()
+
+    # Turn 2: unrecognized filler must trigger generic loop guard (never repeat identical reply).
+    client2, _ = make_api(db, monkeypatch, extracted_fields={}, topic_complete=False)
+    resp2 = client2.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": "hmm"})
+    assert resp2.status_code == 200, resp2.text
+    body2 = resp2.json()
+    assert "previous_school_name" not in body2["application_data"]
+    reply2 = body2["conversation_history"][-1]["content"]
+    assert reply2.strip() != reply1.strip()
+
+    # Turn 3: provide school name -> saved, then bare "no" declines only previous_board.
+    client3, _ = make_api(
+        db, monkeypatch, extracted_fields={"previous_school_name": "Green Valley"}, topic_complete=False
+    )
+    resp3 = client3.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": "Green Valley"})
+    assert resp3.status_code == 200, resp3.text
+    body3 = resp3.json()
+    assert body3["application_data"]["previous_school_name"] == "Green Valley"
+
+    client4, _ = make_api(db, monkeypatch, extracted_fields={}, topic_complete=False)
+    resp4 = client4.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": "no"})
+    assert resp4.status_code == 200, resp4.text
+    body4 = resp4.json()
+    assert body4["application_data"]["previous_board"] == "None"
+    assert "previous_marks" not in body4["application_data"]
+    assert body4["current_topic"] == "academic_history"
+
+
+@pytest.mark.parametrize(
+    ("start_topic", "target_topic", "initial_data", "turns"),
+    [
+        (
+            "student_details",
+            "academic_history",
+            {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+                "gender": "Male",
+            },
+            [
+                ("Indian", {"nationality": "Indian"}),
+                ("6", {"grade_applying_for": "Grade 6"}),
+                ("yes", {}),
+                ("Green Valley", {"previous_school_name": "Green Valley"}),
+                ("no", {}),
+                ("88%", {"previous_marks": "88%"}),
+            ],
+        ),
+        (
+            "academic_history",
+            "additional_info",
+            {
+                "student_full_name": "Arjun Kumar",
+                "date_of_birth": "2015-03-15",
+                "gender": "Male",
+                "nationality": "Indian",
+                "grade_applying_for": "Grade 6",
+                "previous_school_name": "Green Valley",
+                "previous_board": "CBSE",
+            },
+            [
+                ("90%", {"previous_marks": "90%"}),
+                ("Priya Kumar", {"emergency_contact_name": "Priya Kumar"}),
+                ("9876543210", {"emergency_contact_phone": "9876543210"}),
+                ("yes", {}),
+                ("Mild asthma", {"medical_conditions": "Mild asthma"}),
+                ("no", {}),
+            ],
+        ),
+    ],
+)
+def test_multiturn_topics_never_repeat_preface_or_identical_bot_messages(
+    monkeypatch, start_topic, target_topic, initial_data, turns
+):
+    first_missing = next(f for f in chatbot_service.TOPIC_FIELDS[start_topic] if not initial_data.get(f))
+    session = ChatSession({
+        "input": {
+            "current_topic": start_topic,
+            "application_data": dict(initial_data),
+            "conversation_history": [
+                {"role": "assistant", "content": chatbot_service._FIELD_PROMPTS[first_missing]},
+            ],
+        }
+    })
+    db = ChatDB(session)
+    preface = chatbot_service._TOPIC_PREFACES[target_topic]
+    preface_turns = []
+
+    for idx, (user_msg, extracted) in enumerate(turns):
+        client, _ = make_api(db, monkeypatch, extracted_fields=extracted, topic_complete=False)
+        resp = client.post("/api/v1/chatbot/respond", json={"session_id": str(session.id), "message": user_msg})
+        assert resp.status_code == 200, resp.text
+        reply = resp.json()["conversation_history"][-1]["content"]
+        if preface in reply:
+            preface_turns.append(idx)
+
+    # Preface appears at most once — only on the topic-transition turn (turn 0).
+    assert preface_turns == [0]
+
+    # No two consecutive assistant messages are identical.
+    assistant_msgs = [
+        m["content"].strip()
+        for m in session.conversation_history
+        if m["role"] == "assistant"
+    ]
+    for prev_msg, next_msg in zip(assistant_msgs, assistant_msgs[1:]):
+        assert prev_msg != next_msg, f"Repeated identical bot message: {prev_msg!r}"
+
+
+def _make_school_filter_fixtures():
+    return [
+        School(
+            id=uuid4(),
+            name="Lotus CBSE Public School",
+            board="CBSE",
+            area="Indiranagar",
+            city="Bengaluru",
+            state="Karnataka",
+            status="active",
+            grades_offered=["Grade 1", "Grade 5"],
+            required_documents=[],
+        ),
+        School(
+            id=uuid4(),
+            name="Sunrise CBSE Academy",
+            board="CBSE",
+            area="Adyar",
+            city="Chennai",
+            state="Tamil Nadu",
+            status="active",
+            grades_offered=["Grade 1", "Grade 5"],
+            required_documents=[],
+        ),
+        School(
+            id=uuid4(),
+            name="Dormant CBSE Campus",
+            board="CBSE",
+            area="Koramangala",
+            city="Bengaluru",
+            state="Karnataka",
+            status="inactive",
+            grades_offered=["Grade 1"],
+            required_documents=[],
+        ),
+        School(
+            id=uuid4(),
+            name="Maple ICSE International",
+            board="ICSE",
+            area="Whitefield",
+            city="Bengaluru",
+            state="Karnataka",
+            status="active",
+            grades_offered=["Grade 1", "Grade 5"],
+            required_documents=[],
+        ),
+        School(
+            id=uuid4(),
+            name="Harbor ICSE High",
+            board="ICSE",
+            area="Velachery",
+            city="Chennai",
+            state="Tamil Nadu",
+            status="active",
+            grades_offered=["Grade 1", "Grade 5"],
+            required_documents=[],
+        ),
+    ]
+
+
+class SchoolFilterDB(ChatDB):
+    """Fake async DB that evaluates School SELECT WHERE clauses against synthetic fixtures."""
+
+    def __init__(self, session: ChatSession, schools: list[School]):
+        super().__init__(session)
+        self.schools = list(schools)
+
+    async def scalars(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is not School:
+            raise AssertionError(f"Unexpected scalars entity: {entity}")
+
+        compiled = statement.compile()
+        sql_text = str(compiled).lower()
+        params = compiled.params
+
+        matched = list(self.schools)
+        for key, value in params.items():
+            key_l = key.lower()
+            if "status" in key_l:
+                if isinstance(value, (list, tuple, set)):
+                    matched = [s for s in matched if s.status in value]
+                else:
+                    matched = [s for s in matched if s.status == value]
+            elif "board" in key_l:
+                matched = [s for s in matched if s.board == value]
+            elif "city" in key_l:
+                needle = str(value).strip("%").lower()
+                matched = [s for s in matched if needle in (s.city or "").lower()]
+            elif "name" in key_l:
+                needle = str(value).strip("%").lower()
+                matched = [s for s in matched if needle in (s.name or "").lower()]
+            elif "area" in key_l:
+                needle = str(value).strip("%").lower()
+                matched = [s for s in matched if needle in (s.area or "").lower()]
+
+        assert "schools.status =" in sql_text, f"Expected active-only status predicate, got: {sql_text}"
+        matched.sort(key=lambda s: s.name)
+        return FakeScalars(matched)
+
+
+def _make_schools_session() -> ChatSession:
+    return ChatSession({
+        "input": {
+            "current_topic": "schools",
+            "application_data": {
+                "student_full_name": "Aarav Test",
+                "date_of_birth": "2016-05-10",
+                "gender": "Male",
+                "grade_applying_for": "Grade 5",
+                "emergency_contact_name": "Priya Test",
+                "emergency_contact_phone": "+919876543210",
+            },
+            "conversation_history": [],
+        }
+    })
+
+
+def test_school_filter_manual_icse_then_chat_only_cbse(monkeypatch):
+    fixtures = _make_school_filter_fixtures()
+    session = _make_schools_session()
+    db = SchoolFilterDB(session, fixtures)
+    client, llm_calls = make_api(db, monkeypatch)
+
+    # Step 1: Manual ICSE dropdown filter
+    manual_resp = client.get(
+        "/api/v1/chatbot/search-schools",
+        params={"session_id": str(session.id), "board": "ICSE"},
+    )
+    assert manual_resp.status_code == 200, manual_resp.text
+    manual_body = manual_resp.json()
+    expected_icse_ids = {str(s.id) for s in fixtures if s.status == "active" and s.board == "ICSE"}
+    assert manual_body["school_filters"]["board"] == "ICSE"
+    assert {s["id"] for s in manual_body["schools"]} == expected_icse_ids
+
+    # Step 2: Chat "show me only cbse schools" replaces board=CBSE and returns all active CBSE schools
+    chat_resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "show me only cbse schools"},
+    )
+    assert chat_resp.status_code == 200, chat_resp.text
+    chat_body = chat_resp.json()
+    expected_cbse_ids = {str(s.id) for s in fixtures if s.status == "active" and s.board == "CBSE"}
+    assert chat_body["school_filters"] == {"board": "CBSE", "city": "", "name": ""}
+    assert {s["id"] for s in chat_body["schools"]} == expected_cbse_ids
+    assert all(s["board"] == "CBSE" and s["status"] == "active" for s in chat_body["schools"])
+    assert llm_calls == []
+
+
+def test_school_filter_preserves_unmentioned_fields_and_reply_lists_only_returned_schools(monkeypatch):
+    fixtures = _make_school_filter_fixtures()
+    session = _make_schools_session()
+    db = SchoolFilterDB(session, fixtures)
+    client, llm_calls = make_api(db, monkeypatch)
+
+    # Set manual board=ICSE and city=Bengaluru
+    manual_resp = client.get(
+        "/api/v1/chatbot/search-schools",
+        params={"session_id": str(session.id), "board": "ICSE", "city": "Bengaluru"},
+    )
+    assert manual_resp.status_code == 200, manual_resp.text
+    assert manual_resp.json()["school_filters"] == {"board": "ICSE", "city": "Bengaluru", "name": ""}
+
+    # Chat mentions only board -> board replaced by CBSE, city persists
+    chat_resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "only cbse"},
+    )
+    assert chat_resp.status_code == 200, chat_resp.text
+    body = chat_resp.json()
+    assert body["school_filters"] == {"board": "CBSE", "city": "Bengaluru", "name": ""}
+
+    expected_schools = [
+        s for s in fixtures if s.status == "active" and s.board == "CBSE" and s.city == "Bengaluru"
+    ]
+    returned_names = {s["name"] for s in body["schools"]}
+    assert returned_names == {s.name for s in expected_schools}
+
+    reply = body["message"]
+    assert str(len(expected_schools)) in reply
+    for s in fixtures:
+        if s.name in returned_names:
+            assert s.name in reply
+        else:
+            assert s.name not in reply
+    assert llm_calls == []
+
+
+def test_school_filter_zero_results_offers_clear(monkeypatch):
+    fixtures = _make_school_filter_fixtures()
+    session = _make_schools_session()
+    db = SchoolFilterDB(session, fixtures)
+    client, llm_calls = make_api(db, monkeypatch)
+
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "show me schools in Atlantis"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["school_filters"]["city"] == "Atlantis"
+    assert body["schools"] == []
+    reply_lower = body["message"].lower()
+    assert "0" in reply_lower or "no active schools" in reply_lower
+    assert "clear" in reply_lower or "reset" in reply_lower
+    for s in fixtures:
+        assert s.name not in body["message"]
+    assert llm_calls == []
+
+
+@pytest.mark.parametrize("reset_phrase", ["clear filters", "reset", "all schools"])
+def test_school_filter_reset_clears_all_filters(monkeypatch, reset_phrase):
+    fixtures = _make_school_filter_fixtures()
+    session = _make_schools_session()
+    db = SchoolFilterDB(session, fixtures)
+    client, llm_calls = make_api(db, monkeypatch)
+
+    # Apply manual filters first
+    manual_resp = client.get(
+        "/api/v1/chatbot/search-schools",
+        params={"session_id": str(session.id), "board": "ICSE", "city": "Chennai", "name": "Harbor"},
+    )
+    assert manual_resp.status_code == 200, manual_resp.text
+    assert manual_resp.json()["school_filters"] == {"board": "ICSE", "city": "Chennai", "name": "Harbor"}
+
+    # Reset via chat
+    reset_resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": reset_phrase},
+    )
+    assert reset_resp.status_code == 200, reset_resp.text
+    body = reset_resp.json()
+    expected_active = [s for s in fixtures if s.status == "active"]
+    assert body["school_filters"] == {"board": "", "city": "", "name": ""}
+    assert {s["id"] for s in body["schools"]} == {str(s.id) for s in expected_active}
+    assert all(s["status"] == "active" for s in body["schools"])
+    for s in fixtures:
+        if s.status == "active":
+            assert s.name in body["message"]
+        else:
+            assert s.name not in body["message"]
+    assert llm_calls == []
+
+
+
+
+
 
 
 

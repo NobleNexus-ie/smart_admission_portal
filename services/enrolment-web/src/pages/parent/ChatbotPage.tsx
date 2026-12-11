@@ -29,6 +29,8 @@ import {
   type ChatbotResponse,
   type ChatMessage,
   type ChildOption,
+  type RejectedCorrection,
+  type SchoolFilters,
   type SchoolResult,
   type SessionListItem,
 } from '@/api/chatbot';
@@ -75,6 +77,8 @@ const OPTIONAL_FIELDS = new Set([
   'special_needs',
 ]);
 
+const NONE_ANSWER_FIELDS = new Set(['medical_conditions', 'special_needs']);
+
 const EXTRA_DOC_LABELS: Record<string, string> = {
   transfer_certificate: 'Transfer Certificate',
   previous_marksheet: 'Previous Marksheet',
@@ -102,6 +106,7 @@ export function ChatbotPage() {
   const [currentTopic, setCurrentTopic] = useState('welcome');
   const [completeness, setCompleteness] = useState(0);
   const [appData, setAppData] = useState<Record<string, string>>({});
+  const [rejectedCorrections, setRejectedCorrections] = useState<Record<string, RejectedCorrection>>({});
   const [sessionStatus, setSessionStatus] = useState<string>('active');
   const [children, setChildren] = useState<ChildOption[]>([]);
   const [missingMandatory, setMissingMandatory] = useState<string[]>([]);
@@ -122,6 +127,8 @@ export function ChatbotPage() {
   const [schoolSearch, setSchoolSearch] = useState('');
   const [schoolFilterBoard, setSchoolFilterBoard] = useState('');
   const [schoolFilterCity, setSchoolFilterCity] = useState('');
+  const schoolReqIdRef = useRef(0);
+  const filterTimerRef = useRef<number | undefined>(undefined);
 
   // Document upload state
   const [birthCert, setBirthCert] = useState<File | null>(null);
@@ -137,6 +144,11 @@ export function ChatbotPage() {
     } else {
       loadSessions();
     }
+    return () => {
+      if (filterTimerRef.current !== undefined) {
+        window.clearTimeout(filterTimerRef.current);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -177,7 +189,7 @@ export function ChatbotPage() {
       setShowChildPicker(
         Boolean(res.children && res.children.length > 0 && res.status === 'active'),
       );
-      if (res.current_topic === 'schools' || res.current_topic === 'documents') {
+      if ((res.current_topic === 'schools' || res.current_topic === 'documents') && res.schools === undefined) {
         await loadSchools(id);
       }
     } catch (e) {
@@ -204,12 +216,24 @@ export function ChatbotPage() {
     }
   }
 
+  function applySchoolState(filters?: SchoolFilters, list?: SchoolResult[]) {
+    if (filters !== undefined) {
+      setSchoolFilterBoard(filters.board || '');
+      setSchoolFilterCity(filters.city || '');
+      setSchoolSearch(filters.name || '');
+    }
+    if (list !== undefined) {
+      setSchools(list);
+    }
+  }
+
   function applyResponse(res: ChatbotResponse) {
     setSessionId(res.session_id);
     setMessages(res.conversation_history);
     setCurrentTopic(res.current_topic);
     setCompleteness(res.completeness);
     setAppData(res.application_data);
+    setRejectedCorrections(res.rejected_corrections || {});
     setSessionStatus(res.status);
     const nextChildren = res.children || [];
     setChildren(nextChildren);
@@ -223,23 +247,49 @@ export function ChatbotPage() {
     if (res.already_submitted_school_ids?.length) {
       setAlreadySubmittedSchoolIds(new Set(res.already_submitted_school_ids));
     }
-    if (res.school_filters) {
-      setSchoolFilterBoard(res.school_filters.board || '');
-      setSchoolFilterCity(res.school_filters.city || '');
-      loadSchools(res.session_id, res.school_filters);
+    if (res.school_filters !== undefined || res.schools !== undefined) {
+      if (filterTimerRef.current !== undefined) {
+        window.clearTimeout(filterTimerRef.current);
+        filterTimerRef.current = undefined;
+      }
+      schoolReqIdRef.current += 1;
+      applySchoolState(res.school_filters, res.schools);
     }
   }
 
-  async function loadSchools(sid: string, filters?: { board?: string; city?: string; area?: string }) {
+  async function loadSchools(
+    sid: string,
+    filters?: { board?: string; city?: string; area?: string; name?: string },
+  ) {
+    const reqId = ++schoolReqIdRef.current;
     setSchoolsLoading(true);
     try {
-      const list = await chatbotApi.searchSchools(sid, filters);
-      setSchools(list);
+      const res = await chatbotApi.searchSchools(sid, filters);
+      if (reqId !== schoolReqIdRef.current) return;
+      applySchoolState(res.school_filters, res.schools);
     } catch {
       // non-critical
     } finally {
-      setSchoolsLoading(false);
+      if (reqId === schoolReqIdRef.current) {
+        setSchoolsLoading(false);
+      }
     }
+  }
+
+  function scheduleManualSchoolSearch(next: { board: string; city: string; name: string }, immediate = false) {
+    if (!sessionId) return;
+    if (filterTimerRef.current !== undefined) {
+      window.clearTimeout(filterTimerRef.current);
+      filterTimerRef.current = undefined;
+    }
+    if (immediate) {
+      void loadSchools(sessionId, next);
+      return;
+    }
+    filterTimerRef.current = window.setTimeout(() => {
+      filterTimerRef.current = undefined;
+      void loadSchools(sessionId, next);
+    }, 250);
   }
 
   async function handleSelectChild(child: ChildOption) {
@@ -329,7 +379,9 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.respond(sessionId, '__continue_to_schools__');
       applyResponse(res);
-      await loadSchools(sessionId);
+      if (res.schools === undefined) {
+        await loadSchools(sessionId);
+      }
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
@@ -422,7 +474,9 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.respond(sessionId, '__apply_more_schools__');
       applyResponse(res);
-      await loadSchools(sessionId);
+      if (res.schools === undefined) {
+        await loadSchools(sessionId);
+      }
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
@@ -451,7 +505,14 @@ export function ChatbotPage() {
     setSessionStatus('active');
     setShowChildPicker(false);
     setError(null);
+    if (filterTimerRef.current !== undefined) {
+      window.clearTimeout(filterTimerRef.current);
+      filterTimerRef.current = undefined;
+    }
     setSchools([]);
+    setSchoolSearch('');
+    setSchoolFilterBoard('');
+    setSchoolFilterCity('');
     setSelectedSchoolIds(new Set());
     setBirthCert(null);
     setPhoto(null);
@@ -501,14 +562,7 @@ export function ChatbotPage() {
     );
   }, [sessions, sessionSearch]);
 
-  const filteredSchools = useMemo(() => {
-    return schools.filter((s) => {
-      if (schoolSearch && !s.name.toLowerCase().includes(schoolSearch.toLowerCase())) return false;
-      if (schoolFilterBoard && s.board !== schoolFilterBoard) return false;
-      if (schoolFilterCity && !s.city?.toLowerCase().includes(schoolFilterCity.toLowerCase())) return false;
-      return true;
-    });
-  }, [schools, schoolSearch, schoolFilterBoard, schoolFilterCity]);
+  const filteredSchools = schools;
 
   const activeSelected = useMemo(() => {
     return [...selectedSchoolIds].filter((id) => {
@@ -886,23 +940,42 @@ export function ChatbotPage() {
               </div>
 
               <div className="mb-4 divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/50">
-                {Object.entries(appData)
-                  .filter(([, v]) => v)
-                  .map(([key, value]) => {
-                    const isNone = value === 'None' || value === 'No';
-                    const displayValue = isNone ? 'None' : value;
-                    return (
-                    <div key={key} className="flex items-center justify-between px-3 py-2 text-xs">
-                      <span className="text-slate-500">
-                        {FIELD_LABELS[key] || key.replace(/_/g, ' ')}
-                        {OPTIONAL_FIELDS.has(key) && (
-                          <span className="ml-1 text-slate-400">(Optional)</span>
-                        )}
-                      </span>
-                      <span className={`font-medium ${isNone ? 'text-slate-400' : 'text-slate-900'}`}>{displayValue}</span>
+                {Object.keys(FIELD_LABELS).map((key) => {
+                  const value = appData[key];
+                  const isOptional = OPTIONAL_FIELDS.has(key);
+                  const isEmpty = !value;
+                  const isNoneVal = value === 'None' || value === 'No';
+                  const isSkippedOptional =
+                    isOptional && (isEmpty || (isNoneVal && !NONE_ANSWER_FIELDS.has(key)));
+                  const isExplicitNone = isOptional && isNoneVal && NONE_ANSWER_FIELDS.has(key);
+                  const displayValue = isSkippedOptional
+                    ? 'Not provided'
+                    : isExplicitNone
+                      ? 'None'
+                      : value || '—';
+                  const isMuted = isSkippedOptional || isExplicitNone || isEmpty;
+                  const rejectedNote = rejectedCorrections[key];
+                  return (
+                    <div key={key} className="px-3 py-2 text-xs">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-slate-500">
+                          {FIELD_LABELS[key] || key.replace(/_/g, ' ')}
+                          {isOptional && (
+                            <span className="ml-1 text-slate-400">(Optional)</span>
+                          )}
+                        </span>
+                        <span className={`font-medium ${isMuted ? 'text-slate-400' : 'text-slate-900'}`}>
+                          {displayValue}
+                        </span>
+                      </div>
+                      {rejectedNote && (
+                        <p className="mt-1 text-[11px] text-amber-700">
+                          Kept {rejectedNote.kept_value} (ignored invalid update: &ldquo;{rejectedNote.attempted_value}&rdquo;)
+                        </p>
+                      )}
                     </div>
-                    );
-                  })}
+                  );
+                })}
               </div>
 
               <div className="flex gap-3">
@@ -948,13 +1021,36 @@ export function ChatbotPage() {
                     type="text"
                     placeholder="Search by name..."
                     value={schoolSearch}
-                    onChange={(e) => setSchoolSearch(e.target.value)}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setSchoolSearch(nextName);
+                      scheduleManualSchoolSearch({
+                        board: schoolFilterBoard,
+                        city: schoolFilterCity,
+                        name: nextName,
+                      });
+                    }}
+                    onBlur={() => {
+                      if (filterTimerRef.current !== undefined) {
+                        scheduleManualSchoolSearch(
+                          { board: schoolFilterBoard, city: schoolFilterCity, name: schoolSearch },
+                          true,
+                        );
+                      }
+                    }}
                     className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-8 pr-3 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
                   />
                 </div>
                 <select
                   value={schoolFilterBoard}
-                  onChange={(e) => setSchoolFilterBoard(e.target.value)}
+                  onChange={(e) => {
+                    const nextBoard = e.target.value;
+                    setSchoolFilterBoard(nextBoard);
+                    scheduleManualSchoolSearch(
+                      { board: nextBoard, city: schoolFilterCity, name: schoolSearch },
+                      true,
+                    );
+                  }}
                   className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
                 >
                   <option value="">All boards</option>
@@ -966,7 +1062,23 @@ export function ChatbotPage() {
                   type="text"
                   placeholder="Filter by city..."
                   value={schoolFilterCity}
-                  onChange={(e) => setSchoolFilterCity(e.target.value)}
+                  onChange={(e) => {
+                    const nextCity = e.target.value;
+                    setSchoolFilterCity(nextCity);
+                    scheduleManualSchoolSearch({
+                      board: schoolFilterBoard,
+                      city: nextCity,
+                      name: schoolSearch,
+                    });
+                  }}
+                  onBlur={() => {
+                    if (filterTimerRef.current !== undefined) {
+                      scheduleManualSchoolSearch(
+                        { board: schoolFilterBoard, city: schoolFilterCity, name: schoolSearch },
+                        true,
+                      );
+                    }
+                  }}
                   className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
                 />
               </div>
