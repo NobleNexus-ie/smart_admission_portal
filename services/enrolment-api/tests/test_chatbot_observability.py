@@ -175,9 +175,6 @@ def test_parent_trace_reports_final_provider_status_and_safe_failures():
         output = observability._parent_request_trace_output(
             {"current_topic": "student_details"}, execution,
         )
-        extraction_output = observability._candidate_extraction_trace_output(
-            {"extracted_fields": {"student_full_name": "Example Student"}},
-        )
     finally:
         observability._CURRENT_REQUEST_EXECUTION.reset(token)
 
@@ -186,7 +183,6 @@ def test_parent_trace_reports_final_provider_status_and_safe_failures():
     assert safe["execution_status"] == "success"
     assert safe["fallback_depth"] == 1
     assert safe["provider_failures"] == [{"provider": "openai", "failure_category": "timeout"}]
-    assert _redact_mapping(extraction_output)["provider"] == "google"
 
 
 @pytest.mark.parametrize("provider, failures, expected_depth", [
@@ -217,27 +213,25 @@ def test_parent_trace_fallback_depth_matches_completed_attempts(provider, failur
 
 
 def _install_stage_spies(monkeypatch):
-    """Record the real _call_llm dispatch without depending on LangSmith I/O."""
+    """Record _call_llm execution summaries and rule-based fallback without LangSmith I/O."""
     from app.services import chatbot_service
 
     stages = []
 
-    async def provider_attempt(provider, model, call, messages):
-        stage = "gemini_attempt" if provider == "google" else "openai_attempt"
-        stages.append({"name": stage, "provider": provider, "model": model, "status": "started"})
-        try:
-            result = await call(messages)
-        except Exception as exc:
-            from app.services.chatbot_service import _provider_failure_category
-            stages[-1].update(status="error", failure_category=_provider_failure_category(exc))
-            raise
-        stages[-1].update(status="success")
-        return result
-
-    def error_trace(error_type, *, provider=None, model=None, fallback_reason=None):
+    def record_execution(
+        *,
+        final_provider: str,
+        execution_status: str,
+        provider_failures: list[dict[str, str]] | None = None,
+        fallback_depth: int = 0,
+        fallback_reason: str | None = None,
+    ) -> None:
         stages.append({
-            "name": "provider_attempt_failure", "provider": provider,
-            "model": model, "status": "error", "failure_category": error_type,
+            "name": "execution_record",
+            "final_provider": final_provider,
+            "execution_status": execution_status,
+            "provider_failures": list(provider_failures or []),
+            "fallback_depth": fallback_depth,
             "fallback_reason": fallback_reason,
         })
 
@@ -253,8 +247,7 @@ def _install_stage_spies(monkeypatch):
         stages[-1]["status"] = "success"
         return result
 
-    monkeypatch.setattr(chatbot_service, "trace_provider_attempt", provider_attempt)
-    monkeypatch.setattr(chatbot_service, "trace_execution_error", error_trace)
+    monkeypatch.setattr(chatbot_service, "record_chatbot_execution", record_execution)
     monkeypatch.setattr(chatbot_service, "trace_rule_based_fallback", rule_fallback)
     return stages
 
@@ -271,18 +264,24 @@ def test_openai_success_executes_only_openai_stage(monkeypatch):
     )
     monkeypatch.setattr(chatbot_service, "settings", settings)
     prompt = "Example Student 15/03/2021 9876543210"
+    calls = []
 
-    async def fake_langchain(_messages, _provider=None):
+    async def fake_langchain(_messages, provider=None):
+        calls.append(provider)
         return {"message": prompt, "extracted_fields": {"student_full_name": "Example Student"}}
 
     monkeypatch.setattr(chatbot_service, "_call_langchain", fake_langchain)
 
     result = asyncio.run(chatbot_service._call_llm([{"role": "user", "content": prompt}]))
 
-    names = [stage["name"] for stage in stages]
     assert result["message"] == prompt
-    assert names == ["openai_attempt"]
-    assert stages[0]["status"] == "success"
+    assert calls == ["openai"]
+    assert len(stages) == 1
+    assert stages[0]["name"] == "execution_record"
+    assert stages[0]["final_provider"] == "openai"
+    assert stages[0]["execution_status"] == "success"
+    assert stages[0]["fallback_depth"] == 0
+    assert stages[0]["provider_failures"] == []
     assert all(value not in repr(stages) for value in (
         "Example Student", "15/03/2021", "9876543210",
     ))
@@ -312,7 +311,6 @@ def test_openai_failure_then_gemini_success_skips_rules(monkeypatch):
         assert provider == "google"
         return {"message": "Gemini response", "extracted_fields": {}}
 
-    monkeypatch.setattr(chatbot_service, "_call_langchain", failed_openai)
     # The provider argument verifies the second call selects Gemini explicitly.
     async def dispatch(messages, provider=None):
         if provider == "openai":
@@ -326,14 +324,13 @@ def test_openai_failure_then_gemini_success_skips_rules(monkeypatch):
         {"role": "user", "content": prompt},
     ]))
 
-    names = [stage["name"] for stage in stages]
     assert calls == ["openai", "gemini"]
     assert result["message"] == "Gemini response"
-    assert names == ["openai_attempt", "provider_attempt_failure", "gemini_attempt"]
-    assert stages[0]["status"] == "error"
-    assert stages[0]["failure_category"] == "timeout"
-    assert stages[1]["fallback_reason"] == "openai_failed_try_gemini_attempt"
-    assert stages[2]["status"] == "success"
+    assert [stage["name"] for stage in stages] == ["execution_record"]
+    assert stages[0]["final_provider"] == "google"
+    assert stages[0]["execution_status"] == "success"
+    assert stages[0]["fallback_depth"] == 1
+    assert stages[0]["provider_failures"] == [{"provider": "openai", "category": "timeout"}]
     assert all(value not in repr(stages) for value in (
         "Example Student", "15/03/2021", "9876543210", prompt,
     ))
@@ -363,15 +360,15 @@ def test_openai_and_gemini_fail_then_rule_fallback_returns_response(monkeypatch)
         {"role": "user", "content": "hello"},
     ]))
 
-    names = [stage["name"] for stage in stages]
     assert calls == ["openai", "google"]
-    assert names == [
-        "openai_attempt", "provider_attempt_failure", "gemini_attempt",
-        "provider_attempt_failure", "rule_based_fallback",
+    assert [stage["name"] for stage in stages] == ["execution_record", "rule_based_fallback"]
+    assert stages[0]["final_provider"] == "fallback"
+    assert stages[0]["fallback_depth"] == 2
+    assert stages[0]["provider_failures"] == [
+        {"provider": "openai", "category": "timeout"},
+        {"provider": "google", "category": "unexpected"},
     ]
-    assert [stage["failure_category"] for stage in stages if stage["name"] == "provider_attempt_failure"] == [
-        "timeout", "unexpected",
-    ]
+    assert stages[0]["fallback_reason"] == "all_ai_providers_failed"
     assert stages[-1]["fallback_reason"] == "all_ai_providers_failed"
     assert stages[-1]["status"] == "success"
     assert "child's full name" in result["message"]
@@ -401,13 +398,10 @@ def test_gemini_stage_runs_when_google_is_the_selected_provider(monkeypatch):
 
     assert result["message"] == "Welcome"
     assert calls == ["openai", "google"]
-    assert [stage["name"] for stage in stages] == [
-        "openai_attempt", "provider_attempt_failure", "gemini_attempt",
-    ]
-    assert stages[1]["failure_category"] == "configuration"
-    assert stages[2]["provider"] == "google"
-    assert stages[2]["model"] == "gemini-2.5-flash"
-    assert stages[2]["status"] == "success"
+    assert [stage["name"] for stage in stages] == ["execution_record"]
+    assert stages[0]["final_provider"] == "google"
+    assert stages[0]["fallback_depth"] == 1
+    assert stages[0]["provider_failures"] == [{"provider": "openai", "category": "configuration"}]
 
 
 @pytest.mark.parametrize("exception, expected", [
@@ -459,8 +453,10 @@ def test_provider_error_categories_still_fall_through_to_rules(
         LLM_MODEL="gpt-4o-mini",
         LLM_FALLBACK_MODEL="gemini-2.5-flash",
     ))
+    calls = []
 
-    async def fail_both(_messages, _provider=None):
+    async def fail_both(_messages, provider=None):
+        calls.append(provider)
         raise exception_type("synthetic failure detail")
 
     monkeypatch.setattr(chatbot_service, "_call_langchain", fail_both)
@@ -469,10 +465,11 @@ def test_provider_error_categories_still_fall_through_to_rules(
         {"role": "user", "content": "hello"},
     ]))
 
-    failures = [stage for stage in stages if stage["name"] == "provider_attempt_failure"]
-    assert [failure["failure_category"] for failure in failures] == [expected, expected]
-    assert [stage["name"] for stage in stages].count("openai_attempt") == 1
-    assert [stage["name"] for stage in stages].count("gemini_attempt") == 1
+    assert calls == ["openai", "google"]
+    assert stages[0]["provider_failures"] == [
+        {"provider": "openai", "category": expected},
+        {"provider": "google", "category": expected},
+    ]
     assert stages[-1]["name"] == "rule_based_fallback"
     assert stages[-1]["status"] == "success"
     assert "synthetic failure detail" not in repr(stages)
@@ -677,4 +674,308 @@ def test_other_chatbot_endpoints_emit_parent_chatbot_request_root(
         for r in roots
         if r.get("outputs")
     )
+
+
+def _install_offline_langsmith_client(monkeypatch):
+    """Capture all runs emitted through the real _langsmith_client() without network I/O."""
+    from langsmith import Client
+    from app.services import chatbot_observability
+
+    captured_runs: list[dict] = []
+    orig_init = Client.__init__
+
+    def offline_init(self, *args, **kwargs):
+        kwargs.setdefault("auto_batch_tracing", False)
+        kwargs.setdefault("info", {"version": "test"})
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Client, "__init__", offline_init)
+    monkeypatch.setattr(
+        Client,
+        "_create_run",
+        lambda _self, run, **_kwargs: captured_runs.append(dict(run)),
+    )
+    monkeypatch.setattr(
+        Client,
+        "_update_run",
+        lambda _self, run, **_kwargs: captured_runs.append(dict(run)),
+    )
+    monkeypatch.setattr(chatbot_observability, "_CLIENT_CACHE", None)
+    return captured_runs
+
+
+def test_langsmith_env_vars_only_enable_and_per_env_projects(monkeypatch):
+    from app.services import chatbot_observability
+
+    _install_offline_langsmith_client(monkeypatch)
+    for var in (
+        "LANGSMITH_TRACING",
+        "LANGSMITH_API_KEY",
+        "LANGSMITH_PROJECT",
+        "LANGSMITH_ENDPOINT",
+        "LANGCHAIN_TRACING_V2",
+        "LANGCHAIN_API_KEY",
+        "LANGCHAIN_PROJECT",
+        "APP_ENV",
+        "ENVIRONMENT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Ambient LANGCHAIN_* env vars alone must NOT enable tracing.
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+    monkeypatch.setenv("LANGCHAIN_API_KEY", "synthetic-langchain-key")
+    monkeypatch.setenv("LANGCHAIN_PROJECT", "wrong-project")
+    assert chatbot_observability.tracing_available() is False
+    assert chatbot_observability._langsmith_client() is None
+
+    # Enabling via LANGSMITH_* env vars works and resolves per-environment project names.
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "staging")
+    assert chatbot_observability.tracing_available() is True
+    assert chatbot_observability.langsmith_project_name() == "VedaAcademy-Parent-Chatbot-staging"
+
+    monkeypatch.setenv("APP_ENV", "prod")
+    assert chatbot_observability.langsmith_project_name() == "VedaAcademy-Parent-Chatbot-prod"
+
+    # Already-suffixed project names must not be double-suffixed.
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot-prod")
+    assert chatbot_observability.langsmith_project_name() == "VedaAcademy-Parent-Chatbot-prod"
+
+
+def test_tags_and_hashed_session_metadata_preserve_redaction():
+    from app.services import chatbot_observability
+
+    raw_sid = "parent-session-uuid-9876543210"
+    hashed_sid = chatbot_observability.hash_session_id(raw_sid)
+    assert hashed_sid is not None and hashed_sid.startswith("sha256:")
+    assert raw_sid not in hashed_sid
+
+    safe_meta = _redact_mapping({
+        "session_id": hashed_sid,
+        "thread_id": raw_sid,
+        "env": "prod",
+        "agent_mode": "on",
+        "model": "gpt-4o-mini",
+        "latency_ms": 42.5,
+        "parent_name": "Should Be Redacted",
+    })
+    assert safe_meta["session_id"] == hashed_sid
+    assert safe_meta["thread_id"] == "[REDACTED]"
+    assert safe_meta["env"] == "prod"
+    assert safe_meta["agent_mode"] == "on"
+    assert safe_meta["model"] == "gpt-4o-mini"
+    assert safe_meta["latency_ms"] == 42.5
+    assert safe_meta["parent_name"] == "[REDACTED]"
+
+    # Raw (unhashed) session_id values are always redacted.
+    assert _redact_mapping({"session_id": raw_sid})["session_id"] == "[REDACTED]"
+
+    # Only allowlisted env/agent_mode tags survive _privacy_filter_run_operations.
+    filtered = _privacy_filter_run_operations([{
+        "id": "r1",
+        "name": "parent_admissions_agent",
+        "run_type": "chain",
+        "tags": ["env:prod", "agent_mode:on", "student:Example Student", "env:prod"],
+    }])
+    assert filtered[0]["tags"] == ["env:prod", "agent_mode:on"]
+
+
+def test_agent_tracing_captures_tags_metadata_tokens_latency_and_redacts_pii(monkeypatch):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from app.agent import agent as agent_mod, memory
+    from app.agent.tools import AgentContext
+    from app.services import chatbot_observability, chatbot_service
+
+    memory.reset_checkpointer()
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("AGENT_MODE", "on")
+
+    class ScriptedToolModel(BaseChatModel):
+        idx: int = 0
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if self.idx == 0:
+                self.idx += 1
+                msg = AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "propose_fields",
+                        "args": {
+                            "fields": {
+                                "student_full_name": "Example Student",
+                                "date_of_birth": "15/03/2021",
+                            },
+                            "evidence": "Example Student born 15/03/2021",
+                        },
+                        "id": "call_1",
+                    }],
+                    usage_metadata={"input_tokens": 11, "output_tokens": 6, "total_tokens": 17},
+                    response_metadata={"model_name": "gpt-4o-mini"},
+                )
+            else:
+                self.idx += 1
+                msg = AIMessage(
+                    content="Got it for Example Student. What is the emergency phone?",
+                    usage_metadata={"input_tokens": 19, "output_tokens": 8, "total_tokens": 27},
+                    response_metadata={"model_name": "gpt-4o-mini"},
+                )
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-tool-model"
+
+    raw_session_id = "11111111-2222-3333-4444-555555555555"
+    canary_prompt = "My child is Example Student born 15/03/2021 phone 9876543210"
+    fake_model = ScriptedToolModel()
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: fake_model)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    class FakeService:
+        async def _process_response(self, sid, _pid, message):
+            ctx = AgentContext(user_message=message, topic="student_details")
+            res = await agent_mod.run_agent_turn(ctx, sid, [], agent_mode="on")
+            chatbot_observability.record_chatbot_execution(
+                final_provider="openai",
+                execution_status="success",
+                provider_failures=[],
+                fallback_depth=0,
+            )
+            return {"current_topic": res.topic, "message": res.reply}
+
+    try:
+        result = asyncio.run(
+            chatbot_observability.run_parent_chatbot_request(
+                FakeService(), raw_session_id, "parent-1", canary_prompt,
+            )
+        )
+        client = chatbot_observability._langsmith_client()
+        if client is not None:
+            client.flush()
+    finally:
+        memory.reset_checkpointer()
+
+    assert result["current_topic"] == "student_details"
+
+    # Zero canary PII or raw session IDs anywhere in emitted runs.
+    captured_text = repr(captured_runs)
+    for sensitive in ("Example Student", "15/03/2021", "9876543210", raw_session_id):
+        assert sensitive not in captured_text
+
+    # No duplicate custom spans remain.
+    run_names = {r.get("name") for r in captured_runs}
+    for removed in (
+        "candidate_field_extraction",
+        "openai_attempt",
+        "gemini_attempt",
+        "provider_attempt_failure",
+    ):
+        assert removed not in run_names
+
+    # Native agent/tool/LLM runs are present.
+    assert "parent_admissions_agent" in run_names
+    assert "propose_fields" in run_names
+    assert any(r.get("run_type") == "llm" for r in captured_runs)
+
+    # Root run captures project, tags, hashed session_id, model, token_usage, and latency_ms.
+    completed_roots = [
+        r for r in captured_runs
+        if r.get("name") == "parent_chatbot_request" and r.get("end_time") is not None
+    ]
+    assert completed_roots
+    root = completed_roots[-1]
+    assert root.get("session_name") == "VedaAcademy-Parent-Chatbot-staging"
+    assert set(root.get("tags") or []) == {"env:staging", "agent_mode:on"}
+    root_meta = (root.get("extra") or {}).get("metadata") or {}
+    assert root_meta["env"] == "staging"
+    assert root_meta["agent_mode"] == "on"
+    assert root_meta["model"] == "gpt-4o-mini"
+    assert root_meta["session_id"] == chatbot_observability.hash_session_id(raw_session_id)
+    assert root_meta["token_usage"] == {"input_tokens": 30, "output_tokens": 14, "total_tokens": 44}
+    assert root_meta["total_tokens"] == 44
+    assert isinstance(root_meta["latency_ms"], (int, float)) and root_meta["latency_ms"] >= 0
+    assert (root.get("outputs") or {}).get("token_usage") == {
+        "input_tokens": 30, "output_tokens": 14, "total_tokens": 44,
+    }
+    assert isinstance((root.get("outputs") or {}).get("latency_ms"), (int, float))
+
+
+def test_standalone_agent_turn_tracing_populates_root_usage_and_latency(monkeypatch):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from app.agent import agent as agent_mod, memory
+    from app.agent.tools import AgentContext
+    from app.services import chatbot_observability
+
+    memory.reset_checkpointer()
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("AGENT_MODE", "shadow")
+
+    class OneShotModel(BaseChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            msg = AIMessage(
+                content="Hello parent for Example Student",
+                usage_metadata={"input_tokens": 12, "output_tokens": 5, "total_tokens": 17},
+                response_metadata={"model_name": "gpt-4o-mini"},
+            )
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-tool-model"
+
+    raw_session_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    try:
+        asyncio.run(
+            agent_mod.run_agent_turn(
+                AgentContext(user_message="Example Student 15/03/2021 9876543210"),
+                raw_session_id,
+                [],
+                model=OneShotModel(),
+                thread_prefix="shadow:",
+            )
+        )
+        client = chatbot_observability._langsmith_client()
+        if client is not None:
+            client.flush()
+    finally:
+        memory.reset_checkpointer()
+
+    captured_text = repr(captured_runs)
+    for sensitive in ("Example Student", "15/03/2021", "9876543210", raw_session_id):
+        assert sensitive not in captured_text
+
+    completed_agent_roots = [
+        r for r in captured_runs
+        if r.get("name") == "parent_admissions_agent" and not r.get("parent_run_id") and r.get("end_time")
+    ]
+    assert completed_agent_roots
+    root = completed_agent_roots[-1]
+    assert root.get("session_name") == "VedaAcademy-Parent-Chatbot-dev"
+    assert set(root.get("tags") or []) == {"env:dev", "agent_mode:shadow"}
+    root_meta = (root.get("extra") or {}).get("metadata") or {}
+    assert root_meta["session_id"] == chatbot_observability.hash_session_id(raw_session_id)
+    assert root_meta["model"] == "gpt-4o-mini"
+    assert root_meta["token_usage"] == {"input_tokens": 12, "output_tokens": 5, "total_tokens": 17}
+    assert isinstance(root_meta["latency_ms"], (int, float)) and root_meta["latency_ms"] >= 0
+
 

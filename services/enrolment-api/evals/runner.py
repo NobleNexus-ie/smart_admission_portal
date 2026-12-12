@@ -295,13 +295,10 @@ class ChatbotEvalRunner:
     ):
         """Wrap chatbot_service observability hooks temporarily and restore in finally."""
         originals = {
-            "trace_candidate_extraction": chatbot_service.trace_candidate_extraction,
             "trace_validated_merge": chatbot_service.trace_validated_merge,
             "_rejection_message": chatbot_service._rejection_message,
             "trace_required_fields": chatbot_service.trace_required_fields,
             "trace_state_transition": chatbot_service.trace_state_transition,
-            "trace_provider_attempt": chatbot_service.trace_provider_attempt,
-            "trace_execution_error": chatbot_service.trace_execution_error,
             "trace_rule_based_fallback": chatbot_service.trace_rule_based_fallback,
             "record_chatbot_execution": chatbot_service.record_chatbot_execution,
             "_call_llm": chatbot_service._call_llm,
@@ -312,9 +309,9 @@ class ChatbotEvalRunner:
         if self.disable_langsmith_tracing:
             chatbot_observability._langsmith_client = lambda: None
 
-        async def wrapped_trace_candidate_extraction(call, messages):
+        async def wrapped_call_llm(messages: list[dict[str, str]]) -> dict[str, Any]:
             capture.llm_called = True
-            result = await originals["trace_candidate_extraction"](call, messages)
+            result = await originals["_call_llm"](messages)
             if isinstance(result, dict):
                 capture.extracted_candidates = copy.deepcopy(
                     result.get("extracted_fields") or {}
@@ -358,22 +355,26 @@ class ChatbotEvalRunner:
             capture.state_transitions.append((from_topic, to_topic))
             return originals["trace_state_transition"](from_topic, to_topic)
 
-        async def wrapped_trace_provider_attempt(provider, model, call, messages):
+        langchain_target = self.call_langchain_override or originals["_call_langchain"]
+
+        async def wrapped_call_langchain(
+            messages: list[dict[str, str]], provider: str | None = None
+        ) -> dict[str, Any]:
+            selected = provider or "openai"
             stage = (
                 "gemini_attempt"
-                if provider in {"google", "google_genai"}
+                if selected in {"google", "google_genai"}
                 else "openai_attempt"
             )
+            model = chatbot_observability._provider_model(selected)
             try:
-                result = await originals["trace_provider_attempt"](
-                    provider, model, call, messages
-                )
+                result = await langchain_target(messages, selected)
             except Exception as exc:
                 category = chatbot_service._provider_failure_category(exc)
                 capture.provider_attempts.append(
                     ProviderAttempt(
                         stage=stage,
-                        provider=provider,
+                        provider=selected,
                         model=model,
                         succeeded=False,
                         failure_category=category,
@@ -383,36 +384,12 @@ class ChatbotEvalRunner:
             capture.provider_attempts.append(
                 ProviderAttempt(
                     stage=stage,
-                    provider=provider,
+                    provider=selected,
                     model=model,
                     succeeded=True,
                 )
             )
             return result
-
-        def wrapped_trace_execution_error(
-            error_type: str,
-            *,
-            provider: str | None = None,
-            model: str | None = None,
-            fallback_reason: str = "provider_attempt_failed",
-        ) -> None:
-            if capture.provider_attempts and not capture.provider_attempts[-1].succeeded:
-                last = capture.provider_attempts[-1]
-                capture.provider_attempts[-1] = ProviderAttempt(
-                    stage=last.stage,
-                    provider=last.provider,
-                    model=last.model,
-                    succeeded=False,
-                    failure_category=last.failure_category or error_type,
-                    fallback_reason=fallback_reason,
-                )
-            return originals["trace_execution_error"](
-                error_type,
-                provider=provider,
-                model=model,
-                fallback_reason=fallback_reason,
-            )
 
         async def wrapped_trace_rule_based_fallback(
             fallback,
@@ -461,6 +438,7 @@ class ChatbotEvalRunner:
             )
 
         async def controlled_call_llm(_messages: list[dict[str, str]]) -> dict[str, Any]:
+            capture.llm_called = True
             capture.provider_attempts.append(
                 ProviderAttempt(
                     stage="controlled_candidate_stub",
@@ -470,26 +448,27 @@ class ChatbotEvalRunner:
                 )
             )
             capture.final_provider = "controlled_stub"
+            extracted = copy.deepcopy(controlled_candidates_ref["current"])
+            capture.extracted_candidates = extracted
+            capture.llm_claimed_topic_complete = True
             return {
                 "message": "The model says the section is complete.",
-                "extracted_fields": copy.deepcopy(controlled_candidates_ref["current"]),
+                "extracted_fields": extracted,
                 "topic_complete": True,
             }
 
-        chatbot_service.trace_candidate_extraction = wrapped_trace_candidate_extraction
         chatbot_service.trace_validated_merge = wrapped_trace_validated_merge
         chatbot_service._rejection_message = wrapped_rejection_message
         chatbot_service.trace_required_fields = wrapped_trace_required_fields
         chatbot_service.trace_state_transition = wrapped_trace_state_transition
-        chatbot_service.trace_provider_attempt = wrapped_trace_provider_attempt
-        chatbot_service.trace_execution_error = wrapped_trace_execution_error
         chatbot_service.trace_rule_based_fallback = wrapped_trace_rule_based_fallback
         chatbot_service.record_chatbot_execution = wrapped_record_chatbot_execution
 
         if self.mode == EvalMode.BACKEND_COMPLIANCE:
             chatbot_service._call_llm = controlled_call_llm
-        elif self.call_langchain_override is not None:
-            chatbot_service._call_langchain = self.call_langchain_override
+        else:
+            chatbot_service._call_llm = wrapped_call_llm
+            chatbot_service._call_langchain = wrapped_call_langchain
 
         try:
             yield

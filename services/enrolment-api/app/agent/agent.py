@@ -1,0 +1,205 @@
+"""Parent-chatbot agent (``AGENT_MODE``): create_agent + tools + guardrails + memory.
+
+One agent graph is built per turn around a per-turn ``AgentContext`` (staged state);
+the checkpointer (messages only) is shared across turns via ``thread_id=session_id``.
+All tool mutations stay staged on ``ctx`` and only the ``after_agent`` persistence
+gate flushes them when the turn finishes cleanly.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
+
+from langchain.agents import create_agent
+from langchain.agents.middleware import dynamic_prompt
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from app.agent import memory
+from app.agent.guardrails import LIMIT_REPLY, TRACE_POLICY, build_guardrails, redact_metadata
+from app.agent.model import AgentUnavailable, build_model, fallback_middleware
+from app.agent.retriever import PolicyRetriever
+from app.agent.tools import AgentContext, build_agent_tools, _state_snapshot
+from app.config import get_settings
+from app.services.chatbot_observability import (
+    agent_tracing_context,
+    build_trace_metadata,
+    build_trace_tags,
+    normalized_agent_mode,
+    resolve_model_name,
+)
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = (
+    "You are VedaAcademy's admissions assistant. Help parents complete their child's "
+    "school application one short, warm question at a time.\n"
+    "Scope: student application details, school search/selection, and admission policy "
+    "questions only; politely decline anything else.\n"
+    "Rules:\n"
+    "- Never invent field values; only record what the parent said via propose_fields "
+    "with an exact quote as evidence.\n"
+    "- Call get_application_state before asking questions, and ask only for missing fields.\n"
+    "- Optional fields: ask once; if declined, call decline_optional for that one field.\n"
+    "- Call advance_topic when the topic is complete. Never skip required fields.\n"
+    "- On rejection, explain why and re-ask; never retry the same value.\n"
+    "- Never save. When the review is complete, show the summary and ask the parent to confirm; the system saves on confirmation.\n"
+    "- Answer policy questions only from search_policy; if empty, say you don't know."
+)
+
+
+def _state_prompt(ctx: AgentContext):
+    @dynamic_prompt
+    def _prompt(request) -> str:
+        snap = _state_snapshot(ctx)
+        return (
+            f"{SYSTEM_PROMPT}\n\nCURRENT TOPIC: {snap['topic']}\n"
+            f"Missing in this topic: {snap['missing_in_topic']}\n"
+            f"Missing required overall: {snap['missing_required']}"
+        )
+
+    _prompt.trace_policy = TRACE_POLICY
+    return _prompt
+
+
+@dataclass
+class AgentTurnResult:
+    reply: str
+    fields: dict[str, str]
+    topic: str
+    limit_hit: bool = False
+    rejections: dict[str, str] = field(default_factory=dict)
+    tool_calls: int = 0
+    selected_school_ids: list[str] = field(default_factory=list)
+
+
+def build_agent(
+    ctx: AgentContext,
+    *,
+    model=None,
+    checkpointer=None,
+    retriever: PolicyRetriever | None = None,
+    extra_middleware: list[Any] | None = None,
+):
+    settings = get_settings()
+    fallbacks = extra_middleware if extra_middleware is not None else (
+        [] if model is not None else fallback_middleware(settings)
+    )
+    max_tools = settings.AGENT_MAX_TOOL_CALLS
+    max_models = getattr(settings, "AGENT_MAX_MODEL_CALLS", max_tools + 2)
+    return create_agent(
+        model=model if model is not None else build_model(settings),
+        tools=build_agent_tools(ctx, retriever),
+        middleware=[
+            _state_prompt(ctx),
+            *build_guardrails(ctx, max_tool_calls=max_tools, max_model_calls=max_models),
+            *fallbacks,
+        ],
+        checkpointer=checkpointer if checkpointer is not None else memory.get_checkpointer(),
+        name="parent_admissions_agent",
+    )
+
+
+def _text(message: Any) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    return "".join(
+        b.get("text", "") if isinstance(b, dict) else str(b) for b in content
+    )
+
+
+async def run_agent_turn(
+    ctx: AgentContext,
+    session_id: UUID | str,
+    prior_history: list[dict[str, Any]],
+    *,
+    model=None,
+    checkpointer=None,
+    retriever: PolicyRetriever | None = None,
+    thread_prefix: str = "",
+    agent_mode: str | None = None,
+    extra_middleware: list[Any] | None = None,
+) -> AgentTurnResult:
+    """Run one parent turn. ``ctx.user_message`` is the current parent message and
+    ``prior_history`` the stored history WITHOUT it (used only to seed a new thread)."""
+    settings = get_settings()
+    agent = build_agent(
+        ctx,
+        model=model,
+        checkpointer=checkpointer,
+        retriever=retriever,
+        extra_middleware=extra_middleware,
+    )
+    effective_mode = agent_mode or ("shadow" if thread_prefix == "shadow:" else normalized_agent_mode())
+    model_name = resolve_model_name(model=model, settings=settings)
+    config = memory.thread_config(session_id, prefix=thread_prefix)
+    config["recursion_limit"] = 50
+    config["tags"] = build_trace_tags(agent_mode=effective_mode)
+    config["metadata"] = redact_metadata(
+        build_trace_metadata(
+            session_id=session_id,
+            model=model_name,
+            agent_mode=effective_mode,
+            component="parent_chatbot",
+        )
+    )
+
+    snapshot = (
+        copy.deepcopy(ctx.fields),
+        ctx.topic,
+        list(ctx.selected_school_ids),
+        copy.deepcopy(ctx.pending_rejections),
+    )
+    setattr(ctx, "_turn_snapshot", snapshot)
+    setattr(ctx, "_limit_hit", False)
+
+    messages: list[Any] = []
+    with agent_tracing_context(
+        session_id=session_id,
+        agent_mode=effective_mode,
+        model=model_name,
+    ):
+        if await memory.thread_is_empty(agent, config):
+            messages.extend(memory.history_to_messages(prior_history))
+        messages.append(HumanMessage(content=ctx.user_message))
+
+        before = len((await agent.aget_state(config)).values.get("messages", []))
+        setattr(ctx, "_turn_start_idx", before)
+        out = await agent.ainvoke({"messages": messages}, config)
+    new = out["messages"][before:]  # seeded history, this turn's human message, then the agent's output
+
+    requested = sum(len(m.tool_calls) for m in new if isinstance(m, AIMessage))
+    executed = sum(1 for m in new if isinstance(m, ToolMessage) and m.status != "error")
+    limit_hit = bool(getattr(ctx, "_limit_hit", False)) or requested > settings.AGENT_MAX_TOOL_CALLS
+
+    if limit_hit:  # safe reply, persist nothing new
+        ctx.fields, ctx.topic = copy.deepcopy(snapshot[0]), snapshot[1]
+        ctx.selected_school_ids = list(snapshot[2])
+        ctx.pending_rejections = copy.deepcopy(snapshot[3])
+        ctx.rejections.clear()
+        ctx.rejected_attempts.clear()
+        logger.warning("agent call limit hit (requested_tools=%s)", requested)
+        return AgentTurnResult(
+            reply=LIMIT_REPLY,
+            fields=dict(ctx.fields),
+            topic=ctx.topic,
+            limit_hit=True,
+            rejections={},
+            tool_calls=executed,
+            selected_school_ids=list(ctx.selected_school_ids),
+        )
+
+    final = next((m for m in reversed(new) if isinstance(m, AIMessage) and not m.tool_calls and _text(m).strip()), None)
+    if final is None:
+        raise AgentUnavailable("agent produced no reply")
+    return AgentTurnResult(
+        reply=_text(final).strip(),
+        fields=dict(ctx.fields),
+        topic=ctx.topic,
+        rejections=dict(ctx.rejections),
+        tool_calls=executed,
+        selected_school_ids=list(ctx.selected_school_ids),
+    )

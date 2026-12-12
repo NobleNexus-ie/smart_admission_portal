@@ -27,16 +27,15 @@ from app.services.chatbot_validation import (
     has_negated_gender_mention,
     merge_validated_fields,
     required_fields_complete,
+    validate_application_form,
     validate_field as _deterministic_validate_field,
 )
 from app.services.chatbot_observability import (
+    _provider_name,
     record_chatbot_execution,
     run_parent_chatbot_request,
-    trace_candidate_extraction,
-    trace_execution_error,
     trace_parent_chatbot_operation,
     trace_persistence,
-    trace_provider_attempt,
     trace_required_fields,
     trace_rule_based_fallback,
     trace_state_transition,
@@ -493,24 +492,11 @@ async def _call_llm(messages: list[dict[str, str]]) -> dict[str, Any]:
     failures = []
     for index, (provider, model) in enumerate(providers):
         try:
-            result = await trace_provider_attempt(
-                provider,
-                model,
-                lambda prompt, selected=provider: _call_langchain(prompt, selected),
-                messages,
-            )
+            result = await _call_langchain(messages, provider)
         except Exception as exc:
             category = _provider_failure_category(exc)
-            next_stage = "gemini_attempt" if provider == "openai" and len(providers) > index + 1 else "rule_based_fallback"
-            fallback_reason = f"{provider}_failed_try_{next_stage}"
             logger.warning("%s chatbot provider failed (%s)", provider, category)
             failures.append({"provider": provider, "category": category})
-            trace_execution_error(
-                category,
-                provider=provider,
-                model=model,
-                fallback_reason=fallback_reason,
-            )
             continue
 
         record_chatbot_execution(
@@ -1422,6 +1408,21 @@ def _app_fields(app_data: dict) -> dict:
     return fields
 
 
+_AGENT_TOPICS = {"welcome", "student_details", "academic_history", "additional_info", "review"}
+_CONFIRM_RE = re.compile(
+    r"(?i)^\s*(yes|yeah|yep|yup|y|sure|ok|okay|correct|confirm(ed)?|"
+    r"yes,? (please|save|confirm)(?: it)?|save it|go ahead|looks good)[.!\s]*$"
+)
+
+
+def _agent_mode() -> str:
+    """AGENT_MODE: off (default) | shadow | on. true/1/yes/on map to on."""
+    raw = str(getattr(get_settings(), "AGENT_MODE", "off") or "off").strip().lower()
+    if raw in {"on", "true", "1", "yes"}:
+        return "on"
+    return "shadow" if raw == "shadow" else "off"
+
+
 def _next_topic(current: str) -> str | None:
     try:
         idx = TOPICS.index(current)
@@ -1522,7 +1523,7 @@ class ChatbotService:
         await trace_persistence(self.db, "chatbot_session_flush")
 
         messages = _build_messages(session)
-        llm_result = await trace_candidate_extraction(_call_llm, messages)
+        llm_result = await _call_llm(messages)
 
         session.conversation_history = [
             {"role": "assistant", "content": llm_result["message"]}
@@ -1537,6 +1538,7 @@ class ChatbotService:
         return await trace_parent_chatbot_operation(
             "chatbot.select_child",
             lambda: self._select_child(session_id, parent_id, child_id),
+            session_id=session_id,
         )
 
     async def _select_child(self, session_id: UUID, parent_id: UUID, child_id: str) -> dict:
@@ -1668,6 +1670,7 @@ class ChatbotService:
         return await trace_parent_chatbot_operation(
             "chatbot.search_schools",
             lambda: self._search_schools(session_id, parent_id, **filters),
+            session_id=session_id,
         )
 
     async def _search_schools(self, session_id: UUID, parent_id: UUID, **filters) -> dict:
@@ -1900,6 +1903,183 @@ class ChatbotService:
                 "required_documents": s.required_documents or [],
             })
         return results
+
+    async def _try_agent_turn(
+        self,
+        session: ChatbotSession,
+        history: list,
+        message: str,
+        mode: str,
+        *,
+        allow_bare_name: bool = True,
+    ) -> dict | None:
+        """AGENT_MODE hook. Returns a response, or None to run the legacy turn.
+
+        The agent only stages changes. Nothing is written unless the turn finishes
+        cleanly through the ``after_agent`` persistence gate, so falling back to
+        the legacy path can never double-apply effects. ``shadow`` runs the agent
+        on a copy with writes disabled and always returns None.
+        """
+        committed_response: dict | None = None
+        try:
+            from app.agent.agent import run_agent_turn
+            from app.agent.tools import AgentContext
+
+            app_data = dict(session.application_data or {})
+            before = _app_fields(app_data)
+            existing_rc = app_data.get("_rejected_corrections")
+            pending_rc = (
+                {k: dict(v) for k, v in existing_rc.items() if isinstance(v, dict)}
+                if isinstance(existing_rc, dict)
+                else {}
+            )
+            before_schools = list(app_data.get("_selected_school_ids") or [])
+            cached_submitted = set(str(x) for x in (app_data.get("_already_submitted_school_ids") or []))
+
+            ctx: AgentContext
+
+            async def _after_agent_commit(reply_text: str) -> None:
+                nonlocal committed_response
+                if committed_response is None:
+                    committed_response = await self._commit_agent_turn(
+                        session,
+                        history,
+                        app_data,
+                        before,
+                        before_schools,
+                        ctx,
+                        reply_text,
+                        message,
+                    )
+
+            ctx = AgentContext(
+                fields=dict(before),
+                user_message=message,
+                topic=session.current_topic,
+                allow_bare_name=allow_bare_name,
+                pending_rejections=pending_rc,
+                selected_school_ids=list(before_schools),
+                already_submitted_school_ids=cached_submitted,
+                query_schools=lambda filters: self._query_active_schools(filters),
+                get_submitted_school_ids=lambda: self._get_already_submitted_school_ids(session),
+                commit_gate=_after_agent_commit if mode == "on" else None,
+            )
+            result = await run_agent_turn(
+                ctx,
+                session.id,
+                history[:-1],
+                thread_prefix="shadow:" if mode == "shadow" else "",
+                agent_mode=mode,
+            )
+        except Exception:  # noqa: BLE001 - any agent failure => legacy turn
+            logger.warning("agent turn failed; using legacy pipeline", exc_info=True)
+            return None
+
+        if mode == "shadow":
+            logger.info(
+                "agent_shadow turn: tool_calls=%s limit_hit=%s fields_changed=%s",
+                result.tool_calls, result.limit_hit,
+                sorted(k for k, v in result.fields.items() if before.get(k) != v),
+            )
+            return None
+
+        record_chatbot_execution(
+            final_provider=_provider_name(),
+            execution_status="success",
+            provider_failures=[],
+            fallback_depth=0,
+        )
+        if result.limit_hit:
+            history.append({"role": "assistant", "content": result.reply})
+            session.conversation_history = history
+            session.updated_at = datetime.now(timezone.utc)
+            await trace_persistence(self.db, "chatbot_session_flush")
+            return self._session_to_response(session)
+        if committed_response is None:
+            committed_response = await self._commit_agent_turn(
+                session,
+                history,
+                app_data,
+                before,
+                before_schools,
+                ctx,
+                result.reply,
+                message,
+            )
+        return committed_response
+
+    async def _commit_agent_turn(
+        self,
+        session,
+        history,
+        app_data,
+        before,
+        before_schools,
+        ctx,
+        reply_text: str,
+        user_message: str,
+    ) -> dict:
+        """Single persistence gate: re-validate the staged diff, write it, flush once."""
+        diff = {k: v for k, v in ctx.fields.items() if before.get(k) != v}
+        normalized, errors = validate_application_form(diff)
+        for key, value in normalized.items():
+            if key in diff and key not in errors and value is not None:
+                app_data[key] = value
+
+        rejected_reasons = dict(ctx.rejections)
+        rejected_attempts = {
+            k: ctx.rejected_attempts.get(k, "") for k in rejected_reasons
+        }
+        reply = reply_text
+        age_message, _warned, _blocked = _apply_age_grade_check(
+            app_data, before, rejected_attempts, rejected_reasons
+        )
+        if age_message:
+            reply = f"{reply}\n\n{age_message}"
+
+        _record_rejected_corrections(app_data, before, rejected_attempts, rejected_reasons)
+        _clear_resolved_rejected_corrections(app_data, user_message, rejected_attempts)
+
+        was_review = session.current_topic == "review"
+        new_topic = ctx.topic
+        if ctx.selected_school_ids and ctx.selected_school_ids != before_schools:
+            if required_fields_complete(_app_fields(app_data), REQUIRED_FIELDS):
+                active_rows = await self._query_active_schools({})
+                active_ids = {str(r["id"]) for r in active_rows if r.get("status", "active") == "active"}
+                submitted_ids = set(await self._get_already_submitted_school_ids(session))
+                if all(sid in active_ids and sid not in submitted_ids for sid in ctx.selected_school_ids):
+                    app_data["_selected_school_ids"] = list(ctx.selected_school_ids)
+                    new_topic = "documents"
+
+        if new_topic != session.current_topic:
+            ok = new_topic not in {"review", "schools", "documents"} or required_fields_complete(
+                _app_fields(app_data), REQUIRED_FIELDS
+            )
+            if ok:
+                trace_state_transition(session.current_topic, new_topic)
+                session.current_topic = new_topic
+        if (
+            was_review
+            and session.current_topic == "review"
+            and bool(_CONFIRM_RE.match(user_message))
+            and not rejected_reasons
+            and not _blocked
+        ):
+            normalized_full, form_errors = validate_application_form(
+                _app_fields(app_data), require_required=True
+            )
+            if not form_errors:
+                for key, value in normalized_full.items():
+                    if value is not None:
+                        app_data[key] = value
+                app_data["_draft_confirmed"] = True
+
+        history.append({"role": "assistant", "content": reply})
+        session.application_data = app_data
+        session.conversation_history = history
+        session.updated_at = datetime.now(timezone.utc)
+        await trace_persistence(self.db, "chatbot_session_flush")
+        return self._session_to_response(session)
 
     async def process_response(self, session_id: UUID, parent_id: UUID, message: str) -> dict:
         return await run_parent_chatbot_request(self, session_id, parent_id, message)
@@ -2400,13 +2580,25 @@ class ChatbotService:
                     return self._session_to_response(session)
             # else: required fields still missing — fall through to LLM
 
+        agent_mode = _agent_mode()
+        if agent_mode != "off" and session.current_topic in _AGENT_TOPICS:
+            agent_response = await self._try_agent_turn(
+                session,
+                history,
+                message,
+                agent_mode,
+                allow_bare_name=allow_bare_student_name,
+            )
+            if agent_response is not None:
+                return agent_response
+
         if session.current_topic == "review":
             app_data = dict(session.application_data or {})
             old_snapshot = dict(_app_fields(app_data))
             changed_fields: list[str] = []
             review_rejected: dict[str, str] = {}
 
-            llm_result = await trace_candidate_extraction(_call_llm, _build_messages(session, message))
+            llm_result = await _call_llm(_build_messages(session, message))
             app_data, rejected = trace_validated_merge(merge_validated_fields,
                 app_data,
                 llm_result.get("extracted_fields") or {},
@@ -2579,7 +2771,7 @@ class ChatbotService:
             return self._session_to_response(session)
 
         messages = _build_messages(session, message)
-        llm_result = await trace_candidate_extraction(_call_llm, messages)
+        llm_result = await _call_llm(messages)
 
         app_data = dict(session.application_data or {})
         fields_before_turn = _app_fields(app_data)
@@ -2895,6 +3087,7 @@ class ChatbotService:
         return await trace_parent_chatbot_operation(
             "chatbot.summary",
             lambda: self._get_summary(session_id, parent_id),
+            session_id=session_id,
         )
 
     async def _get_summary(self, session_id: UUID, parent_id: UUID) -> dict:
@@ -2922,6 +3115,7 @@ class ChatbotService:
         return await trace_parent_chatbot_operation(
             "chatbot.switch_to_form",
             lambda: self._switch_to_form(session_id, parent_id),
+            session_id=session_id,
         )
 
     async def _switch_to_form(self, session_id: UUID, parent_id: UUID) -> dict:
@@ -3023,6 +3217,7 @@ class ChatbotService:
         return await trace_parent_chatbot_operation(
             "chatbot.resume",
             lambda: self._resume_session(session_id, parent_id),
+            session_id=session_id,
         )
 
     async def _resume_session(self, session_id: UUID, parent_id: UUID) -> dict:

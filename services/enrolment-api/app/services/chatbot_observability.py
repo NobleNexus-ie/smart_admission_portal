@@ -7,18 +7,34 @@ facts (field names, topic names, validation codes, and success flags).
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
-from contextvars import ContextVar
+import threading
+import time
+from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime
 from typing import Any, Awaitable, Callable
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 _CURRENT_REQUEST_EXECUTION: ContextVar[dict[str, Any] | None] = ContextVar(
     "parent_chatbot_execution", default=None,
 )
+_ROOT_USAGE_CB_VAR: ContextVar[Any | None] = ContextVar(
+    "parent_chatbot_usage_cb", default=None,
+)
+try:
+    from langchain_core.callbacks import BaseCallbackHandler as _BaseCallbackHandler
+    from langchain_core.tracers.context import register_configure_hook as _register_configure_hook
+
+    _register_configure_hook(_ROOT_USAGE_CB_VAR, inheritable=True)
+except Exception:  # pragma: no cover - defensive import guard
+    _BaseCallbackHandler = object  # type: ignore[misc, assignment]
 
 _FIELDS = frozenset({
     "student_full_name", "date_of_birth", "gender", "nationality",
@@ -45,6 +61,7 @@ _SAFE_KEYS = frozenset({
     "failure_category",
     "failed_provider", "failed_model",
     "final_provider", "execution_status", "provider_failures", "fallback_depth",
+    "env", "agent_mode", "session_id", "latency_ms",
 })
 _SAFE_CODES = frozenset({
     "unknown_field", "empty_value", "invalid_calendar_date",
@@ -68,14 +85,30 @@ _SAFE_RUN_FIELDS = frozenset({
     "dotted_order", "parent_run_id", "session_name", "status",
 })
 _SAFE_RUN_NAMES = frozenset({
-    "parent_chatbot_request", "candidate_field_extraction",
+    "parent_chatbot_request",
     "contextual_semantic_validation_and_merge",
     "missing_required_field_detection", "chatbot_topic_state_transition",
     "application_persistence", "ChatOpenAI", "ChatGoogleGenerativeAI",
-    "FakeListChatModel", "RunnableSequence", "RunnableBinding",
-    "PydanticOutputParser", "openai_attempt", "gemini_attempt",
-    "rule_based_fallback", "provider_attempt_failure",
+    "FakeListChatModel", "FakeToolModel", "RunnableSequence", "RunnableBinding",
+    "PydanticOutputParser", "PydanticToolsParser",
+    "rule_based_fallback",
+    "parent_admissions_agent", "LangGraph", "model", "tools",
+    "get_application_state", "propose_fields", "decline_optional",
+    "advance_topic", "search_schools", "select_schools",
+    "search_policy", "save_application", "record_field",
+    "ToolCallLimitMiddleware.before_model", "ToolCallLimitMiddleware.after_model",
+    "ModelCallLimitMiddleware.before_model", "ModelCallLimitMiddleware.after_model",
+    "ModelFallbackMiddleware.wrap_model_call", "ModelFallbackMiddleware.awrap_model_call",
+    "_ConfirmGateMiddleware.wrap_tool_call", "_ConfirmGateMiddleware.awrap_tool_call",
+    "_PersistenceGateMiddleware.after_agent", "_PersistenceGateMiddleware.aafter_agent",
+    "_prompt.wrap_model_call", "_prompt.awrap_model_call",
 })
+_SAFE_TAG_RE = re.compile(r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on))$")
+_ENV_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_HASHED_SESSION_RE = re.compile(r"^sha256:[0-9a-f]{16,64}$")
+_TRACE_LLM_USAGE: OrderedDict[str, dict[str, dict[str, int]]] = OrderedDict()
+_TRACE_LLM_USAGE_LOCK = threading.Lock()
+_MAX_TRACKED_TRACES = 512
 _TOKEN_KEYS = frozenset({
     "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
     "total_tokens", "cached_tokens", "reasoning_tokens",
@@ -124,9 +157,22 @@ def _safe_value(key: str, value: Any) -> Any:
         return value if value in {"openai", "google", "google_genai", "fallback"} else "unknown"
     if key in {"model", "ls_model_name", "failed_model"}:
         settings = get_settings()
-        allowed_models = {settings.LLM_MODEL, settings.LLM_FALLBACK_MODEL}
-        allowed_models.add("rule-based")
+        allowed_models = {
+            getattr(settings, "LLM_MODEL", "gpt-4o-mini"),
+            getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash"),
+            "rule-based",
+        }
         return value if isinstance(value, str) and value in allowed_models else "unknown"
+    if key == "env":
+        return value if isinstance(value, str) and _ENV_RE.fullmatch(value) else "unknown"
+    if key == "agent_mode":
+        return value if value in {"off", "shadow", "on"} else "unknown"
+    if key == "session_id":
+        return value if isinstance(value, str) and _HASHED_SESSION_RE.fullmatch(value) else "[REDACTED]"
+    if key == "latency_ms":
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 3_600_000:
+            return round(float(value), 2)
+        return None
     if key == "finish_reason":
         return value if isinstance(value, str) and value in _FINISH_REASONS else "other"
     if key == "token_usage":
@@ -284,11 +330,69 @@ def _redact_mapping(payload: Any) -> Any:
     return safe
 
 
+def _parse_run_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+            return datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_usage_dict(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    clean = _sanitize_token_usage(raw)
+    if not clean:
+        return None
+    inp = clean.get("input_tokens")
+    if inp is None:
+        inp = clean.get("prompt_tokens", 0)
+    out = clean.get("output_tokens")
+    if out is None:
+        out = clean.get("completion_tokens", 0)
+    total = clean.get("total_tokens")
+    if total is None:
+        total = inp + out
+    return {"input_tokens": inp, "output_tokens": out, "total_tokens": total}
+
+
+def _extract_llm_run_usage(safe_run: dict[str, Any]) -> dict[str, int] | None:
+    outputs = safe_run.get("outputs")
+    if isinstance(outputs, dict):
+        llm_output = outputs.get("llm_output")
+        if isinstance(llm_output, dict):
+            usage = _normalize_usage_dict(llm_output.get("token_usage"))
+            if usage:
+                return usage
+        gens = outputs.get("generations")
+        if isinstance(gens, list):
+            for gen_group in gens:
+                items = gen_group if isinstance(gen_group, list) else [gen_group]
+                for gen in items:
+                    if isinstance(gen, dict):
+                        usage = _normalize_usage_dict(gen.get("token_usage"))
+                        if usage:
+                            return usage
+    extra = safe_run.get("extra")
+    if isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
+        meta = extra["metadata"]
+        for key in ("usage_metadata", "token_usage"):
+            usage = _normalize_usage_dict(meta.get(key))
+            if usage:
+                return usage
+    return None
+
+
 def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
     """Sanitize complete LangSmith run payloads, including fields Client's
     input/output anonymizer does not cover (serialized model reprs, token
     events, invocation parameters, and attachments).
     """
+    project_name = langsmith_project_name()
     filtered = []
     for run in runs:
         safe = {key: value for key, value in run.items() if key in _SAFE_RUN_FIELDS}
@@ -296,7 +400,7 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
             not isinstance(safe["name"], str) or safe["name"] not in _SAFE_RUN_NAMES
         ):
             safe["name"] = "redacted_run"
-        if safe.get("session_name") != get_settings().LANGSMITH_PROJECT:
+        if safe.get("session_name") != project_name:
             safe.pop("session_name", None)
         if safe.get("run_type") not in {"chain", "llm", "tool", "retriever", "parser", "prompt", "embedding"}:
             safe["run_type"] = "chain"
@@ -306,40 +410,256 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
             safe["outputs"] = _redact_mapping(run["outputs"])
         if "error" in run:
             safe["error"] = "[REDACTED]" if run["error"] else None
+        raw_tags = run.get("tags")
+        if isinstance(raw_tags, (list, tuple)):
+            allowed_tags = list(dict.fromkeys(
+                tag for tag in raw_tags if isinstance(tag, str) and _SAFE_TAG_RE.fullmatch(tag)
+            ))
+            if allowed_tags:
+                safe["tags"] = allowed_tags
         extra = run.get("extra")
         if isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
             safe["extra"] = {"metadata": _redact_mapping(extra["metadata"])}
         if isinstance(run.get("child_runs"), list):
             safe["child_runs"] = _privacy_filter_run_operations(run["child_runs"])
-        # Deliberately omit tags, token events, serialized model details,
-        # attachments, and any unrecognized fields.
+
+        trace_id_str = str(safe["trace_id"]) if safe.get("trace_id") is not None else None
+        run_id_str = str(safe["id"]) if safe.get("id") is not None else None
+        if safe.get("run_type") == "llm":
+            usage = _extract_llm_run_usage(safe)
+            if usage and trace_id_str and run_id_str:
+                with _TRACE_LLM_USAGE_LOCK:
+                    per_trace = _TRACE_LLM_USAGE.get(trace_id_str)
+                    if per_trace is None:
+                        if len(_TRACE_LLM_USAGE) >= _MAX_TRACKED_TRACES:
+                            _TRACE_LLM_USAGE.popitem(last=False)
+                        per_trace = {}
+                        _TRACE_LLM_USAGE[trace_id_str] = per_trace
+                    else:
+                        _TRACE_LLM_USAGE.move_to_end(trace_id_str)
+                    per_trace[run_id_str] = usage
+        elif safe.get("run_type") == "chain" and not safe.get("parent_run_id") and safe.get("end_time"):
+            extra_dict = safe.setdefault("extra", {})
+            meta = extra_dict.setdefault("metadata", {})
+            if meta.get("latency_ms") is None:
+                start_dt = _parse_run_time(safe.get("start_time"))
+                end_dt = _parse_run_time(safe.get("end_time"))
+                if start_dt is not None and end_dt is not None:
+                    try:
+                        delta_ms = max(0.0, (end_dt - start_dt).total_seconds() * 1000.0)
+                        meta["latency_ms"] = round(delta_ms, 2)
+                    except TypeError:
+                        pass
+            agg = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            if trace_id_str:
+                with _TRACE_LLM_USAGE_LOCK:
+                    per_trace = _TRACE_LLM_USAGE.pop(trace_id_str, {})
+                for item in per_trace.values():
+                    agg["input_tokens"] += item["input_tokens"]
+                    agg["output_tokens"] += item["output_tokens"]
+                    agg["total_tokens"] += item["total_tokens"]
+            existing_usage = meta.get("token_usage")
+            existing_total = existing_usage.get("total_tokens", 0) if isinstance(existing_usage, dict) else 0
+            if not isinstance(existing_usage, dict) or (existing_total == 0 and agg["total_tokens"] > 0):
+                meta["token_usage"] = agg
+                meta["input_tokens"] = agg["input_tokens"]
+                meta["output_tokens"] = agg["output_tokens"]
+                meta["total_tokens"] = agg["total_tokens"]
+
+        # Deliberately omit token events, serialized model details,
+        # attachments, non-allowlisted tags, and any unrecognized fields.
         filtered.append(safe)
     return filtered
 
 
-_CLIENT_CACHE: tuple[tuple[bool, str], Any] | None = None
+_CLIENT_CACHE: tuple[tuple[bool, str, str | None], Any] | None = None
+
+
+def _is_truthy(val: str | bool | None) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def current_env() -> str:
+    settings = get_settings()
+    if isinstance(settings, Settings):
+        raw = os.environ.get("APP_ENV") or os.environ.get("ENVIRONMENT") or getattr(settings, "APP_ENV", "dev")
+    else:
+        raw = getattr(settings, "APP_ENV", None) or getattr(settings, "ENVIRONMENT", None) or "dev"
+    norm = str(raw or "dev").strip().lower()
+    return norm if _ENV_RE.fullmatch(norm) else "dev"
+
+
+def normalized_agent_mode(mode: str | None = None) -> str:
+    if mode is None:
+        settings = get_settings()
+        if isinstance(settings, Settings) and "AGENT_MODE" in os.environ:
+            raw = os.environ.get("AGENT_MODE", "off")
+        else:
+            raw = getattr(settings, "AGENT_MODE", "off")
+    else:
+        raw = mode
+    norm = str(raw or "off").strip().lower()
+    if norm in {"on", "true", "1", "yes"}:
+        return "on"
+    return "shadow" if norm == "shadow" else "off"
+
+
+def _langsmith_env_config() -> tuple[bool, str, str, str | None]:
+    """Resolve LangSmith configuration strictly from LANGSMITH_* env vars / settings."""
+    settings = get_settings()
+    use_env = isinstance(settings, Settings)
+
+    def _read(name: str, default: Any = "") -> Any:
+        if use_env and name in os.environ:
+            return os.environ[name]
+        return getattr(settings, name, default)
+
+    enabled = _is_truthy(_read("LANGSMITH_TRACING", False))
+    api_key = str(_read("LANGSMITH_API_KEY", "") or "").strip()
+    raw_project = str(_read("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot") or "").strip()
+    raw_endpoint = str(_read("LANGSMITH_ENDPOINT", "") or "").strip()
+
+    base = raw_project or "VedaAcademy-Parent-Chatbot"
+    env = current_env()
+    project_name = base if base.lower().endswith(f"-{env}") else f"{base}-{env}"
+    endpoint = raw_endpoint or None
+    return enabled, api_key, project_name, endpoint
+
+
+def langsmith_project_name() -> str:
+    return _langsmith_env_config()[2]
+
+
+def hash_session_id(session_id: Any) -> str | None:
+    if session_id is None:
+        return None
+    raw = str(session_id).strip()
+    if not raw:
+        return None
+    digest = hashlib.sha256(f"session:{raw}".encode("utf-8")).hexdigest()[:32]
+    return f"sha256:{digest}"
+
+
+def resolve_model_name(*, model: Any = None, settings: Any = None) -> str:
+    s = settings or get_settings()
+    primary = str(getattr(s, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+    fallback = str(getattr(s, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+    allowed = {primary, fallback, "rule-based"}
+    if isinstance(model, str) and model in allowed:
+        return model
+    if model is not None and not isinstance(model, str):
+        candidate = getattr(model, "model_name", None) or getattr(model, "model", None)
+        if isinstance(candidate, str) and candidate in allowed:
+            return candidate
+    if getattr(s, "OPENAI_API_KEY", ""):
+        return primary
+    if getattr(s, "GOOGLE_API_KEY", ""):
+        return fallback
+    return primary
+
+
+def build_trace_tags(*, agent_mode: str | None = None) -> list[str]:
+    return [f"env:{current_env()}", f"agent_mode:{normalized_agent_mode(agent_mode)}"]
+
+
+def build_trace_metadata(
+    *,
+    session_id: Any = None,
+    model: Any = None,
+    agent_mode: str | None = None,
+    component: str = "parent_chatbot",
+    entrypoint: str | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "component": component,
+        "env": current_env(),
+        "agent_mode": normalized_agent_mode(agent_mode),
+        "model": resolve_model_name(model=model),
+    }
+    if entrypoint is not None:
+        meta["entrypoint"] = entrypoint
+    hashed_sid = hash_session_id(session_id)
+    if hashed_sid is not None:
+        meta["session_id"] = hashed_sid
+    return meta
+
+
+class _RootUsageCallbackHandler(_BaseCallbackHandler):  # type: ignore[misc]
+    """Collect token usage across nested LangChain/LangGraph LLM calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.total_tokens = 0
+        self.last_model: str | None = None
+
+    def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        usage: dict[str, int] | None = None
+        model_name: str | None = None
+        generations = getattr(response, "generations", None) or []
+        if generations and generations[0]:
+            gen0 = generations[0][0]
+            msg = getattr(gen0, "message", None)
+            if msg is not None:
+                usage = _normalize_usage_dict(getattr(msg, "usage_metadata", None))
+                resp_meta = getattr(msg, "response_metadata", None)
+                if isinstance(resp_meta, dict):
+                    model_name = resp_meta.get("model_name") or resp_meta.get("model")
+        llm_output = getattr(response, "llm_output", None)
+        if isinstance(llm_output, dict):
+            if usage is None:
+                usage = _normalize_usage_dict(
+                    llm_output.get("token_usage") or llm_output.get("usage")
+                )
+            if model_name is None:
+                model_name = llm_output.get("model_name") or llm_output.get("model")
+        if usage or model_name:
+            with self._lock:
+                if usage:
+                    self.input_tokens += usage["input_tokens"]
+                    self.output_tokens += usage["output_tokens"]
+                    self.total_tokens += usage["total_tokens"]
+                if isinstance(model_name, str) and model_name:
+                    self.last_model = model_name
+
+    def totals(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "total_tokens": self.total_tokens,
+            }
 
 
 def _langsmith_client():
     global _CLIENT_CACHE
-    settings = get_settings()
-    if not settings.LANGSMITH_TRACING or not settings.LANGSMITH_API_KEY:
+    enabled, api_key, _project_name, endpoint = _langsmith_env_config()
+    if not enabled or not api_key:
         return None
-    cache_key = (bool(settings.LANGSMITH_TRACING), str(settings.LANGSMITH_API_KEY))
+    cache_key = (enabled, api_key, endpoint)
     if _CLIENT_CACHE is not None and _CLIENT_CACHE[0] == cache_key:
         return _CLIENT_CACHE[1]
     try:
         from langsmith import Client
 
-        client = Client(
-            api_key=settings.LANGSMITH_API_KEY,
-            anonymizer=_redact_mapping,
-            hide_inputs=_redact_mapping,
-            hide_outputs=_redact_mapping,
-            hide_metadata=_redact_mapping,
-            process_buffered_run_ops=_privacy_filter_run_operations,
-            run_ops_buffer_size=1,
-        )
+        kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "anonymizer": _redact_mapping,
+            "hide_inputs": _redact_mapping,
+            "hide_outputs": _redact_mapping,
+            "hide_metadata": _redact_mapping,
+            "process_buffered_run_ops": _privacy_filter_run_operations,
+            "run_ops_buffer_size": 1,
+        }
+        if endpoint:
+            kwargs["api_url"] = endpoint
+        client = Client(**kwargs)
         _CLIENT_CACHE = (cache_key, client)
         return client
     except Exception:
@@ -348,29 +668,77 @@ def _langsmith_client():
 
 
 def tracing_available() -> bool:
-    settings = get_settings()
-    return bool(settings.LANGSMITH_TRACING and settings.LANGSMITH_API_KEY and _langsmith_client())
+    enabled, api_key, _project_name, _endpoint = _langsmith_env_config()
+    return bool(enabled and api_key and _langsmith_client())
 
 
 @contextmanager
 def _safe_tracing_context():
     """Ensure every custom/automatic child run uses the privacy-filtered client."""
-    settings = get_settings()
+    enabled, api_key, project_name, _endpoint = _langsmith_env_config()
     client = _langsmith_client()
-    if not settings.LANGSMITH_TRACING or not settings.LANGSMITH_API_KEY or client is None:
+    if not enabled or not api_key or client is None:
         yield False
         return
     try:
         from langsmith.run_helpers import tracing_context
         context = tracing_context(
             enabled=True,
-            project_name=settings.LANGSMITH_PROJECT,
+            project_name=project_name,
             client=client,
         )
         context.__enter__()
     except Exception:
         logger.warning("LangSmith tracing context failed; chatbot processing continues")
         yield False
+        return
+    try:
+        yield True
+    except BaseException as exc:
+        context.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        context.__exit__(None, None, None)
+
+
+@contextmanager
+def agent_tracing_context(
+    *,
+    session_id: Any = None,
+    agent_mode: str | None = None,
+    model: Any = None,
+):
+    """Attach privacy-filtered LangSmith tracing context around native LangGraph agent runs."""
+    enabled, api_key, project_name, _endpoint = _langsmith_env_config()
+    client = _langsmith_client()
+    if not enabled or not api_key or client is None:
+        with _tracing_disabled_context():
+            yield False
+        return
+    try:
+        from langsmith.run_helpers import get_tracing_context, tracing_context
+
+        current = get_tracing_context()
+        if current.get("enabled") is True and current.get("client") is client:
+            yield True
+            return
+        context = tracing_context(
+            enabled=True,
+            project_name=project_name,
+            client=client,
+            tags=build_trace_tags(agent_mode=agent_mode),
+            metadata=build_trace_metadata(
+                session_id=session_id,
+                model=model,
+                agent_mode=agent_mode,
+                component="parent_chatbot",
+            ),
+        )
+        context.__enter__()
+    except Exception:
+        logger.warning("LangSmith agent tracing context failed; agent continues untraced")
+        with _tracing_disabled_context():
+            yield False
         return
     try:
         yield True
@@ -396,23 +764,38 @@ def _tracing_disabled_context():
 async def trace_parent_chatbot_operation(
     entrypoint: str,
     operation: Callable[[], Awaitable[Any]],
+    *,
+    session_id: Any = None,
+    agent_mode: str | None = None,
+    model: Any = None,
 ) -> Any:
     """Trace one parent chatbot endpoint operation; never let trace failures block it."""
-    settings = get_settings()
+    enabled, api_key, project_name, _endpoint = _langsmith_env_config()
     client = _langsmith_client()
-    if not settings.LANGSMITH_TRACING or not settings.LANGSMITH_API_KEY or client is None:
+    if not enabled or not api_key or client is None:
         with _tracing_disabled_context():
             return await operation()
     try:
         from langsmith import traceable
-        from langsmith.run_helpers import tracing_context
+        from langsmith.run_helpers import get_current_run_tree, tracing_context
 
         execution_state: dict[str, Any] = {}
+        tags = build_trace_tags(agent_mode=agent_mode)
+        resolved_model = resolve_model_name(model=model)
+        metadata = build_trace_metadata(
+            session_id=session_id,
+            model=resolved_model,
+            agent_mode=agent_mode,
+            component="parent_chatbot",
+            entrypoint=entrypoint,
+        )
+        usage_cb = _RootUsageCallbackHandler()
 
         @traceable(
             name="parent_chatbot_request",
             run_type="chain",
-            metadata={"component": "parent_chatbot", "entrypoint": entrypoint},
+            tags=tags,
+            metadata=metadata,
             process_inputs=lambda _inputs: {
                 "component": "parent_chatbot_request",
                 "entrypoint": entrypoint,
@@ -420,20 +803,44 @@ async def trace_parent_chatbot_operation(
             process_outputs=lambda output: _parent_request_trace_output(output, execution_state),
         )
         async def traced_request() -> Any:
+            started = time.perf_counter()
+            cb_token = _ROOT_USAGE_CB_VAR.set(usage_cb)
             try:
                 result = await operation()
             except BaseException:
                 state["business_error"] = True
                 execution_state["execution_status"] = "error"
                 raise
+            finally:
+                _ROOT_USAGE_CB_VAR.reset(cb_token)
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                usage = usage_cb.totals()
+                execution_state["latency_ms"] = latency_ms
+                execution_state["token_usage"] = usage
+                try:
+                    run_tree = get_current_run_tree()
+                    if run_tree is not None:
+                        meta_update: dict[str, Any] = {
+                            "latency_ms": latency_ms,
+                            "token_usage": usage,
+                            "input_tokens": usage["input_tokens"],
+                            "output_tokens": usage["output_tokens"],
+                            "total_tokens": usage["total_tokens"],
+                        }
+                        if usage_cb.last_model:
+                            meta_update["model"] = _safe_value("model", usage_cb.last_model)
+                        run_tree.add_metadata(meta_update)
+                except Exception:
+                    pass
             state["result"] = result
             return result
 
         context = tracing_context(
             enabled=True,
-            project_name=settings.LANGSMITH_PROJECT,
+            project_name=project_name,
             client=client,
-            metadata={"component": "parent_chatbot", "entrypoint": entrypoint},
+            tags=tags,
+            metadata=metadata,
         )
         state: dict[str, Any] = {}
         context.__enter__()
@@ -471,46 +878,8 @@ async def run_parent_chatbot_request(
     return await trace_parent_chatbot_operation(
         "chatbot.respond",
         lambda: service._process_response(session_id, parent_id, message),
+        session_id=session_id,
     )
-
-
-async def trace_candidate_extraction(
-    call: Callable[[list[dict[str, str]]], Awaitable[dict]],
-    messages: list[dict[str, str]],
-) -> dict:
-    try:
-        from langsmith import traceable
-
-        state: dict[str, Any] = {}
-        @traceable(
-            name="candidate_field_extraction",
-            run_type="chain",
-            metadata={"component": "candidate_extraction"},
-            process_inputs=lambda _inputs: {"component": "candidate_field_extraction"},
-            process_outputs=_candidate_extraction_trace_output,
-        )
-        async def traced_call() -> dict:
-            try:
-                result = await call(messages)
-            except BaseException:
-                state["call_error"] = True
-                raise
-            state["result"] = result
-            return result
-
-        with _safe_tracing_context() as active:
-            if active:
-                try:
-                    return await traced_call()
-                except Exception:
-                    if state.get("call_error"):
-                        raise
-                    if "result" in state:
-                        return state["result"]
-        with _tracing_disabled_context():
-            return await call(messages)
-    except Exception:
-        raise
 
 
 def _provider_name() -> str:
@@ -545,7 +914,7 @@ def record_chatbot_execution(
 
 
 def _parent_request_trace_output(output: Any, execution_state: dict[str, Any]) -> dict[str, Any]:
-    return {
+    trace_out: dict[str, Any] = {
         "component": "parent_chatbot_response",
         "success": isinstance(output, (dict, list)),
         "current_topic": output.get("current_topic") if isinstance(output, dict) else None,
@@ -555,17 +924,11 @@ def _parent_request_trace_output(output: Any, execution_state: dict[str, Any]) -
         "fallback_depth": execution_state.get("fallback_depth", 0),
         "fallback_reason": execution_state.get("fallback_reason"),
     }
-
-
-def _candidate_extraction_trace_output(result: Any) -> dict[str, Any]:
-    execution_state = _CURRENT_REQUEST_EXECUTION.get() or {}
-    extracted_fields = result.get("extracted_fields") or {} if isinstance(result, dict) else {}
-    return {
-        "component": "candidate_extraction_result",
-        "field_names": list(extracted_fields),
-        "candidate_count": len(extracted_fields),
-        "provider": execution_state.get("final_provider", "unknown"),
-    }
+    if execution_state.get("latency_ms") is not None:
+        trace_out["latency_ms"] = execution_state["latency_ms"]
+    if execution_state.get("token_usage") is not None:
+        trace_out["token_usage"] = execution_state["token_usage"]
+    return trace_out
 
 
 def _provider_model(provider: str) -> str:
@@ -583,61 +946,6 @@ def _model_output_summary(result: Any) -> dict[str, Any]:
         "text": "[REDACTED]" if isinstance(text, str) and text else "",
         "character_count": len(text) if isinstance(text, str) else 0,
     }
-
-
-async def trace_provider_attempt(
-    provider: str,
-    model: str,
-    call: Callable[[list[dict[str, str]]], Awaitable[dict]],
-    messages: list[dict[str, str]],
-) -> dict:
-    """Trace the selected provider around the unchanged LangChain call."""
-    stage = "gemini_attempt" if provider in {"google", "google_genai"} else "openai_attempt"
-    try:
-        from langsmith import traceable
-
-        state: dict[str, Any] = {}
-
-        @traceable(
-            name=stage,
-            run_type="chain",
-            metadata={"component": "provider_attempt", "provider": provider, "model": model},
-            process_inputs=lambda _inputs: {
-                "provider": provider,
-                "model": model,
-                "message_present": bool(messages),
-            },
-            process_outputs=lambda result: {
-                "provider": provider,
-                "model": model,
-                "generation_success": True,
-                "candidate_fields": list((result.get("extracted_fields") or {}).keys()) if isinstance(result, dict) else [],
-                "candidate_count": len((result.get("extracted_fields") or {})) if isinstance(result, dict) else 0,
-                "sanitized_model_output": _model_output_summary(result),
-            },
-        )
-        async def traced_call() -> dict:
-            try:
-                result = await call(messages)
-            except BaseException:
-                state["call_error"] = True
-                raise
-            state["result"] = result
-            return result
-
-        with _safe_tracing_context() as active:
-            if active:
-                try:
-                    return await traced_call()
-                except Exception:
-                    if state.get("call_error"):
-                        raise
-                    if "result" in state:
-                        return state["result"]
-        with _tracing_disabled_context():
-            return await call(messages)
-    except Exception:
-        raise
 
 
 async def trace_rule_based_fallback(
@@ -700,44 +1008,6 @@ async def trace_rule_based_fallback(
             return fallback(messages)
     except Exception:
         raise
-
-
-def trace_execution_error(
-    error_type: str,
-    *,
-    provider: str | None = None,
-    model: str | None = None,
-    fallback_reason: str = "provider_attempt_failed",
-) -> None:
-    """Record an exception category and transition reason, never exception text."""
-    try:
-        from langsmith import traceable
-
-        state: dict[str, Any] = {}
-        @traceable(
-            name="provider_attempt_failure",
-            run_type="tool",
-            metadata={"component": "provider_attempt_failure"},
-            process_inputs=lambda _inputs: {
-                "provider": provider or _provider_name(),
-                "model": model or _provider_model(provider or _provider_name()),
-                "failure_category": error_type,
-                "fallback_reason": fallback_reason,
-            },
-            process_outputs=lambda _output: {
-                "provider": provider or _provider_name(),
-                "model": model or _provider_model(provider or _provider_name()),
-                "generation_success": False,
-                "failure_category": error_type,
-                "fallback_reason": fallback_reason,
-            },
-        )
-        def traced_error() -> bool:
-            return False
-
-        traced_error()
-    except Exception:
-        logger.warning("LangSmith execution-error trace failed")
 
 
 def trace_validated_merge(merge: Callable[..., Any], current: dict, candidates: dict, **kwargs):

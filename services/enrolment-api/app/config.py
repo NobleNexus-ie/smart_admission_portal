@@ -40,9 +40,16 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = ""
     LLM_TIMEOUT: int = 15
     LLM_MAX_RETRIES: int = 1
+    # Agent runtime for /chatbot/respond. "off" (default) = legacy pipeline,
+    # "shadow" = agent runs on a copy with writes disabled, "on" (also true/1/yes) = agent answers.
+    AGENT_MODE: str = "off"
+    AGENT_MAX_TOOL_CALLS: int = 8
+    AGENT_MAX_TOKENS: int = 400
+    APP_ENV: str = "dev"
     LANGSMITH_TRACING: bool = False
     LANGSMITH_API_KEY: str = ""
     LANGSMITH_PROJECT: str = "VedaAcademy-Parent-Chatbot"
+    LANGSMITH_ENDPOINT: str = ""
     CHATBOT_MAX_MESSAGES_PER_SESSION: int = 50
     CHATBOT_MAX_SESSIONS_PER_DAY: int = 20
 
