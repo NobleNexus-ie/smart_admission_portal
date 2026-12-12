@@ -2034,11 +2034,34 @@ class ChatbotService:
         age_message, _warned, _blocked = _apply_age_grade_check(
             app_data, before, rejected_attempts, rejected_reasons
         )
-        if age_message:
-            reply = f"{reply}\n\n{age_message}"
 
-        _record_rejected_corrections(app_data, before, rejected_attempts, rejected_reasons)
+        newly_rejected_corrections = _record_rejected_corrections(
+            app_data, before, rejected_attempts, rejected_reasons
+        )
         _clear_resolved_rejected_corrections(app_data, user_message, rejected_attempts)
+
+        if rejected_attempts:
+            rejection_parts = []
+            for k, v in rejected_attempts.items():
+                base_msg = age_message if (_blocked == k and age_message) else None
+                if k in newly_rejected_corrections:
+                    rejection_parts.append(
+                        _format_rejected_correction_message(
+                            k,
+                            v,
+                            newly_rejected_corrections[k]["kept_value"],
+                            rejected_reasons.get(k),
+                            base_message=base_msg,
+                        )
+                    )
+                else:
+                    rejection_parts.append(
+                        base_msg if base_msg else _rejection_message(k, v, rejected_reasons.get(k))
+                    )
+            rejection_text = " ".join(rejection_parts)
+            reply = f"{reply}\n\n{rejection_text}" if reply else rejection_text
+        elif age_message:
+            reply = f"{reply}\n\n{age_message}" if reply else age_message
 
         was_review = session.current_topic == "review"
         new_topic = ctx.topic

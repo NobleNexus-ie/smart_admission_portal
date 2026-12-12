@@ -320,6 +320,28 @@ def test_agent_on_commits_validated_fields_through_gate(monkeypatch):
     assert "date_of_birth" not in s.application_data
 
 
+def test_agent_rejected_propose_fields_appends_deterministic_rejection_and_retains_old_value(monkeypatch):
+    fake = FakeToolModel(script=[
+        call(
+            "propose_fields",
+            {"fields": {"date_of_birth": "2015-02-31"}, "evidence": "31 February 2015"},
+        ),
+        say("Thanks!"),
+    ])
+    _use_fake_agent(monkeypatch, fake, "on")
+    s = _Session(
+        topic="student_details",
+        data={"student_full_name": "Arjun", "date_of_birth": "2015-03-15"},
+    )
+    resp = _respond(s, "Actually, change the date of birth to 31 February 2015.")
+    expected_rejection = chatbot_service._format_rejected_correction_message(
+        "date_of_birth", "2015-02-31", "2015-03-15", "invalid_calendar_date"
+    )
+    assert expected_rejection in resp["message"]
+    assert resp["application_data"]["date_of_birth"] == "2015-03-15"
+    assert s.application_data["date_of_birth"] == "2015-03-15"
+
+
 def test_agent_failure_falls_back_to_legacy_with_nothing_written(monkeypatch):
     class Boom(FakeToolModel):
         def _generate(self, *a, **k):
