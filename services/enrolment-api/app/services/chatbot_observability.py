@@ -95,7 +95,7 @@ _SAFE_RUN_NAMES = frozenset({
     "parent_admissions_agent", "LangGraph", "model", "tools",
     "get_application_state", "propose_fields", "decline_optional",
     "advance_topic", "search_schools", "select_schools",
-    "search_policy", "save_application", "record_field",
+    "search_policy",
     "ToolCallLimitMiddleware.before_model", "ToolCallLimitMiddleware.after_model",
     "ModelCallLimitMiddleware.before_model", "ModelCallLimitMiddleware.after_model",
     "ModelFallbackMiddleware.wrap_model_call", "ModelFallbackMiddleware.awrap_model_call",

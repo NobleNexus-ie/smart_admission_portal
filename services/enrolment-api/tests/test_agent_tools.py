@@ -7,8 +7,11 @@ import pytest
 API_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(API_ROOT))
 
+from app.agent import tools as tools_mod  # noqa: E402
 from app.agent.retriever import PolicyRetriever  # noqa: E402
-from app.agent.tools import AgentContext, build_tools  # noqa: E402
+from app.agent.tools import AgentContext, build_agent_tools  # noqa: E402
+from app.config import get_settings  # noqa: E402
+from app.services.chatbot_observability import _SAFE_RUN_NAMES  # noqa: E402
 
 COMPLETE = {
     "student_full_name": "Asha Rao",
@@ -32,85 +35,144 @@ def docs(tmp_path):
 
 def make(ctx=None, docs_dir=None):
     ctx = ctx or AgentContext()
-    tools = {t.name: t for t in build_tools(ctx, PolicyRetriever(docs_dir) if docs_dir else PolicyRetriever("/nonexistent"))}
+    retr = PolicyRetriever(docs_dir) if docs_dir else PolicyRetriever("/nonexistent")
+    tools = {t.name: t for t in build_agent_tools(ctx, retr)}
     return ctx, tools
 
 
-# ---- record_field ----
-def test_record_field_valid():
-    ctx, t = make(AgentContext(user_message="My daughter is a girl"))
-    out = t["record_field"].invoke({"field": "gender", "value": "Female"})
-    assert out["ok"] and ctx.fields["gender"] == "Female"
+# ---- legacy surface removed ----
+def test_legacy_build_tools_and_saved_flag_removed():
+    assert not hasattr(tools_mod, "build_tools")
+    assert not hasattr(AgentContext(), "saved")
+    assert "save_application" not in _SAFE_RUN_NAMES
+    assert "record_field" not in _SAFE_RUN_NAMES
+    _, t = make()
+    assert "record_field" not in t and "save_application" not in t
+    for tool_obj in t.values():
+        assert "parent_confirmed" not in tool_obj.args
+        assert "persist" not in tool_obj.args
 
 
-def test_record_field_invalid_does_not_write_or_overwrite():
-    ctx, t = make(AgentContext(fields={"date_of_birth": "2015-04-12"}))
-    out = t["record_field"].invoke({"field": "date_of_birth", "value": "not a date"})
-    assert out["ok"] is False and out["error"]["code"] == "invalid_value"
+# ---- get_application_state ----
+def test_get_application_state_reports_topic_fields_missing_and_rejections():
+    ctx = AgentContext(
+        topic="student_details",
+        fields={"student_full_name": "Asha Rao"},
+        rejections={"date_of_birth": "invalid_calendar_date"},
+        pending_rejections={
+            "gender": {"kept_value": "Female", "attempted_value": "unknown", "reason": "unsupported_gender"}
+        },
+    )
+    _, t = make(ctx)
+    assert t["get_application_state"].args == {}
+    out = t["get_application_state"].invoke({})
+    assert out["ok"] is True
+    assert out["topic"] == "student_details"
+    assert out["fields"] == {"student_full_name": "Asha Rao"}
+    assert "date_of_birth" in out["missing_required"] and "student_full_name" not in out["missing_required"]
+    assert "nationality" in out["missing_optional"]
+    assert out["missing_in_topic"] == ["date_of_birth", "gender", "nationality"]
+    assert out["rejected_this_turn"] == {"date_of_birth": "invalid_calendar_date"}
+    assert out["pending_rejections"]["gender"]["kept_value"] == "Female"
+    assert "age_grade_warning" not in out
+
+
+def test_get_application_state_includes_age_grade_warning_when_mismatched():
+    ctx = AgentContext(
+        topic="review",
+        fields={**COMPLETE, "date_of_birth": "2023-06-01", "grade_applying_for": "Grade 8"},
+    )
+    _, t = make(ctx)
+    out = t["get_application_state"].invoke({})
+    assert out["ok"] is True
+    assert out["missing_required"] == []
+    assert out["age_grade_warning"]["grade"] == "Grade 8"
+    assert out["age_grade_warning"]["age_years"] < out["age_grade_warning"]["min_age_years"]
+
+
+# ---- propose_fields ----
+def test_propose_fields_valid_records_and_clears_prior_rejections():
+    ctx = AgentContext(
+        user_message="My daughter Asha Rao was born on 15/04/2015 and is Female",
+        rejections={"gender": "unsupported_gender"},
+        rejected_attempts={"gender": "unknown"},
+        pending_rejections={"gender": {"kept_value": "", "attempted_value": "unknown", "reason": "unsupported_gender"}},
+    )
+    _, t = make(ctx)
+    out = t["propose_fields"].invoke({
+        "fields": {"student_full_name": "Asha Rao", "date_of_birth": "15/04/2015", "gender": "Female"},
+        "evidence": "daughter Asha Rao was born on 15/04/2015",
+    })
+    assert out["ok"] is True
+    assert out["accepted"] == {
+        "student_full_name": "Asha Rao",
+        "date_of_birth": "2015-04-15",
+        "gender": "Female",
+    }
+    assert out["rejected"] == {}
+    assert ctx.fields["date_of_birth"] == "2015-04-15" and ctx.fields["gender"] == "Female"
+    assert "gender" not in ctx.rejections and "gender" not in ctx.pending_rejections
+    assert out["missing_in_topic"] == ["nationality"]
+
+
+def test_propose_fields_invalid_does_not_write_or_overwrite():
+    ctx, t = make(AgentContext(
+        fields={"date_of_birth": "2015-04-12"},
+        user_message="Change date of birth to 31/02/2015",
+    ))
+    out = t["propose_fields"].invoke({
+        "fields": {"date_of_birth": "31/02/2015"},
+        "evidence": "31/02/2015",
+    })
+    assert out["ok"] is False
+    assert "date_of_birth" in out["rejected"]
     assert ctx.fields["date_of_birth"] == "2015-04-12"
-    assert out["error"]["kept"] == "2015-04-12"
+    assert ctx.rejected_attempts["date_of_birth"] == "31/02/2015"
 
 
-def test_record_field_empty_value():
-    ctx, t = make()
-    out = t["record_field"].invoke({"field": "student_full_name", "value": "   "})
-    assert out["ok"] is False and out["error"]["code"] == "empty_value" and ctx.fields == {}
+def test_propose_fields_empty_and_ungrounded_values_rejected():
+    ctx, t = make(AgentContext(user_message="Her emergency contact is Ravi Rao at 9876543210"))
+    empty_out = t["propose_fields"].invoke({
+        "fields": {"student_full_name": "   "},
+        "evidence": "Her emergency",
+    })
+    assert empty_out["ok"] is False and "student_full_name" not in ctx.fields
+
+    bad_phone = t["propose_fields"].invoke({
+        "fields": {"emergency_contact_phone": "9123456789"},
+        "evidence": "Ravi Rao at 9876543210",
+    })
+    assert bad_phone["rejected"]["emergency_contact_phone"] == "value_not_stated_by_parent"
+    assert "emergency_contact_phone" not in ctx.fields
+
+    bad_ev = t["propose_fields"].invoke({
+        "fields": {"emergency_contact_name": "Ravi Rao"},
+        "evidence": "not in parent message",
+    })
+    assert bad_ev["ok"] is False and bad_ev["error"]["code"] == "evidence_not_in_message"
+    assert "emergency_contact_name" not in ctx.fields
 
 
-def test_record_field_unknown_field_never_raises():
-    ctx, t = make()
-    out = t["record_field"].func(field="password", value="x")
-    assert out["ok"] is False and out["error"]["code"] == "unknown_field"
+def test_propose_fields_unknown_field_never_raises():
+    ctx, t = make(AgentContext(user_message="secret password x"))
+    out = t["propose_fields"].func(fields={"password": "x"}, evidence="password x")
+    assert out["ok"] is False and out["rejected"]["password"] == "unknown_field"
+    assert "password" not in ctx.fields
 
 
-# ---- save_application ----
-def test_save_missing_fields_refused():
-    saved = []
-    ctx, t = make(AgentContext(fields={"student_full_name": "Asha Rao"}, parent_confirmed=True, persist=saved.append))
-    out = t["save_application"].invoke({})
-    assert out["error"]["code"] == "missing_fields"
-    assert "gender" in out["error"]["missing"] and saved == []
-
-
-def test_save_unconfirmed_refused():
-    saved = []
-    ctx, t = make(AgentContext(fields=dict(COMPLETE), parent_confirmed=False, persist=saved.append))
-    out = t["save_application"].invoke({})
-    assert out["error"]["code"] == "not_confirmed" and saved == [] and not ctx.saved
-
-
-def test_save_invalid_field_refused():
-    saved = []
-    bad = {**COMPLETE, "date_of_birth": "garbage"}
-    ctx, t = make(AgentContext(fields=bad, parent_confirmed=True, persist=saved.append))
-    out = t["save_application"].invoke({})
-    assert out["error"]["code"] == "invalid_fields" and saved == []
-
-
-def test_save_no_persistence_configured():
-    ctx, t = make(AgentContext(fields=dict(COMPLETE), parent_confirmed=True))
-    assert t["save_application"].invoke({})["error"]["code"] == "persistence_unavailable"
-
-
-def test_save_success_and_idempotent():
-    saved = []
-    ctx, t = make(AgentContext(fields=dict(COMPLETE), parent_confirmed=True, persist=saved.append))
-    assert t["save_application"].invoke({})["ok"] is True
-    assert t["save_application"].invoke({})["already_saved"] is True
-    assert len(saved) == 1 and saved[0]["student_full_name"] == "Asha Rao"
-
-
-def test_save_persist_exception_is_structured():
-    def boom(_):
-        raise RuntimeError("db down")
-    ctx, t = make(AgentContext(fields=dict(COMPLETE), parent_confirmed=True, persist=boom))
-    out = t["save_application"].invoke({})
-    assert out["error"]["code"] == "internal_error" and not ctx.saved
-
-
-def test_model_cannot_forge_confirmation():
-    ctx, t = make(AgentContext(fields=dict(COMPLETE), persist=lambda f: None))
-    assert "parent_confirmed" not in t["save_application"].args
+def test_propose_fields_age_grade_block_restores_previous_value(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGE_GRADE_MODE", "block")
+    ctx, t = make(AgentContext(
+        fields={"date_of_birth": "2015-04-12", "grade_applying_for": "Grade 3"},
+        user_message="Actually change grade to Grade 10",
+    ))
+    out = t["propose_fields"].invoke({
+        "fields": {"grade_applying_for": "Grade 10"},
+        "evidence": "Grade 10",
+    })
+    assert out["ok"] is False
+    assert out["rejected"]["grade_applying_for"] == "age_grade_mismatch"
+    assert ctx.fields["grade_applying_for"] == "Grade 3"
 
 
 # ---- search_policy ----

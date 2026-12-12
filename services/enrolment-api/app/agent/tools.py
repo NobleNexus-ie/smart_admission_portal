@@ -23,7 +23,6 @@ from app.services.chatbot_validation import (
     CHATBOT_FIELDS,
     check_grade_age_fit,
     merge_validated_fields,
-    validate_application_form,
     validate_field,
 )
 
@@ -45,7 +44,6 @@ class AgentContext:
     user_message: str = ""  # current parent turn, used as raw_input for validation
     parent_confirmed: bool = False  # set by code only, after explicit parent confirmation
     persist: Callable[[dict[str, Any]], Any] | None = None  # wraps existing persistence
-    saved: bool = False
     topic: str = "student_details"  # staged topic (committed by the service gate)
     rejections: dict[str, str] = field(default_factory=dict)  # this turn: field -> reason
     rejected_attempts: dict[str, str] = field(default_factory=dict)  # this turn: field -> raw value
@@ -62,17 +60,8 @@ def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "error": {"code": code, "message": message, **extra}}
 
 
-class RecordFieldArgs(BaseModel):
-    field: FieldName = Field(description="Application field to record.")
-    value: str = Field(description="Value exactly as the parent stated it for this field.")
-
-
 class SavePolicyArgs(BaseModel):
     query: str = Field(min_length=2, description="Parent's policy/FAQ question in plain words.")
-
-
-class SaveApplicationArgs(BaseModel):
-    pass
 
 
 def _build_search_policy_tool(retr: PolicyRetriever) -> BaseTool:
@@ -93,72 +82,6 @@ def _build_search_policy_tool(retr: PolicyRetriever) -> BaseTool:
             return _err("internal_error", "Policy search failed.")
 
     return search_policy
-
-
-def build_tools(ctx: AgentContext, retriever: PolicyRetriever | None = None) -> list[BaseTool]:
-    retr = retriever if retriever is not None else PolicyRetriever()
-
-    @tool("record_field", args_schema=RecordFieldArgs)
-    def record_field(field: str, value: str) -> dict:
-        """Record ONE student/application field the parent just provided.
-
-        The value is validated and normalised by code before it is stored.
-        If validation fails nothing is written and the existing value is kept;
-        read `error.message` and ask the parent to correct it. Only record
-        values the parent actually stated about the student (never the
-        parent's own details). Returns {"ok": true, "field", "value"} on success.
-        """
-        try:
-            if field not in CHATBOT_FIELDS:
-                return _err("unknown_field", f"Unknown field '{field}'.")
-            if not isinstance(value, str) or not value.strip():
-                return _err("empty_value", "Value must be a non-empty string.", field=field)
-            result = validate_field(field, value, raw_input=ctx.user_message or value)
-            if not result.valid:
-                return _err(
-                    "invalid_value", f"'{value}' is not valid for {field}.",
-                    field=field, reason=result.reason or "invalid_value",
-                    kept=ctx.fields.get(field),
-                )
-            ctx.fields[field] = result.value
-            return {"ok": True, "field": field, "value": result.value}
-        except Exception:  # noqa: BLE001 - tools must never raise to the agent
-            logger.exception("record_field failed")
-            return _err("internal_error", "Could not record the field; nothing was saved.")
-
-    @tool("save_application", args_schema=SaveApplicationArgs)
-    def save_application() -> dict:
-        """Save the application draft. Takes no arguments.
-
-        Refuses (nothing is written) unless ALL mandatory fields are present
-        and valid AND the parent has explicitly confirmed the summary.
-        On refusal, `error.code` is `missing_fields` (see `error.missing`),
-        `invalid_fields`, or `not_confirmed` (show the summary and ask the
-        parent to confirm). This tool cannot submit the application.
-        """
-        try:
-            if ctx.saved:
-                return {"ok": True, "already_saved": True}
-            normalized, errors = validate_application_form(dict(ctx.fields), require_required=True)
-            missing = sorted(k for k, r in errors.items() if r == "required")
-            invalid = {k: r for k, r in errors.items() if r != "required"}
-            if missing:
-                return _err("missing_fields", "Mandatory fields are missing.", missing=missing)
-            if invalid:
-                return _err("invalid_fields", "Some fields are invalid.", invalid=invalid)
-            if not ctx.parent_confirmed:
-                return _err("not_confirmed", "The parent has not confirmed the details yet.")
-            if ctx.persist is None:
-                return _err("persistence_unavailable", "No persistence is configured; nothing saved.")
-            ctx.persist(normalized)
-            ctx.saved = True
-            return {"ok": True, "saved_fields": sorted(k for k, v in normalized.items() if v)}
-        except Exception:  # noqa: BLE001
-            logger.exception("save_application failed")
-            return _err("internal_error", "Could not save the application; nothing was saved.")
-
-    search_policy = _build_search_policy_tool(retr)
-    return [record_field, save_application, search_policy]
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +467,6 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
 
 
 __all__ = [
-    "AgentContext", "build_tools", "build_agent_tools", "FieldName", "OptionalFieldName",
+    "AgentContext", "build_agent_tools", "FieldName", "OptionalFieldName",
     "APPLICATION_REQUIRED_FIELDS", "AGENT_TOPIC_ORDER", "MAX_SCHOOL_RESULTS",
 ]

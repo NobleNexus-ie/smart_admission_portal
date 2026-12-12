@@ -27,7 +27,7 @@ from app.agent.model import (
     fallback_middleware,
 )
 from app.agent.retriever import PolicyRetriever
-from app.agent.tools import AgentContext, build_agent_tools, build_tools
+from app.agent.tools import AgentContext, build_agent_tools
 
 __all__ = [
     "AgentContext",
@@ -46,7 +46,6 @@ __all__ = [
     "build_model_with_fallbacks",
     "build_models",
     "build_openai_model",
-    "build_tools",
     "fallback_middleware",
     "get_checkpointer",
     "history_to_messages",
