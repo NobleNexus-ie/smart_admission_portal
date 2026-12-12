@@ -29,3 +29,4 @@ services/enrolment-api/uploads/
 .DS_Store
 Thumbs.db
 API_KEYS_AND_SERVICES.md
+services/enrolment-api/evals/out/
