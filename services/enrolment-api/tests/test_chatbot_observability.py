@@ -1321,7 +1321,7 @@ def test_wire_level_fake_langsmith_server_no_double_tokens_and_tool_call_generat
     import gzip
     import json
     import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage, HumanMessage
     from app.services import chatbot_observability
@@ -1341,11 +1341,19 @@ def test_wire_level_fake_langsmith_server_no_double_tokens_and_tool_call_generat
         def do_GET(self):
             body = json.dumps({
                 "version": "0.1.0",
-                "batch_ingest_config": {"use_multipart_endpoint": False},
+                "batch_ingest_config": {
+                    "use_multipart_endpoint": False,
+                    "size_limit": 100,
+                    "size_limit_bytes": 20971520,
+                    "scale_up_nthreads_limit": 4,
+                    "scale_up_qsize_trigger": 1000,
+                    "scale_down_nempty_trigger": 4,
+                },
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1361,6 +1369,7 @@ def test_wire_level_fake_langsmith_server_no_double_tokens_and_tool_call_generat
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(resp)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(resp)
 
@@ -1372,13 +1381,18 @@ def test_wire_level_fake_langsmith_server_no_double_tokens_and_tool_call_generat
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(resp)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(resp)
 
         def log_message(self, *_args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), FakeLangSmithHandler)
+    class _FakeServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    server = _FakeServer(("127.0.0.1", 0), FakeLangSmithHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1445,11 +1459,15 @@ def test_wire_level_fake_langsmith_server_no_double_tokens_and_tool_call_generat
             )
         client = chatbot_observability._langsmith_client()
         assert client is not None
-        client.flush()
+        client.flush(timeout=10.0)
+        if client.tracing_queue is not None:
+            assert client.tracing_queue.unfinished_tasks == 0, "LangSmith tracing queue did not drain within 10s"
     finally:
         chatbot_observability._CLIENT_CACHE = None
         server.shutdown()
         server.server_close()
+        thread.join(timeout=5.0)
+    assert not thread.is_alive(), "Fake LangSmith HTTP server thread did not shut down within 5s"
 
     all_records = captured_posts + captured_patches
     assert all_records, "Expected wire-level HTTP records from LangSmith client"

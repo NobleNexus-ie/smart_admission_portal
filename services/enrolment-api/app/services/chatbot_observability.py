@@ -294,14 +294,19 @@ def _sanitize_generation(value: Any, *, has_error: bool = False) -> Any:
         return "[REDACTED]"
 
     message = value.get("message")
+    msg_kwargs = message.get("kwargs") if isinstance(message, dict) and isinstance(message.get("kwargs"), dict) else {}
     generation_info = value.get("generation_info")
-    response_metadata = message.get("response_metadata") if isinstance(message, dict) else None
-    usage_metadata = message.get("usage_metadata") if isinstance(message, dict) else None
+    response_metadata = (
+        message.get("response_metadata") if message.get("response_metadata") is not None else msg_kwargs.get("response_metadata")
+    ) if isinstance(message, dict) else None
+    usage_metadata = (
+        message.get("usage_metadata") if message.get("usage_metadata") is not None else msg_kwargs.get("usage_metadata")
+    ) if isinstance(message, dict) else None
     text = value.get("text")
     if text is None and isinstance(message, dict):
         text = message.get("content")
-        if text is None and isinstance(message.get("kwargs"), dict):
-            text = message["kwargs"].get("content")
+        if text is None:
+            text = msg_kwargs.get("content")
     if value.get("sanitized_model_output"):
         safe_text = value["sanitized_model_output"]
         length = value.get("output_length", 0)
