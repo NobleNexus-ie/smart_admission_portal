@@ -93,7 +93,7 @@ def test_system_prompt_under_250_tokens_and_has_required_rules():
     assert len(enc.encode(rendered)) < 250
     low = SYSTEM_PROMPT.lower()
     for phrase in ("never invent field values", "only record what the parent said",
-                   "get_application_state before asking", "never save.",
+                   "ask only for missing fields", "never save.",
                    "the system saves on confirmation", "only from search_policy"):
         assert phrase in low
 

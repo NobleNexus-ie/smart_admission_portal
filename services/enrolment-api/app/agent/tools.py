@@ -124,12 +124,14 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
     missing_required = [f for f in sorted(svc.REQUIRED_FIELDS) if not filled.get(f)]
     missing_optional = [f for f in sorted(svc.OPTIONAL_FIELDS) if not filled.get(f)]
     topic_fields = svc.TOPIC_FIELDS.get(ctx.topic, [])
+    missing_in_topic = [f for f in topic_fields if not filled.get(f)]
     snap: dict[str, Any] = {
         "topic": ctx.topic,
         "fields": filled,
         "missing_required": missing_required,
         "missing_optional": missing_optional,
-        "missing_in_topic": [f for f in topic_fields if not filled.get(f)],
+        "missing_in_topic": missing_in_topic,
+        "next_field": missing_in_topic[0] if missing_in_topic else None,
         "rejected_this_turn": dict(ctx.rejections),
         "pending_rejections": {
             k: dict(v) for k, v in ctx.pending_rejections.items() if isinstance(v, dict)
@@ -231,7 +233,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
     def get_application_state() -> dict:
         """Return the current topic, collected fields, missing required/optional
         fields, fields missing in this topic, pending/current rejections and any
-        age-grade warning. Call this BEFORE asking the parent any question."""
+        age-grade warning. Use if you need to inspect the full current application state."""
         try:
             return {"ok": True, **_state_snapshot(ctx)}
         except Exception:  # noqa: BLE001
@@ -243,7 +245,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         """Record student field values the parent just stated. `evidence` must be an
         exact quote from the parent's current message. Code validates every value;
         rejected values are never stored and keep the previous valid value.
-        Returns accepted, rejected{field: reason} and missing."""
+        Returns accepted, rejected{field: reason}, and the updated application state snapshot."""
         try:
             if _norm(evidence) not in _norm(ctx.user_message):
                 for name, val in fields.items():
@@ -311,9 +313,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 "accepted": accepted,
                 "rejected": rejected,
                 "missing": snap["missing_required"],
-                "missing_required": snap["missing_required"],
-                "missing_in_topic": snap["missing_in_topic"],
-                **({"age_grade_warning": snap["age_grade_warning"]} if "age_grade_warning" in snap else {}),
+                **snap,
             }
         except Exception:  # noqa: BLE001
             logger.exception("propose_fields failed")

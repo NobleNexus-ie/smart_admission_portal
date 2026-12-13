@@ -42,7 +42,7 @@ SYSTEM_PROMPT = (
     "Rules:\n"
     "- Never invent field values; only record what the parent said via propose_fields "
     "with an exact quote as evidence.\n"
-    "- Call get_application_state before asking questions, and ask only for missing fields.\n"
+    "- Ask only for missing fields shown in the current state; propose_fields returns the updated state.\n"
     "- Optional fields: ask once; if declined, call decline_optional for that one field.\n"
     "- Call advance_topic when the topic is complete. Never skip required fields.\n"
     "- On rejection, explain why and re-ask; never retry the same value.\n"
@@ -55,11 +55,20 @@ def _state_prompt(ctx: AgentContext):
     @dynamic_prompt
     def _prompt(request) -> str:
         snap = _state_snapshot(ctx)
-        return (
-            f"{SYSTEM_PROMPT}\n\nCURRENT TOPIC: {snap['topic']}\n"
-            f"Missing in this topic: {snap['missing_in_topic']}\n"
-            f"Missing required overall: {snap['missing_required']}"
-        )
+        next_field = snap["next_field"]
+        parts = [
+            SYSTEM_PROMPT,
+            "",
+            f"CURRENT TOPIC: {snap['topic']}",
+            f"Missing in this topic: {snap['missing_in_topic']}",
+            f"Missing required overall: {snap['missing_required']}",
+        ]
+        if next_field:
+            parts.append(f"NEXT FIELD BEING ASKED: {next_field}")
+            parts.append(
+                f"Rule: A short or bare reply answers {next_field}; never assign it to a different field."
+            )
+        return "\n".join(parts)
 
     _prompt.trace_policy = TRACE_POLICY
     return _prompt
