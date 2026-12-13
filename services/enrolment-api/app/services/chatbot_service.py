@@ -32,6 +32,9 @@ from app.services.chatbot_validation import (
 )
 from app.services.chatbot_observability import (
     _provider_name,
+    finalize_agent_shadow_comparison,
+    record_agent_fallback,
+    record_agent_shadow_summary,
     record_chatbot_execution,
     run_parent_chatbot_request,
     trace_parent_chatbot_operation,
@@ -507,7 +510,21 @@ def _build_messages(
 # LangChain LLM integration
 # ---------------------------------------------------------------------------
 
-async def _call_llm(messages: list[dict[str, str]]) -> dict[str, Any]:
+_OUTAGE_FAILURE_CATEGORIES = frozenset({
+    "timeout",
+    "rate_limit",
+    "network",
+    "authentication",
+    "model_not_found",
+    "configuration",
+})
+
+
+async def _call_llm(
+    messages: list[dict[str, str]],
+    *,
+    skip_providers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     # OpenAI is the primary stage even when its credential is missing. In that
     # case model construction reports a configuration failure before Gemini is
     # attempted, preserving the required ordering without mutating settings.
@@ -517,6 +534,11 @@ async def _call_llm(messages: list[dict[str, str]]) -> dict[str, Any]:
 
     failures = []
     for index, (provider, model) in enumerate(providers):
+        prior_category = (skip_providers or {}).get(provider)
+        if prior_category in _OUTAGE_FAILURE_CATEGORIES:
+            logger.info("Skipping %s chatbot provider (already failed this turn: %s)", provider, prior_category)
+            failures.append({"provider": provider, "category": prior_category})
+            continue
         try:
             result = await _call_langchain(messages, provider)
         except Exception as exc:
@@ -1972,6 +1994,7 @@ class ChatbotService:
         mode: str,
         *,
         allow_bare_name: bool = True,
+        failed_providers: dict[str, str] | None = None,
     ) -> dict | None:
         """AGENT_MODE hook. Returns a response, or None to run the legacy turn.
 
@@ -2023,6 +2046,7 @@ class ChatbotService:
                 query_schools=lambda filters: self._query_active_schools(filters),
                 get_submitted_school_ids=lambda: self._get_already_submitted_school_ids(session),
                 commit_gate=_after_agent_commit if mode == "on" else None,
+                failed_providers=failed_providers if failed_providers is not None else {},
             )
             result = await run_agent_turn(
                 ctx,
@@ -2031,15 +2055,26 @@ class ChatbotService:
                 thread_prefix="shadow:" if mode == "shadow" else "",
                 agent_mode=mode,
             )
-        except Exception:  # noqa: BLE001 - any agent failure => legacy turn
-            logger.warning("agent turn failed; using legacy pipeline", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - any agent failure => legacy turn
+            category = _provider_failure_category(exc)
+            record_agent_fallback(failure_category=category, mode=mode)
+            logger.warning("agent turn failed (%s); using legacy pipeline", category, exc_info=True)
             return None
 
         if mode == "shadow":
+            changed_fields = sorted(k for k, v in result.fields.items() if before.get(k) != v)
+            reply_produced = bool(result.reply and result.reply.strip()) and not result.limit_hit
+            record_agent_shadow_summary(
+                tool_names=list(result.tool_names),
+                tool_call_count=result.tool_calls,
+                limit_hit=result.limit_hit,
+                changed_fields=changed_fields,
+                agent_topic=result.topic,
+                reply_produced=reply_produced,
+            )
             logger.info(
                 "agent_shadow turn: tool_calls=%s limit_hit=%s fields_changed=%s",
-                result.tool_calls, result.limit_hit,
-                sorted(k for k, v in result.fields.items() if before.get(k) != v),
+                result.tool_calls, result.limit_hit, changed_fields,
             )
             return None
 
@@ -2664,16 +2699,35 @@ class ChatbotService:
             # else: required fields still missing — fall through to LLM
 
         agent_mode = _agent_mode()
+        turn_failed_providers: dict[str, str] = {}
+        shadow_before_fields: dict[str, Any] | None = None
         if agent_mode != "off" and session.current_topic in _AGENT_TOPICS:
+            if agent_mode == "shadow":
+                shadow_before_fields = dict(_app_fields(session.application_data or {}))
             agent_response = await self._try_agent_turn(
                 session,
                 history,
                 message,
                 agent_mode,
                 allow_bare_name=allow_bare_student_name,
+                failed_providers=turn_failed_providers,
             )
             if agent_response is not None:
                 return agent_response
+
+        outage_skip = {
+            p: c for p, c in turn_failed_providers.items() if c in _OUTAGE_FAILURE_CATEGORIES
+        }
+
+        def _finalize_shadow(sess: ChatbotSession) -> None:
+            if shadow_before_fields is None:
+                return
+            after_fields = _app_fields(sess.application_data or {})
+            legacy_changed = sorted(k for k, v in after_fields.items() if shadow_before_fields.get(k) != v)
+            finalize_agent_shadow_comparison(
+                legacy_topic=sess.current_topic,
+                legacy_changed_fields=legacy_changed,
+            )
 
         if session.current_topic == "review":
             app_data = dict(session.application_data or {})
@@ -2681,7 +2735,12 @@ class ChatbotService:
             changed_fields: list[str] = []
             review_rejected: dict[str, str] = {}
 
-            llm_result = await _call_llm(_build_messages(session, message))
+            review_messages = _build_messages(session, message)
+            llm_result = await (
+                _call_llm(review_messages, skip_providers=outage_skip)
+                if outage_skip
+                else _call_llm(review_messages)
+            )
             app_data, rejected = trace_validated_merge(merge_validated_fields,
                 app_data,
                 llm_result.get("extracted_fields") or {},
@@ -2851,10 +2910,15 @@ class ChatbotService:
             session.application_data = app_data
             session.updated_at = datetime.now(timezone.utc)
             await trace_persistence(self.db, "chatbot_session_flush")
+            _finalize_shadow(session)
             return self._session_to_response(session)
 
         messages = _build_messages(session, message)
-        llm_result = await _call_llm(messages)
+        llm_result = await (
+            _call_llm(messages, skip_providers=outage_skip)
+            if outage_skip
+            else _call_llm(messages)
+        )
 
         app_data = dict(session.application_data or {})
         fields_before_turn = _app_fields(app_data)
@@ -3164,6 +3228,7 @@ class ChatbotService:
         session.updated_at = datetime.now(timezone.utc)
         await trace_persistence(self.db, "chatbot_session_flush")
 
+        _finalize_shadow(session)
         return self._session_to_response(session)
 
     async def get_summary(self, session_id: UUID, parent_id: UUID) -> dict:

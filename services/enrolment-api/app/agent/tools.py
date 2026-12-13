@@ -54,6 +54,7 @@ class AgentContext:
     query_schools: Callable[[dict[str, str]], Any] | None = None
     get_submitted_school_ids: Callable[[], Any] | None = None
     commit_gate: Callable[[str], Any] | None = None  # invoked once by after_agent middleware
+    failed_providers: dict[str, str] = field(default_factory=dict)  # this turn: provider -> failure_category
 
 
 def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:

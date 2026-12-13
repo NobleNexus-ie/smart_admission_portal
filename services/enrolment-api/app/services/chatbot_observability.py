@@ -62,6 +62,15 @@ _SAFE_KEYS = frozenset({
     "final_provider", "execution_status", "provider_failures", "fallback_depth",
     "turn_type",
     "env", "agent_mode", "session_id", "latency_ms",
+    "shadow_tool_names", "shadow_tool_call_count", "shadow_limit_hit",
+    "shadow_changed_fields", "shadow_legacy_changed_fields", "shadow_fields_match",
+    "shadow_agent_topic", "shadow_legacy_topic", "shadow_topic_match",
+    "shadow_reply_produced", "shadow_agent_failed",
+    "agent_fallback_to_legacy", "agent_failure_category",
+})
+_SAFE_TOOL_NAMES = frozenset({
+    "get_application_state", "propose_fields", "decline_optional",
+    "advance_topic", "search_schools", "select_schools", "search_policy",
 })
 _SAFE_CODES = frozenset({
     "unknown_field", "empty_value", "invalid_calendar_date",
@@ -101,10 +110,11 @@ _SAFE_RUN_NAMES = frozenset({
     "ModelFallbackMiddleware.wrap_model_call", "ModelFallbackMiddleware.awrap_model_call",
     "_ConfirmGateMiddleware.wrap_tool_call", "_ConfirmGateMiddleware.awrap_tool_call",
     "_PersistenceGateMiddleware.after_agent", "_PersistenceGateMiddleware.aafter_agent",
+    "_RecordProviderFailureMiddleware.wrap_model_call", "_RecordProviderFailureMiddleware.awrap_model_call",
     "_prompt.wrap_model_call", "_prompt.awrap_model_call",
 })
 _SAFE_TAG_RE = re.compile(
-    r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on)|provider:(?:openai|google|rule_based|none)|turn:(?:llm|deterministic)|fallback:(?:none|used))$"
+    r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on)|provider:(?:openai|google|rule_based|none)|turn:(?:llm|deterministic)|fallback:(?:none|used|legacy_from_agent))$"
 )
 _ENV_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _HASHED_SESSION_RE = re.compile(r"^sha256:[0-9a-f]{16,64}$")
@@ -134,11 +144,16 @@ def _safe_value(key: str, value: Any) -> Any:
     if key not in _SAFE_KEYS:
         return "[REDACTED]"
     if key in {"field_names", "candidate_fields", "accepted_fields", "rejected_fields", "missing_fields",
-               "missing_required_fields", "required_fields"}:
+               "missing_required_fields", "required_fields",
+               "shadow_changed_fields", "shadow_legacy_changed_fields"}:
         if not isinstance(value, (list, tuple, set)):
             return []
         return [item for item in value if isinstance(item, str) and item in _FIELDS]
-    if key in {"topic", "from_topic", "to_topic", "current_topic"}:
+    if key == "shadow_tool_names":
+        if not isinstance(value, (list, tuple)):
+            return []
+        return [item for item in value if isinstance(item, str) and item in _SAFE_TOOL_NAMES]
+    if key in {"topic", "from_topic", "to_topic", "current_topic", "shadow_agent_topic", "shadow_legacy_topic"}:
         return value if isinstance(value, str) and (value in _TOPICS or value == "not_applicable") else "unknown"
     if key == "validation_codes":
         if isinstance(value, dict):
@@ -190,7 +205,7 @@ def _safe_value(key: str, value: Any) -> Any:
         return bool(value)
     if key == "output_length":
         return value if isinstance(value, int) and 0 <= value <= 1_000_000 else 0
-    if key == "tool_call_count":
+    if key in {"tool_call_count", "shadow_tool_call_count"}:
         return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1000 else 0
     if key == "sanitized_model_output":
         # Generated prose can echo personal or medical information. Preserve
@@ -205,7 +220,7 @@ def _safe_value(key: str, value: Any) -> Any:
         if value is None:
             return "none"
         return value if value in _FALLBACK_REASONS else "unknown"
-    if key == "failure_category":
+    if key in {"failure_category", "agent_failure_category"}:
         if value is None:
             return None
         return value if value in _FAILURE_CATEGORIES else "unexpected"
@@ -215,7 +230,11 @@ def _safe_value(key: str, value: Any) -> Any:
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,100}", value) else "Error"
     if key in {"component", "event", "entrypoint", "validation_status", "state_transition", "run_status"}:
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", value) else "unknown"
-    if key in {"success", "persistence_succeeded", "message_present"}:
+    if key in {
+        "success", "persistence_succeeded", "message_present",
+        "shadow_limit_hit", "shadow_topic_match", "shadow_fields_match",
+        "shadow_reply_produced", "shadow_agent_failed", "agent_fallback_to_legacy",
+    }:
         return bool(value)
     if key == "execution_status":
         return value if value in {"success", "error"} else "unknown"
@@ -843,14 +862,18 @@ async def trace_parent_chatbot_operation(
                         }
                         if usage_cb.last_model:
                             meta_update["model"] = _safe_value("model", usage_cb.last_model)
+                        for obs_key in _AGENT_OBSERVABILITY_META_KEYS:
+                            if obs_key in execution_state:
+                                meta_update[obs_key] = _safe_value(obs_key, execution_state[obs_key])
                         run_tree.add_metadata(meta_update)
                         if hasattr(run_tree, "add_tags"):
-                            run_tree.add_tags(
-                                _turn_classification_tags(
-                                    execution_state.get("final_provider"),
-                                    execution_state.get("fallback_depth"),
-                                )
+                            extra_tags = _turn_classification_tags(
+                                execution_state.get("final_provider"),
+                                execution_state.get("fallback_depth"),
                             )
+                            if execution_state.get("agent_fallback_to_legacy"):
+                                extra_tags = [*extra_tags, "fallback:legacy_from_agent"]
+                            run_tree.add_tags(extra_tags)
                 except Exception:
                     pass
             state["result"] = result
@@ -910,6 +933,80 @@ def _provider_name() -> str:
     if settings.GOOGLE_API_KEY:
         return "google"
     return "fallback"
+
+
+_AGENT_OBSERVABILITY_META_KEYS = (
+    "shadow_tool_names",
+    "shadow_tool_call_count",
+    "shadow_limit_hit",
+    "shadow_changed_fields",
+    "shadow_legacy_changed_fields",
+    "shadow_fields_match",
+    "shadow_agent_topic",
+    "shadow_legacy_topic",
+    "shadow_topic_match",
+    "shadow_reply_produced",
+    "shadow_agent_failed",
+    "agent_fallback_to_legacy",
+    "agent_failure_category",
+)
+
+
+def record_agent_shadow_summary(
+    *,
+    tool_names: list[str],
+    tool_call_count: int,
+    limit_hit: bool,
+    changed_fields: list[str],
+    agent_topic: str,
+    reply_produced: bool,
+) -> None:
+    """Attach redacted shadow-run summary (names/counts/booleans only) to the active request."""
+    state = _CURRENT_REQUEST_EXECUTION.get()
+    if state is None:
+        return
+    state.update({
+        "shadow_tool_names": _safe_value("shadow_tool_names", tool_names),
+        "shadow_tool_call_count": _safe_value("shadow_tool_call_count", tool_call_count),
+        "shadow_limit_hit": bool(limit_hit),
+        "shadow_changed_fields": sorted(set(_safe_value("shadow_changed_fields", changed_fields))),
+        "shadow_agent_topic": _safe_value("shadow_agent_topic", agent_topic),
+        "shadow_reply_produced": bool(reply_produced),
+    })
+
+
+def finalize_agent_shadow_comparison(
+    *,
+    legacy_topic: str | None,
+    legacy_changed_fields: list[str],
+) -> None:
+    """Record legacy topic/field names alongside shadow summary for LangSmith diffing."""
+    state = _CURRENT_REQUEST_EXECUTION.get()
+    if state is None:
+        return
+    if "shadow_agent_topic" not in state and not state.get("shadow_agent_failed"):
+        return
+    safe_legacy_topic = _safe_value("shadow_legacy_topic", legacy_topic)
+    safe_legacy_fields = sorted(set(_safe_value("shadow_legacy_changed_fields", legacy_changed_fields)))
+    state["shadow_legacy_topic"] = safe_legacy_topic
+    state["shadow_legacy_changed_fields"] = safe_legacy_fields
+    if "shadow_agent_topic" in state:
+        state["shadow_topic_match"] = state["shadow_agent_topic"] == safe_legacy_topic
+    if "shadow_changed_fields" in state:
+        state["shadow_fields_match"] = sorted(set(state["shadow_changed_fields"])) == safe_legacy_fields
+
+
+def record_agent_fallback(*, failure_category: str, mode: str) -> None:
+    """Record safe agent failure metadata; only AGENT_MODE=on sets fallback:legacy_from_agent."""
+    state = _CURRENT_REQUEST_EXECUTION.get()
+    if state is None:
+        return
+    safe_cat = _safe_value("agent_failure_category", failure_category)
+    state["agent_failure_category"] = safe_cat
+    if mode == "shadow":
+        state["shadow_agent_failed"] = True
+    elif mode == "on":
+        state["agent_fallback_to_legacy"] = True
 
 
 def record_chatbot_execution(

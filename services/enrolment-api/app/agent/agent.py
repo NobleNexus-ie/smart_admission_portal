@@ -14,12 +14,13 @@ from typing import Any
 from uuid import UUID
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import dynamic_prompt
+from langchain.agents.middleware import AgentMiddleware, dynamic_prompt
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.errors import GraphBubbleUp
 
 from app.agent import memory
 from app.agent.guardrails import LIMIT_REPLY, TRACE_POLICY, build_guardrails, redact_metadata
-from app.agent.model import AgentUnavailable, build_model, fallback_middleware
+from app.agent.model import AgentUnavailable, build_model, fallback_middleware, provider_name_for_model
 from app.agent.retriever import PolicyRetriever
 from app.agent.tools import AgentContext, build_agent_tools, _state_snapshot
 from app.config import get_settings
@@ -72,7 +73,44 @@ class AgentTurnResult:
     limit_hit: bool = False
     rejections: dict[str, str] = field(default_factory=dict)
     tool_calls: int = 0
+    tool_names: list[str] = field(default_factory=list)
     selected_school_ids: list[str] = field(default_factory=list)
+
+
+class _RecordProviderFailureMiddleware(AgentMiddleware):
+    """Record per-provider failure category on ``ctx.failed_providers`` before fallback."""
+
+    trace_policy = TRACE_POLICY
+
+    def __init__(self, ctx: AgentContext) -> None:
+        super().__init__()
+        self._ctx = ctx
+
+    def _record_failure(self, request: Any, exc: Exception) -> None:
+        provider = provider_name_for_model(getattr(request, "model", None))
+        if provider is None:
+            return
+        from app.services.chatbot_service import _provider_failure_category
+
+        self._ctx.failed_providers[provider] = _provider_failure_category(exc)
+
+    def wrap_model_call(self, request, handler):
+        try:
+            return handler(request)
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            self._record_failure(request, exc)
+            raise
+
+    async def awrap_model_call(self, request, handler):
+        try:
+            return await handler(request)
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            self._record_failure(request, exc)
+            raise
 
 
 def build_agent(
@@ -96,6 +134,7 @@ def build_agent(
             _state_prompt(ctx),
             *build_guardrails(ctx, max_tool_calls=max_tools, max_model_calls=max_models),
             *fallbacks,
+            _RecordProviderFailureMiddleware(ctx),
         ],
         checkpointer=checkpointer if checkpointer is not None else memory.get_checkpointer(),
         name="parent_admissions_agent",
@@ -171,7 +210,14 @@ async def run_agent_turn(
         out = await agent.ainvoke({"messages": messages}, config)
     new = out["messages"][before:]  # seeded history, this turn's human message, then the agent's output
 
-    requested = sum(len(m.tool_calls) for m in new if isinstance(m, AIMessage))
+    tool_names = [
+        tc["name"]
+        for m in new
+        if isinstance(m, AIMessage)
+        for tc in (m.tool_calls or [])
+        if isinstance(tc, dict) and tc.get("name")
+    ]
+    requested = len(tool_names)
     executed = sum(1 for m in new if isinstance(m, ToolMessage) and m.status != "error")
     limit_hit = bool(getattr(ctx, "_limit_hit", False)) or requested > settings.AGENT_MAX_TOOL_CALLS
 
@@ -189,6 +235,7 @@ async def run_agent_turn(
             limit_hit=True,
             rejections={},
             tool_calls=executed,
+            tool_names=tool_names,
             selected_school_ids=list(ctx.selected_school_ids),
         )
 
@@ -201,5 +248,6 @@ async def run_agent_turn(
         topic=ctx.topic,
         rejections=dict(ctx.rejections),
         tool_calls=executed,
+        tool_names=tool_names,
         selected_school_ids=list(ctx.selected_school_ids),
     )

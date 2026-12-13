@@ -85,3 +85,29 @@ def build_model_with_fallbacks(settings: Settings | None = None):
     """``primary.with_fallbacks([secondary])`` for plain, non-tool calls."""
     models = build_models(settings)
     return models[0].with_fallbacks(models[1:]) if len(models) > 1 else models[0]
+
+
+def provider_name_for_model(model: Any) -> str | None:
+    """Identify the canonical provider name ('openai' or 'google') for a chat model."""
+    if model is None:
+        return None
+    if isinstance(model, str):
+        low = model.lower()
+        if "openai" in low or low.startswith("gpt"):
+            return "openai"
+        if "google" in low or "gemini" in low:
+            return "google"
+        return None
+    cls_names = " ".join(c.__name__.lower() for c in type(model).__mro__)
+    llm_type = str(getattr(model, "_llm_type", "") or "").lower()
+    combined = f"{cls_names} {llm_type}"
+    if "openai" in combined:
+        return "openai"
+    if "google" in combined or "gemini" in combined:
+        return "google"
+    model_id = str(getattr(model, "model_name", None) or getattr(model, "model", None) or "").lower()
+    if model_id.startswith(("gpt", "o1", "o3", "o4")):
+        return "openai"
+    if "gemini" in model_id:
+        return "google"
+    return None

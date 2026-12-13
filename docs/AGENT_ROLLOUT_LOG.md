@@ -53,7 +53,7 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 
 - [x] **Phase 0:** Baseline and safety net (`docs/AGENT_ROLLOUT_LOG.md`, baseline numbers recorded, restored model names verified; zero source/test changes)
 - [x] **Phase 0.5:** Fix `_sanitize_generation` `kwargs` fallback in `chatbot_observability.py` and unhang wire-level observability test in test code only (target: 326 collected, 0 failed, 0 hung; `agent_eval` baseline still `baseline OK`, 38/39)
-- [ ] **Phase 1:** Real-model shadow mode, LangSmith shadow trace visibility, per-turn provider-failure dedupe, unit tests, `docs/SHADOW_RUNBOOK.md`
+- [x] **Phase 1:** Real-model shadow mode, LangSmith shadow trace visibility, per-turn provider-failure dedupe, unit tests, `docs/SHADOW_RUNBOOK.md`
 - [ ] **Phase 2+:** Subsequent agentic rollout phases (pending Phase 1 shadow review)
 
 ## Phase 0.5 Results
@@ -67,3 +67,21 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - **Changes made:**
   - `services/enrolment-api/app/services/chatbot_observability.py`: `_sanitize_generation` now falls back to `message["kwargs"]` for `usage_metadata` and `response_metadata` (still sanitized via `_sanitize_token_usage` and `_sanitize_finish_reason`, with no double counting across spans).
   - `services/enrolment-api/tests/test_chatbot_observability.py`: `test_wire_level_fake_langsmith_server_no_double_tokens_and_tool_call_generation_success` now uses `ThreadingHTTPServer`, `Connection: close`, complete `batch_ingest_config` required by `langsmith==0.16.10`, bounded `client.flush(timeout=10.0)` with `unfinished_tasks == 0` assertion, and `thread.join(timeout=5.0)` assertion.
+
+## Phase 1 Results
+
+- **Pytest (`timeout 300 python -m pytest -q`):**
+  - **Before:** 326 collected, 326 passed, 0 failed, 0 skipped, 0 hung
+  - **After:** 335 collected, 335 passed, 0 failed, 0 skipped, 0 hung (25.69s)
+- **`python -m evals.agent_eval --check-baseline evals/baselines/agent_mocked_baseline.json`:**
+  - **Before:** `cases=39 match=38 mismatch=1`, `baseline OK` (`PC046` unchanged)
+  - **After:** `cases=39 match=38 mismatch=1`, `baseline OK` (`PC046` unchanged)
+- **Changes made:**
+  - `services/enrolment-api/app/agent/tools.py`: Added `failed_providers` to `AgentContext`.
+  - `services/enrolment-api/app/agent/model.py`: Added `provider_name_for_model`.
+  - `services/enrolment-api/app/agent/agent.py`: Added `tool_names` to `AgentTurnResult` and `_RecordProviderFailureMiddleware` (sync + async) inside `ModelFallbackMiddleware`.
+  - `services/enrolment-api/app/services/chatbot_observability.py`: Added redacted shadow/fallback metadata keys, `_SAFE_TOOL_NAMES`, `fallback:legacy_from_agent` tag allowlist, `record_agent_shadow_summary`, `finalize_agent_shadow_comparison`, `record_agent_fallback`, and `traced_request` metadata/tag attachment.
+  - `services/enrolment-api/app/services/chatbot_service.py`: Added outage-category `skip_providers` dedupe in `_call_llm` + `_process_response`, shadow summary & comparison finalization, and agent fallback recording.
+  - `services/enrolment-api/tests/test_agent_phase1_observability.py`: Added 9 mocked/offline unit tests (shadow PII canary, shadow failure metadata-only, `on` fallback tag, middleware sync/async, OpenAI-fails/Gemini-succeeds dedupe, both-providers-fail dedupe, non-outage non-skip, next-turn isolation, `AGENT_MODE=off` unchanged).
+  - `docs/SHADOW_RUNBOOK.md`: Added runbook for manual synthetic `AGENT_MODE=shadow` verification.
+- **Pending manual verification:** Live real-LLM `AGENT_MODE=shadow` conversations in LangSmith (to be run by the user per `docs/SHADOW_RUNBOOK.md` before Phase 2).
