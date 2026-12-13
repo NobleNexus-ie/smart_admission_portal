@@ -630,6 +630,33 @@ class ChatbotEvalRunner:
         return metadata, results
 
 
+def select_cases(
+    cases: list[dict[str, Any]],
+    *,
+    case_ids: list[str] | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Filter confirmed-safe cases by explicit IDs (comma/space-separated) and/or limit."""
+    selected = list(cases)
+    if case_ids:
+        requested: list[str] = []
+        for raw in case_ids:
+            for item in str(raw).split(","):
+                cid = item.strip()
+                if cid and cid not in requested:
+                    requested.append(cid)
+        by_id = {case["id"]: case for case in selected}
+        unknown = [cid for cid in requested if cid not in by_id]
+        if unknown:
+            raise ValueError(f"Unknown or ineligible case ID(s): {', '.join(unknown)}")
+        selected = [by_id[cid] for cid in requested]
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("--limit must be >= 1")
+        selected = selected[:limit]
+    return selected
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run isolated parent-chatbot evaluation suite.",
@@ -656,6 +683,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Path to the JSONL evaluation dataset.",
     )
     parser.add_argument(
+        "--case-ids",
+        nargs="+",
+        default=None,
+        help="Optional confirmed-safe case IDs to run (space- or comma-separated).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional maximum number of cases to run.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         default=False,
@@ -678,13 +717,20 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     partition = partition_dataset(args.dataset)
+    try:
+        selected_cases = select_cases(
+            partition.confirmed_safe, case_ids=args.case_ids, limit=args.limit
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     runner = ChatbotEvalRunner(mode=mode, confirm_live=args.confirm_live)
     metadata, run_results = runner.run_dataset(
-        partition.confirmed_safe, dataset_path=args.dataset
+        selected_cases, dataset_path=args.dataset
     )
     evaluations = [
         evaluate_case_result(case, actual)
-        for case, actual in zip(partition.confirmed_safe, run_results)
+        for case, actual in zip(selected_cases, run_results)
     ]
     summary = summarize_results(evaluations, metadata)
 

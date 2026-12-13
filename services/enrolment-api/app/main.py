@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -48,6 +49,9 @@ settings = get_settings()
 security = HTTPBearer(auto_error=False)
 
 
+_LANGSMITH_FLUSH_TIMEOUT_SECONDS = 5.0
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Create tables if they do not exist
@@ -60,7 +64,26 @@ async def lifespan(_app: FastAPI):
     except Exception as exc:
         logger.warning("MinIO bucket ensure failed (will retry on upload): %s", exc)
 
+    try:
+        from app.services.chatbot_service import warmup_llm_providers
+
+        warmed = warmup_llm_providers()
+        logger.info("LLM providers warmed up: %s", ", ".join(warmed) if warmed else "none")
+    except Exception as exc:
+        logger.warning("LLM warmup skipped: %s", exc)
+
     yield
+    try:
+        from app.services.chatbot_observability import _langsmith_client
+
+        client = _langsmith_client()
+        if client is not None:
+            await asyncio.wait_for(
+                asyncio.to_thread(client.flush),
+                timeout=_LANGSMITH_FLUSH_TIMEOUT_SECONDS,
+            )
+    except Exception as exc:
+        logger.warning("LangSmith flush failed on shutdown: %s", exc)
     await engine.dispose()
 
 

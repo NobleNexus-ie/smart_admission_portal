@@ -13,7 +13,6 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -57,10 +56,11 @@ _SAFE_KEYS = frozenset({
     "token_usage", "input_tokens", "output_tokens", "prompt_tokens",
     "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens",
     "cache_read_input_tokens", "cache_creation_input_tokens", "output_present",
-    "output_length", "sanitized_model_output", "fallback_reason",
+    "output_length", "tool_call_count", "sanitized_model_output", "fallback_reason",
     "failure_category",
     "failed_provider", "failed_model",
     "final_provider", "execution_status", "provider_failures", "fallback_depth",
+    "turn_type",
     "env", "agent_mode", "session_id", "latency_ms",
 })
 _SAFE_CODES = frozenset({
@@ -103,12 +103,11 @@ _SAFE_RUN_NAMES = frozenset({
     "_PersistenceGateMiddleware.after_agent", "_PersistenceGateMiddleware.aafter_agent",
     "_prompt.wrap_model_call", "_prompt.awrap_model_call",
 })
-_SAFE_TAG_RE = re.compile(r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on))$")
+_SAFE_TAG_RE = re.compile(
+    r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on)|provider:(?:openai|google|rule_based|none)|turn:(?:llm|deterministic)|fallback:(?:none|used))$"
+)
 _ENV_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _HASHED_SESSION_RE = re.compile(r"^sha256:[0-9a-f]{16,64}$")
-_TRACE_LLM_USAGE: OrderedDict[str, dict[str, dict[str, int]]] = OrderedDict()
-_TRACE_LLM_USAGE_LOCK = threading.Lock()
-_MAX_TRACKED_TRACES = 512
 _TOKEN_KEYS = frozenset({
     "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
     "total_tokens", "cached_tokens", "reasoning_tokens",
@@ -119,12 +118,13 @@ _FINISH_REASONS = frozenset({
     "end_turn", "max_tokens", "stop_sequence", "safety", "other",
 })
 _FALLBACK_REASONS = frozenset({
+    "none",
     "no_provider_configured", "provider_attempt_failed",
     "openai_failed_try_gemini_attempt", "openai_failed_try_rule_based_fallback",
     "google_failed_try_rule_based_fallback", "all_ai_providers_failed",
 })
 _FAILURE_CATEGORIES = frozenset({
-    "configuration", "timeout", "authentication", "rate_limit", "network",
+    "configuration", "model_not_found", "timeout", "authentication", "rate_limit", "network",
     "malformed_response", "unexpected",
 })
 
@@ -139,7 +139,7 @@ def _safe_value(key: str, value: Any) -> Any:
             return []
         return [item for item in value if isinstance(item, str) and item in _FIELDS]
     if key in {"topic", "from_topic", "to_topic", "current_topic"}:
-        return value if isinstance(value, str) and value in _TOPICS else "unknown"
+        return value if isinstance(value, str) and (value in _TOPICS or value == "not_applicable") else "unknown"
     if key == "validation_codes":
         if isinstance(value, dict):
             return {
@@ -150,11 +150,18 @@ def _safe_value(key: str, value: Any) -> Any:
             return [code for code in value if isinstance(code, str) and code in _SAFE_CODES]
         return []
     if key == "operation":
-        return value if isinstance(value, str) and value in _SAFE_OPERATIONS else "other"
+        if isinstance(value, str) and (
+            value in _SAFE_OPERATIONS
+            or (value.startswith("chatbot.") and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", value))
+        ):
+            return value
+        return "other"
     if key == "persistence_stage":
         return value if value in {"flush", "commit"} else "unknown"
     if key in {"provider", "ls_provider", "failed_provider", "final_provider"}:
-        return value if value in {"openai", "google", "google_genai", "fallback"} else "unknown"
+        return value if value in {"openai", "google", "google_genai", "fallback", "none"} else "unknown"
+    if key == "turn_type":
+        return value if value in {"llm", "deterministic"} else "unknown"
     if key in {"model", "ls_model_name", "failed_model"}:
         settings = get_settings()
         allowed_models = {
@@ -183,6 +190,8 @@ def _safe_value(key: str, value: Any) -> Any:
         return bool(value)
     if key == "output_length":
         return value if isinstance(value, int) and 0 <= value <= 1_000_000 else 0
+    if key == "tool_call_count":
+        return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1000 else 0
     if key == "sanitized_model_output":
         # Generated prose can echo personal or medical information. Preserve
         # its presence/length separately, never the text itself.
@@ -193,6 +202,8 @@ def _safe_value(key: str, value: Any) -> Any:
             }
         return "[REDACTED]" if value else ""
     if key == "fallback_reason":
+        if value is None:
+            return "none"
         return value if value in _FALLBACK_REASONS else "unknown"
     if key == "failure_category":
         if value is None:
@@ -218,7 +229,11 @@ def _safe_value(key: str, value: Any) -> Any:
             if not isinstance(item, dict):
                 continue
             provider = item.get("provider")
-            category = item.get("category")
+            category = (
+                item.get("failure_category")
+                if item.get("failure_category") is not None
+                else item.get("category")
+            )
             if provider in {"openai", "google", "google_genai"} and category in _FAILURE_CATEGORIES:
                 safe_failures.append({"provider": provider, "failure_category": category})
         return safe_failures
@@ -251,9 +266,30 @@ def _sanitize_finish_reason(*sources: Any) -> str | None:
     return None
 
 
-def _sanitize_generation(value: Any) -> Any:
+def _count_tool_calls(value: dict[str, Any], message: Any) -> int:
+    if isinstance(message, dict):
+        msg_kwargs = message.get("kwargs") if isinstance(message.get("kwargs"), dict) else {}
+        for source in (message, msg_kwargs):
+            tc = source.get("tool_calls")
+            if isinstance(tc, (list, tuple)) and tc:
+                return len(tc)
+            add_kw = source.get("additional_kwargs")
+            if isinstance(add_kw, dict):
+                ak_tc = add_kw.get("tool_calls")
+                if isinstance(ak_tc, (list, tuple)) and ak_tc:
+                    return len(ak_tc)
+                if add_kw.get("function_call"):
+                    return 1
+        return 0
+    existing = value.get("tool_call_count")
+    if isinstance(existing, int) and not isinstance(existing, bool) and existing > 0:
+        return existing
+    return 0
+
+
+def _sanitize_generation(value: Any, *, has_error: bool = False) -> Any:
     if isinstance(value, list):
-        return [_sanitize_generation(item) for item in value]
+        return [_sanitize_generation(item, has_error=has_error) for item in value]
     if not isinstance(value, dict):
         return "[REDACTED]"
 
@@ -264,6 +300,8 @@ def _sanitize_generation(value: Any) -> Any:
     text = value.get("text")
     if text is None and isinstance(message, dict):
         text = message.get("content")
+        if text is None and isinstance(message.get("kwargs"), dict):
+            text = message["kwargs"].get("content")
     if value.get("sanitized_model_output"):
         safe_text = value["sanitized_model_output"]
         length = value.get("output_length", 0)
@@ -275,11 +313,17 @@ def _sanitize_generation(value: Any) -> Any:
     for candidate in (value.get("token_usage"), usage_metadata, response_metadata, generation_info):
         usage.update(_sanitize_token_usage(candidate))
     finish_reason = _sanitize_finish_reason(generation_info, response_metadata, value)
+    tool_call_count = _count_tool_calls(value, message)
+    has_tool_calls = tool_call_count > 0
+    text_present = bool(text) or bool(safe_text.get("text") if isinstance(safe_text, dict) else safe_text)
+    output_present = text_present or has_tool_calls
+    run_failed = has_error or bool(value.get("error")) or value.get("generation_success") is False
     output = {
         "sanitized_model_output": safe_text,
-        "output_present": bool(text) or bool(safe_text.get("text") if isinstance(safe_text, dict) else safe_text),
+        "output_present": output_present,
         "output_length": length,
-        "generation_success": True,
+        "tool_call_count": tool_call_count,
+        "generation_success": (not run_failed) and (text_present or has_tool_calls),
     }
     if finish_reason is not None:
         output["finish_reason"] = finish_reason
@@ -304,14 +348,14 @@ def _sanitize_llm_output(value: Any) -> Any:
     return result
 
 
-def _redact_mapping(payload: Any) -> Any:
+def _redact_mapping(payload: Any, *, has_error: bool = False) -> Any:
     """LangSmith anonymizer; unknown structures are redacted by default."""
     if not isinstance(payload, dict):
         return "[REDACTED]"
     safe = {}
     for key, value in payload.items():
         if key == "generations":
-            safe[key] = _sanitize_generation(value)
+            safe[key] = _sanitize_generation(value, has_error=has_error)
         elif key == "llm_output":
             safe[key] = _sanitize_llm_output(value)
         elif key in {"usage_metadata", "token_usage"}:
@@ -322,7 +366,7 @@ def _redact_mapping(payload: Any) -> Any:
                 details["finish_reason"] = _safe_value("finish_reason", details["finish_reason"])
             safe[key] = details
         elif key == "message" and isinstance(value, dict):
-            safe[key] = _sanitize_generation({"message": value})
+            safe[key] = _sanitize_generation({"message": value}, has_error=has_error)
         elif key in {"execution_status", "provider_failures"}:
             safe[key] = _safe_value(key, value)
         else:
@@ -360,33 +404,6 @@ def _normalize_usage_dict(raw: Any) -> dict[str, int] | None:
     return {"input_tokens": inp, "output_tokens": out, "total_tokens": total}
 
 
-def _extract_llm_run_usage(safe_run: dict[str, Any]) -> dict[str, int] | None:
-    outputs = safe_run.get("outputs")
-    if isinstance(outputs, dict):
-        llm_output = outputs.get("llm_output")
-        if isinstance(llm_output, dict):
-            usage = _normalize_usage_dict(llm_output.get("token_usage"))
-            if usage:
-                return usage
-        gens = outputs.get("generations")
-        if isinstance(gens, list):
-            for gen_group in gens:
-                items = gen_group if isinstance(gen_group, list) else [gen_group]
-                for gen in items:
-                    if isinstance(gen, dict):
-                        usage = _normalize_usage_dict(gen.get("token_usage"))
-                        if usage:
-                            return usage
-    extra = safe_run.get("extra")
-    if isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
-        meta = extra["metadata"]
-        for key in ("usage_metadata", "token_usage"):
-            usage = _normalize_usage_dict(meta.get(key))
-            if usage:
-                return usage
-    return None
-
-
 def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
     """Sanitize complete LangSmith run payloads, including fields Client's
     input/output anonymizer does not cover (serialized model reprs, token
@@ -407,7 +424,7 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
         if "inputs" in run:
             safe["inputs"] = _redact_mapping(run["inputs"])
         if "outputs" in run:
-            safe["outputs"] = _redact_mapping(run["outputs"])
+            safe["outputs"] = _redact_mapping(run["outputs"], has_error=bool(run.get("error")))
         if "error" in run:
             safe["error"] = "[REDACTED]" if run["error"] else None
         raw_tags = run.get("tags")
@@ -423,22 +440,15 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
         if isinstance(run.get("child_runs"), list):
             safe["child_runs"] = _privacy_filter_run_operations(run["child_runs"])
 
-        trace_id_str = str(safe["trace_id"]) if safe.get("trace_id") is not None else None
-        run_id_str = str(safe["id"]) if safe.get("id") is not None else None
-        if safe.get("run_type") == "llm":
-            usage = _extract_llm_run_usage(safe)
-            if usage and trace_id_str and run_id_str:
-                with _TRACE_LLM_USAGE_LOCK:
-                    per_trace = _TRACE_LLM_USAGE.get(trace_id_str)
-                    if per_trace is None:
-                        if len(_TRACE_LLM_USAGE) >= _MAX_TRACKED_TRACES:
-                            _TRACE_LLM_USAGE.popitem(last=False)
-                        per_trace = {}
-                        _TRACE_LLM_USAGE[trace_id_str] = per_trace
-                    else:
-                        _TRACE_LLM_USAGE.move_to_end(trace_id_str)
-                    per_trace[run_id_str] = usage
-        elif safe.get("run_type") == "chain" and not safe.get("parent_run_id") and safe.get("end_time"):
+        if safe.get("run_type") == "chain" and not safe.get("parent_run_id") and safe.get("end_time"):
+            if safe.get("name") == "parent_chatbot_request" and isinstance(safe.get("outputs"), dict):
+                existing_tags = list(safe.get("tags") or [])
+                if not any(tag.startswith(("provider:", "turn:", "fallback:")) for tag in existing_tags):
+                    existing_tags.extend(_turn_classification_tags(
+                        safe["outputs"].get("final_provider"),
+                        safe["outputs"].get("fallback_depth"),
+                    ))
+                    safe["tags"] = existing_tags
             extra_dict = safe.setdefault("extra", {})
             meta = extra_dict.setdefault("metadata", {})
             if meta.get("latency_ms") is None:
@@ -450,21 +460,6 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
                         meta["latency_ms"] = round(delta_ms, 2)
                     except TypeError:
                         pass
-            agg = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-            if trace_id_str:
-                with _TRACE_LLM_USAGE_LOCK:
-                    per_trace = _TRACE_LLM_USAGE.pop(trace_id_str, {})
-                for item in per_trace.values():
-                    agg["input_tokens"] += item["input_tokens"]
-                    agg["output_tokens"] += item["output_tokens"]
-                    agg["total_tokens"] += item["total_tokens"]
-            existing_usage = meta.get("token_usage")
-            existing_total = existing_usage.get("total_tokens", 0) if isinstance(existing_usage, dict) else 0
-            if not isinstance(existing_usage, dict) or (existing_total == 0 and agg["total_tokens"] > 0):
-                meta["token_usage"] = agg
-                meta["input_tokens"] = agg["input_tokens"]
-                meta["output_tokens"] = agg["output_tokens"]
-                meta["total_tokens"] = agg["total_tokens"]
 
         # Deliberately omit token events, serialized model details,
         # attachments, non-allowlisted tags, and any unrecognized fields.
@@ -523,9 +518,7 @@ def _langsmith_env_config() -> tuple[bool, str, str, str | None]:
     raw_project = str(_read("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot") or "").strip()
     raw_endpoint = str(_read("LANGSMITH_ENDPOINT", "") or "").strip()
 
-    base = raw_project or "VedaAcademy-Parent-Chatbot"
-    env = current_env()
-    project_name = base if base.lower().endswith(f"-{env}") else f"{base}-{env}"
+    project_name = raw_project or "VedaAcademy-Parent-Chatbot"
     endpoint = raw_endpoint or None
     return enabled, api_key, project_name, endpoint
 
@@ -560,6 +553,27 @@ def resolve_model_name(*, model: Any = None, settings: Any = None) -> str:
     if getattr(s, "GOOGLE_API_KEY", ""):
         return fallback
     return primary
+
+
+def _turn_classification_tags(final_provider: Any, fallback_depth: Any) -> list[str]:
+    if final_provider == "openai":
+        provider_tag = "provider:openai"
+    elif final_provider in {"google", "google_genai"}:
+        provider_tag = "provider:google"
+    elif final_provider == "fallback":
+        provider_tag = "provider:rule_based"
+    else:
+        provider_tag = "provider:none"
+
+    if provider_tag == "provider:none":
+        return [provider_tag, "turn:deterministic"]
+
+    fallback_tag = (
+        "fallback:used"
+        if isinstance(fallback_depth, int) and fallback_depth > 0
+        else "fallback:none"
+    )
+    return [provider_tag, "turn:llm", fallback_tag]
 
 
 def build_trace_tags(*, agent_mode: str | None = None) -> list[str]:
@@ -639,7 +653,7 @@ class _RootUsageCallbackHandler(_BaseCallbackHandler):  # type: ignore[misc]
 
 def _langsmith_client():
     global _CLIENT_CACHE
-    enabled, api_key, _project_name, endpoint = _langsmith_env_config()
+    enabled, api_key, project_name, endpoint = _langsmith_env_config()
     if not enabled or not api_key:
         return None
     cache_key = (enabled, api_key, endpoint)
@@ -661,6 +675,7 @@ def _langsmith_client():
             kwargs["api_url"] = endpoint
         client = Client(**kwargs)
         _CLIENT_CACHE = (cache_key, client)
+        logger.info("LangSmith tracing enabled, project=%s", project_name)
         return client
     except Exception:
         logger.warning("LangSmith tracing initialization failed; chatbot processing continues")
@@ -779,7 +794,7 @@ async def trace_parent_chatbot_operation(
         from langsmith import traceable
         from langsmith.run_helpers import get_current_run_tree, tracing_context
 
-        execution_state: dict[str, Any] = {}
+        execution_state: dict[str, Any] = {"entrypoint": entrypoint}
         tags = build_trace_tags(agent_mode=agent_mode)
         resolved_model = resolve_model_name(model=model)
         metadata = build_trace_metadata(
@@ -814,22 +829,23 @@ async def trace_parent_chatbot_operation(
             finally:
                 _ROOT_USAGE_CB_VAR.reset(cb_token)
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                usage = usage_cb.totals()
                 execution_state["latency_ms"] = latency_ms
-                execution_state["token_usage"] = usage
                 try:
                     run_tree = get_current_run_tree()
                     if run_tree is not None:
                         meta_update: dict[str, Any] = {
                             "latency_ms": latency_ms,
-                            "token_usage": usage,
-                            "input_tokens": usage["input_tokens"],
-                            "output_tokens": usage["output_tokens"],
-                            "total_tokens": usage["total_tokens"],
                         }
                         if usage_cb.last_model:
                             meta_update["model"] = _safe_value("model", usage_cb.last_model)
                         run_tree.add_metadata(meta_update)
+                        if hasattr(run_tree, "add_tags"):
+                            run_tree.add_tags(
+                                _turn_classification_tags(
+                                    execution_state.get("final_provider"),
+                                    execution_state.get("fallback_depth"),
+                                )
+                            )
                 except Exception:
                     pass
             state["result"] = result
@@ -914,11 +930,16 @@ def record_chatbot_execution(
 
 
 def _parent_request_trace_output(output: Any, execution_state: dict[str, Any]) -> dict[str, Any]:
+    raw_topic = output.get("current_topic") if isinstance(output, dict) else None
+    final_provider = execution_state.get("final_provider", "none")
+    turn_type = "llm" if final_provider in {"openai", "google", "google_genai", "fallback"} else "deterministic"
     trace_out: dict[str, Any] = {
         "component": "parent_chatbot_response",
+        "operation": execution_state.get("entrypoint", "unknown"),
         "success": isinstance(output, (dict, list)),
-        "current_topic": output.get("current_topic") if isinstance(output, dict) else None,
-        "final_provider": execution_state.get("final_provider", "unknown"),
+        "current_topic": raw_topic if raw_topic is not None else "not_applicable",
+        "turn_type": turn_type,
+        "final_provider": final_provider,
         "execution_status": execution_state.get("execution_status", "success"),
         "provider_failures": execution_state.get("provider_failures", []),
         "fallback_depth": execution_state.get("fallback_depth", 0),
@@ -926,8 +947,6 @@ def _parent_request_trace_output(output: Any, execution_state: dict[str, Any]) -
     }
     if execution_state.get("latency_ms") is not None:
         trace_out["latency_ms"] = execution_state["latency_ms"]
-    if execution_state.get("token_usage") is not None:
-        trace_out["token_usage"] = execution_state["token_usage"]
     return trace_out
 
 
@@ -978,7 +997,11 @@ async def trace_rule_based_fallback(
             process_outputs=lambda result: {
                 "provider": "fallback",
                 "model": "rule-based",
-                "generation_success": True,
+                "generation_success": bool(
+                    isinstance(result, dict)
+                    and not result.get("error")
+                    and (result.get("message") or result.get("extracted_fields"))
+                ),
                 "fallback_reason": reason,
                 "failure_category": failure_category,
                 "candidate_fields": list((result.get("extracted_fields") or {}).keys()) if isinstance(result, dict) else [],

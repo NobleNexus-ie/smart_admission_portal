@@ -5,7 +5,7 @@ import logging
 import re
 import calendar
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -370,17 +370,43 @@ def _build_dynamic_transition(
 # LangChain structured output schema
 # ---------------------------------------------------------------------------
 
+ExtractedFieldName = Literal[tuple(sorted(ALL_FIELDS))]
+
+
+class ExtractedFieldItem(BaseModel):
+    """Single extracted application field/value pair (Gemini + OpenAI compatible)."""
+    field: ExtractedFieldName = Field(description="Application field name")
+    value: str = Field(description="Extracted value for the field")
+
+
 class ChatbotExtraction(BaseModel):
     """Structured output from the enrollment chatbot LLM."""
     message: str = Field(description="Conversational response to the parent")
-    extracted_fields: dict[str, str] = Field(
-        default_factory=dict,
+    extracted_fields: list[ExtractedFieldItem] = Field(
+        default_factory=list,
         description="Application fields extracted from the parent's message",
     )
     topic_complete: bool = Field(
         default=False,
         description="True when ALL required fields for the current topic are collected",
     )
+
+
+def _extracted_fields_to_dict(
+    items: list[ExtractedFieldItem] | dict[str, Any] | None,
+) -> dict[str, str]:
+    """Convert structured extraction items back to the downstream {field: value} dict."""
+    if not items:
+        return {}
+    if isinstance(items, dict):
+        return {str(k): str(v) for k, v in items.items() if v is not None}
+    extracted: dict[str, str] = {}
+    for item in items:
+        if isinstance(item, ExtractedFieldItem):
+            extracted[item.field] = item.value
+        elif isinstance(item, dict) and item.get("field") is not None and item.get("value") is not None:
+            extracted[str(item["field"])] = str(item["value"])
+    return extracted
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +559,8 @@ def _provider_failure_category(exc: Exception) -> str:
     """Map provider exceptions to a small, safe diagnostic vocabulary."""
     class_names = {cls.__name__.casefold() for cls in type(exc).__mro__}
     status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(exc, "code", None)
     try:
         from openai import APIConnectionError as OpenAIAPIConnectionError
     except ImportError:
@@ -544,6 +572,8 @@ def _provider_failure_category(exc: Exception) -> str:
 
     if any("providerconfiguration" in name for name in class_names):
         return "configuration"
+    if status_code == 404 or any("notfound" in name for name in class_names):
+        return "model_not_found"
     if isinstance(exc, TimeoutError) or any("timeout" in name for name in class_names):
         return "timeout"
     if status_code in {401, 403} or any(
@@ -584,19 +614,25 @@ async def _call_langchain(messages: list[dict[str, str]], provider: str | None =
 
     return {
         "message": result.message,
-        "extracted_fields": result.extracted_fields,
+        "extracted_fields": _extracted_fields_to_dict(result.extracted_fields),
         "topic_complete": result.topic_complete,
     }
 
 
+_LANGCHAIN_LLM_CACHE: dict[tuple[str, str, str], Any] = {}
+
+
 def _get_langchain_llm(provider: str | None = None):
-    """Create the requested provider model, defaulting to configured priority."""
+    """Create or return a cached provider model, defaulting to configured priority."""
     selected = provider or ("openai" if settings.OPENAI_API_KEY else "google")
     if selected == "openai":
         if not settings.OPENAI_API_KEY:
             raise ProviderConfigurationError("OpenAI API key is not configured")
+        cache_key = ("openai", settings.LLM_MODEL, settings.OPENAI_API_KEY)
+        if cache_key in _LANGCHAIN_LLM_CACHE:
+            return _LANGCHAIN_LLM_CACHE[cache_key]
         from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
+        llm = ChatOpenAI(
             model=settings.LLM_MODEL,
             api_key=settings.OPENAI_API_KEY,
             temperature=0.3,
@@ -604,12 +640,17 @@ def _get_langchain_llm(provider: str | None = None):
             request_timeout=settings.LLM_TIMEOUT,
             max_retries=max(0, settings.LLM_MAX_RETRIES),
         )
+        _LANGCHAIN_LLM_CACHE[cache_key] = llm
+        return llm
 
     if selected in {"google", "google_genai", "gemini"}:
         if not settings.GOOGLE_API_KEY:
             raise ProviderConfigurationError("Google API key is not configured")
+        cache_key = ("google", settings.LLM_FALLBACK_MODEL, settings.GOOGLE_API_KEY)
+        if cache_key in _LANGCHAIN_LLM_CACHE:
+            return _LANGCHAIN_LLM_CACHE[cache_key]
         from langchain_google_genai import ChatGoogleGenerativeAI
-        return ChatGoogleGenerativeAI(
+        llm = ChatGoogleGenerativeAI(
             model=settings.LLM_FALLBACK_MODEL,
             google_api_key=settings.GOOGLE_API_KEY,
             temperature=0.3,
@@ -617,8 +658,27 @@ def _get_langchain_llm(provider: str | None = None):
             timeout=float(settings.LLM_TIMEOUT),
             max_retries=max(0, settings.LLM_MAX_RETRIES),
         )
+        _LANGCHAIN_LLM_CACHE[cache_key] = llm
+        return llm
 
     raise ValueError("Unsupported chatbot provider")
+
+
+def warmup_llm_providers() -> list[str]:
+    """Eagerly import and cache configured LLM provider models at startup."""
+    warmed: list[str] = []
+    for provider, configured in (
+        ("openai", bool(settings.OPENAI_API_KEY)),
+        ("google", bool(settings.GOOGLE_API_KEY)),
+    ):
+        if not configured:
+            continue
+        try:
+            _get_langchain_llm(provider)
+            warmed.append(provider)
+        except Exception as exc:
+            logger.warning("LLM warmup failed for %s: %s", provider, exc)
+    return warmed
 
 
 # ---------------------------------------------------------------------------

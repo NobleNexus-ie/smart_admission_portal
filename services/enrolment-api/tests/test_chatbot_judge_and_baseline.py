@@ -289,3 +289,31 @@ def test_summarize_judge_results_handles_empty_list():
     assert summary["total_cases"] == 0
     assert summary["mean_score"] == 0.0
     assert summary["judge_model"] == "none"
+
+
+def test_runner_and_baseline_cli_support_case_ids_and_limit(capsys):
+    from evals import runner as eval_runner
+
+    rc_ids = eval_runner.main(["--case-ids", "PC001,PC002", "--json"])
+    assert rc_ids == 0
+    runner_out = json.loads(capsys.readouterr().out)
+    assert runner_out["total_cases"] == 2
+
+    rc_limit = eval_runner.main(["--limit", "3", "--json"])
+    assert rc_limit == 0
+    limit_out = json.loads(capsys.readouterr().out)
+    assert limit_out["total_cases"] == 3
+
+    rc_base = baseline_run.main(["--case-ids", "PC001", "PC002", "--limit", "1", "--json"])
+    assert rc_base == 0
+    base_out = json.loads(capsys.readouterr().out)
+    assert base_out["total_cases"] == 1
+    assert base_out["dry_run"] is True
+
+    with pytest.raises(SystemExit) as exc_unknown:
+        baseline_run.main(["--case-ids", "PC999"])
+    assert exc_unknown.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_bad_limit:
+        eval_runner.main(["--limit", "0"])
+    assert exc_bad_limit.value.code == 2

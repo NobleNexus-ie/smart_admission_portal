@@ -26,7 +26,7 @@ if str(API_ROOT) not in sys.path:
 from evals.dataset_loader import DEFAULT_DATASET_PATH, partition_dataset
 from evals.evaluators import evaluate_case_result, summarize_results
 from evals.judge import LLMResponseJudge, summarize_judge_results
-from evals.runner import ChatbotEvalRunner, EvalMode
+from evals.runner import ChatbotEvalRunner, EvalMode, select_cases
 
 
 def _upload_baseline_to_langsmith(
@@ -55,6 +55,8 @@ def run_baseline(
     judge: LLMResponseJudge | None = None,
     candidate_provider: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     call_langchain_override: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    case_ids: list[str] | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Execute a baseline evaluation run and return the structured report."""
     resolved_mode = EvalMode(mode)
@@ -75,7 +77,7 @@ def run_baseline(
         )
 
     partition = partition_dataset(dataset_path)
-    cases = partition.confirmed_safe
+    cases = select_cases(partition.confirmed_safe, case_ids=case_ids, limit=limit)
     cases_by_id = {case["id"]: case for case in cases}
 
     runner = ChatbotEvalRunner(
@@ -168,6 +170,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional local path to write the baseline JSON report.",
     )
     parser.add_argument(
+        "--case-ids",
+        nargs="+",
+        default=None,
+        help="Optional confirmed-safe case IDs to run (space- or comma-separated).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional maximum number of cases to run.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         default=False,
@@ -185,15 +199,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.enable_judge and not args.confirm_live:
         parser.error("--enable-judge requires --confirm-live.")
 
-    report = run_baseline(
-        mode=args.mode,
-        dataset_path=args.dataset,
-        confirm_live=args.confirm_live,
-        enable_judge=args.enable_judge,
-        upload=args.upload,
-        output_path=args.output,
-        dataset_name=args.dataset_name,
-    )
+    try:
+        report = run_baseline(
+            mode=args.mode,
+            dataset_path=args.dataset,
+            confirm_live=args.confirm_live,
+            enable_judge=args.enable_judge,
+            upload=args.upload,
+            output_path=args.output,
+            dataset_name=args.dataset_name,
+            case_ids=args.case_ids,
+            limit=args.limit,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.json:
         print(json.dumps(report, indent=2))
