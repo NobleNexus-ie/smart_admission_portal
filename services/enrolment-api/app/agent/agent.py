@@ -68,6 +68,10 @@ def _state_prompt(ctx: AgentContext):
             parts.append(
                 f"Rule: A short or bare reply answers {next_field}; never assign it to a different field."
             )
+        elif snap.get("topic_complete"):
+            parts.append(
+                "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
+            )
         return "\n".join(parts)
 
     _prompt.trace_policy = TRACE_POLICY

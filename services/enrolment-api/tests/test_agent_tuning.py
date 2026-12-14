@@ -26,7 +26,7 @@ if str(API_ROOT) not in sys.path:
 from app.agent import agent as agent_mod  # noqa: E402
 from app.agent import guardrails, memory  # noqa: E402
 from app.agent.agent import SYSTEM_PROMPT, run_agent_turn  # noqa: E402
-from app.agent.tools import AgentContext, _state_snapshot, build_agent_tools  # noqa: E402
+from app.agent.tools import AgentContext, ProposeFieldsArgs, _state_snapshot, build_agent_tools  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_observability, chatbot_service  # noqa: E402
 from evals import agent_eval as ae  # noqa: E402
@@ -353,9 +353,9 @@ def test_propose_fields_snapshot_redacted_in_trace_outputs_and_metadata(monkeypa
 # ---- 5. Synthetic tuning dataset partition & mocked replay -------------------
 def test_agent_tuning_dataset_partition_and_mocked_replay():
     part = partition_dataset(TUNING_DATASET)
-    assert part.total == 4
-    assert [r["id"] for r in part.confirmed_safe] == ["AT001", "AT002", "AT004"]
-    assert [r["id"] for r in part.policy_pending] == ["AT003"]
+    assert part.total == 7
+    assert [r["id"] for r in part.confirmed_safe] == ["AT001", "AT002", "AT004", "AT005", "AT007"]
+    assert [r["id"] for r in part.policy_pending] == ["AT003", "AT006"]
 
     runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
     by_id = {}
@@ -384,8 +384,19 @@ def test_agent_tuning_dataset_partition_and_mocked_replay():
     assert at004.topic_after == "student_details"
     assert "date of birth" in at004.response_text.lower()
 
+    # AT005: bare "6" -> Grade 6
+    at005 = by_id["AT005"]
+    assert at005.state_after["grade_applying_for"] == "Grade 6"
+    assert at005.topic_after == "academic_history"
+
+    # AT007: last field of student_details -> Female, advances to academic_history in same turn
+    at007 = by_id["AT007"]
+    assert at007.state_after["gender"] == "Female"
+    assert at007.topic_after == "academic_history"
+    assert "grade" in at007.response_text.lower()
+
     # AT003 (policy-pending): "amerca" must not be silently saved
-    at003_rec = part.policy_pending[0]
+    at003_rec = next(r for r in part.policy_pending if r["id"] == "AT003")
     clarify_runner = ae.AgentEvalRunner(
         script_factory=lambda _c, _m, _ctx=None: [
             _say("I didn't recognize 'amerca' as a nationality. Could you confirm your child's nationality?")
@@ -395,3 +406,205 @@ def test_agent_tuning_dataset_partition_and_mocked_replay():
     at003 = clarify_runner.run_case(at003_rec)
     assert "nationality" not in at003.state_after
     assert at003.topic_after == "student_details"
+
+
+# ---- 6. Round-2 tuning: TOPIC COMPLETE cue, canonical formats, short evidence, AT006 ----
+_TOPIC_COMPLETE_LINE = (
+    "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
+)
+
+
+@pytest.mark.parametrize(
+    "topic,fields",
+    [
+        (
+            "student_details",
+            {
+                "student_full_name": "Meera Test",
+                "date_of_birth": "2015-06-20",
+                "gender": "Female",
+                "nationality": "Indian",
+            },
+        ),
+        (
+            "academic_history",
+            {
+                "grade_applying_for": "Grade 6",
+                "previous_school_name": "Sunrise Public School",
+                "previous_board": "CBSE",
+                "previous_marks": "88%",
+            },
+        ),
+        (
+            "additional_info",
+            {
+                "emergency_contact_name": "Suresh Test",
+                "emergency_contact_phone": "9876543210",
+                "medical_conditions": "None",
+                "special_needs": "None",
+            },
+        ),
+    ],
+)
+def test_state_prompt_emits_topic_complete_cue_for_completed_field_topics(topic, fields):
+    assert "TOPIC COMPLETE" not in SYSTEM_PROMPT
+
+    ctx = AgentContext(user_message="ok", topic=topic, fields=dict(fields))
+    assert _state_snapshot(ctx)["topic_complete"] is True
+    fake = _FakeToolModel(script=[_say("Moving on.")])
+    asyncio.run(run_agent_turn(ctx, uuid4(), [], model=fake))
+
+    rendered = _system_text(fake.seen[0])
+    assert _TOPIC_COMPLETE_LINE in rendered
+    assert "NEXT FIELD BEING ASKED" not in rendered
+
+
+@pytest.mark.parametrize(
+    "topic,fields",
+    [
+        ("welcome", {}),
+        ("review", {}),
+        (
+            "review",
+            {
+                "student_full_name": "Meera Test",
+                "date_of_birth": "2015-06-20",
+                "gender": "Female",
+                "nationality": "Indian",
+                "grade_applying_for": "Grade 6",
+                "previous_school_name": "Sunrise Public School",
+                "previous_board": "CBSE",
+                "previous_marks": "88%",
+                "emergency_contact_name": "Suresh Test",
+                "emergency_contact_phone": "9876543210",
+                "medical_conditions": "None",
+                "special_needs": "None",
+            },
+        ),
+        ("student_details", {"student_full_name": "Meera Test"}),
+    ],
+)
+def test_state_prompt_omits_topic_complete_cue_on_welcome_review_or_incomplete(topic, fields):
+    ctx = AgentContext(user_message="hello", topic=topic, fields=dict(fields))
+    assert _state_snapshot(ctx)["topic_complete"] is False
+    fake = _FakeToolModel(script=[_say("Sure.")])
+    asyncio.run(run_agent_turn(ctx, uuid4(), [], model=fake))
+    assert "TOPIC COMPLETE" not in _system_text(fake.seen[0])
+
+
+def test_state_prompt_transitions_to_topic_complete_after_last_field_in_topic():
+    ctx = AgentContext(
+        user_message="Female",
+        topic="student_details",
+        fields={
+            "student_full_name": "Meera Test",
+            "date_of_birth": "2015-06-20",
+            "nationality": "Indian",
+        },
+    )
+    fake = _FakeToolModel(
+        script=[
+            _call("propose_fields", {"fields": {"gender": "Female"}, "evidence": "Female"}),
+            _call("advance_topic"),
+            _say("Great! What grade would you like to apply for?"),
+        ]
+    )
+    res = asyncio.run(run_agent_turn(ctx, uuid4(), [], model=fake))
+
+    assert "NEXT FIELD BEING ASKED: gender" in _system_text(fake.seen[0])
+    assert "TOPIC COMPLETE" not in _system_text(fake.seen[0])
+
+    assert _TOPIC_COMPLETE_LINE in _system_text(fake.seen[1])
+    assert "NEXT FIELD BEING ASKED" not in _system_text(fake.seen[1])
+
+    assert "NEXT FIELD BEING ASKED: grade_applying_for" in _system_text(fake.seen[2])
+    assert "TOPIC COMPLETE" not in _system_text(fake.seen[2])
+    assert res.topic == "academic_history"
+    assert res.fields["gender"] == "Female"
+
+
+def test_propose_fields_schema_canonical_formats_and_short_evidence_rules():
+    tools_empty = {t.name: t for t in build_agent_tools(AgentContext())}
+    desc = " ".join(tools_empty["propose_fields"].description.split())
+    schema_text = json.dumps(ProposeFieldsArgs.model_json_schema())
+    for expected_token in ("Nursery", "LKG", "UKG", "Grade 1", "Grade 12", "6th", "6"):
+        assert expected_token in desc
+        assert expected_token in schema_text
+    assert "YYYY-MM-DD" not in desc
+    assert "YYYY-MM-DD" not in schema_text
+    for expected_phrase in (
+        "date_of_birth exactly as the parent wrote it",
+        "do not convert or reformat it",
+        "gender and other fields as the parent said them",
+    ):
+        assert expected_phrase in desc
+        assert expected_phrase in schema_text
+
+    # Bare "6" accepted when message is "6"
+    ctx_bare = AgentContext(user_message="6", topic="academic_history")
+    t_bare = {t.name: t for t in build_agent_tools(ctx_bare)}
+    out_bare = t_bare["propose_fields"].invoke({
+        "fields": {"grade_applying_for": "Grade 6"},
+        "evidence": "6",
+    })
+    assert out_bare["ok"] is True
+    assert out_bare["accepted"] == {"grade_applying_for": "Grade 6"}
+    assert ctx_bare.fields["grade_applying_for"] == "Grade 6"
+
+    # Ordinal "6th" accepted with exact parent quote
+    ctx_ord = AgentContext(user_message="6th", topic="academic_history")
+    t_ord = {t.name: t for t in build_agent_tools(ctx_ord)}
+    out_ord = t_ord["propose_fields"].invoke({
+        "fields": {"grade_applying_for": "Grade 6"},
+        "evidence": "6th",
+    })
+    assert out_ord["ok"] is True
+    assert out_ord["accepted"] == {"grade_applying_for": "Grade 6"}
+
+    # 1-char evidence "6" rejected when message is longer (must equal whole normalized message)
+    ctx_long = AgentContext(user_message="sam 8122971658", topic="academic_history")
+    t_long = {t.name: t for t in build_agent_tools(ctx_long)}
+    out_short_mismatch = t_long["propose_fields"].invoke({
+        "fields": {"grade_applying_for": "Grade 6"},
+        "evidence": "6",
+    })
+    assert out_short_mismatch["ok"] is False
+    assert out_short_mismatch["error"]["code"] == "evidence_not_in_message"
+    assert "grade_applying_for" not in ctx_long.fields
+
+    # Whitespace-only evidence rejected even when user_message contains spaces
+    for ws in (" ", "   "):
+        out_ws = t_long["propose_fields"].invoke({
+            "fields": {"grade_applying_for": "Grade 6"},
+            "evidence": ws,
+        })
+        assert out_ws["ok"] is False
+        assert out_ws["error"]["code"] == "evidence_not_in_message"
+        assert "grade_applying_for" not in ctx_long.fields
+
+
+def test_at006_skip_nationality_direct_agent_turn_calls_decline_optional():
+    part = partition_dataset(TUNING_DATASET)
+    at006_rec = next(r for r in part.policy_pending if r["id"] == "AT006")
+    inp = at006_rec["input"]
+
+    ctx = AgentContext(
+        user_message=inp["user_message"],
+        topic=inp["current_topic"],
+        fields=dict(inp["application_data"]),
+    )
+    fake = _FakeToolModel(
+        script=[
+            _call("decline_optional", {"field": "nationality"}),
+            _call("advance_topic"),
+            _say("No problem! What grade would you like to apply for?"),
+        ]
+    )
+    res = asyncio.run(run_agent_turn(ctx, uuid4(), inp["conversation_history"], model=fake))
+
+    assert "NEXT FIELD BEING ASKED: nationality" in _system_text(fake.seen[0])
+    assert _TOPIC_COMPLETE_LINE in _system_text(fake.seen[1])
+    assert res.tool_names == ["decline_optional", "advance_topic"]
+    assert "propose_fields" not in res.tool_names
+    assert res.topic == "academic_history"
+    assert res.fields.get("nationality") == "None"

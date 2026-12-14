@@ -131,6 +131,7 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         "missing_required": missing_required,
         "missing_optional": missing_optional,
         "missing_in_topic": missing_in_topic,
+        "topic_complete": ctx.topic in svc.TOPIC_FIELDS and not missing_in_topic,
         "next_field": missing_in_topic[0] if missing_in_topic else None,
         "rejected_this_turn": dict(ctx.rejections),
         "pending_rejections": {
@@ -156,10 +157,19 @@ MAX_SCHOOL_RESULTS = 10
 
 class ProposeFieldsArgs(BaseModel):
     fields: dict[FieldName, str] = Field(
-        description="Field -> value, exactly as the parent said it about the student."
+        description=(
+            "Field -> value stated by the parent. Use canonical format for grade_applying_for: "
+            "Nursery, LKG, UKG, or 'Grade 1' to 'Grade 12'. "
+            "Pass date_of_birth exactly as the parent wrote it (code parses the date; do not convert or reformat it). "
+            "Pass gender and other fields as the parent said them."
+        )
     )
     evidence: str = Field(
-        min_length=2, description="Exact quote from the parent's CURRENT message supporting the values."
+        min_length=1,
+        description=(
+            "Exact quote from the parent's CURRENT message supporting the values "
+            "(keep the parent's exact words, for example '6th' or '6', while fields uses the canonical form)."
+        ),
     )
 
 
@@ -242,12 +252,22 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
 
     @tool("propose_fields", args_schema=ProposeFieldsArgs)
     def propose_fields(fields: dict, evidence: str) -> dict:
-        """Record student field values the parent just stated. `evidence` must be an
-        exact quote from the parent's current message. Code validates every value;
-        rejected values are never stored and keep the previous valid value.
-        Returns accepted, rejected{field: reason}, and the updated application state snapshot."""
+        """Record student field values the parent just stated. Use canonical format for
+        grade_applying_for: Nursery, LKG, UKG, or "Grade 1" to "Grade 12".
+        Pass date_of_birth exactly as the parent wrote it (code parses the date; do not
+        convert or reformat it), and pass gender and other fields as the parent said them.
+        `evidence` stays the parent's exact words from their current message
+        (for example "6th" or "6") while grade_applying_for in `fields` uses the canonical form.
+        Code validates every value; rejected values are never stored and keep the
+        previous valid value. Returns accepted, rejected{field: reason}, and the
+        updated application state snapshot."""
         try:
-            if _norm(evidence) not in _norm(ctx.user_message):
+            ev_norm = _norm(evidence)
+            msg_norm = _norm(ctx.user_message)
+            evidence_ok = bool(ev_norm) and (
+                ev_norm == msg_norm if len(ev_norm) < 2 else ev_norm in msg_norm
+            )
+            if not evidence_ok:
                 for name, val in fields.items():
                     ctx.rejections[name] = "evidence_not_in_message"
                     ctx.rejected_attempts[name] = str(val)
