@@ -202,6 +202,7 @@ def test_shadow_mode_records_redacted_comparison_metadata_without_pii_or_db_writ
     tags = set(root.get("tags") or [])
     assert "agent_mode:shadow" in tags
     assert "fallback:legacy_from_agent" not in tags
+    assert "progress:saved" in tags
 
     meta = (root.get("extra") or {}).get("metadata") or {}
     assert meta["shadow_tool_names"] == ["get_application_state", "propose_fields", "advance_topic"]
@@ -210,6 +211,7 @@ def test_shadow_mode_records_redacted_comparison_metadata_without_pii_or_db_writ
     assert meta["shadow_changed_fields"] == ["date_of_birth", "gender", "student_full_name"]
     assert meta["shadow_legacy_changed_fields"] == ["date_of_birth", "student_full_name"]
     assert meta["shadow_fields_match"] is False
+    assert meta["shadow_both_empty"] is False
     assert meta["shadow_agent_topic"] == "student_details"
     assert meta["shadow_legacy_topic"] == "student_details"
     assert meta["shadow_topic_match"] is True
@@ -508,8 +510,87 @@ def test_agent_mode_off_preserves_provider_order_and_tags_unchanged(monkeypatch)
         "provider:google",
         "turn:llm",
         "fallback:used",
+        "progress:none",
     }
     meta = (root.get("extra") or {}).get("metadata") or {}
+    assert meta["model"] == "gemini-2.5-flash"
     for key in list(meta):
         assert not key.startswith("shadow_")
         assert not key.startswith("agent_fallback")
+
+
+def test_shadow_both_empty_distinguishes_empty_match_from_real_match(monkeypatch):
+    captured_runs = _setup_langsmith_env(monkeypatch, agent_mode="shadow")
+    _patch_settings(monkeypatch, agent_mode="shadow")
+
+    # Turn 1: neither agent nor legacy changes any field -> empty match.
+    empty_agent_model = _NamedProviderFakeModel(
+        provider_tag="openai",
+        model_name="gpt-4o-mini",
+        script=[AIMessage(content="Could you share your child's full name?")],
+    )
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: empty_agent_model)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    async def fake_legacy_empty(_messages, provider=None):
+        return {"message": "What is your child's full name?", "extracted_fields": {}, "topic_complete": False}
+
+    monkeypatch.setattr(chatbot_service, "_call_langchain", fake_legacy_empty)
+    session1 = _make_session()
+    svc1 = chatbot_service.ChatbotService(_FakeDB(session1))
+    asyncio.run(svc1.process_response(session1.id, session1.parent_id, "Hello"))
+    client = chatbot_observability._langsmith_client()
+    if client is not None:
+        client.flush()
+
+    empty_root = _root_run(captured_runs)
+    empty_meta = (empty_root.get("extra") or {}).get("metadata") or {}
+    assert empty_meta["shadow_changed_fields"] == []
+    assert empty_meta["shadow_legacy_changed_fields"] == []
+    assert empty_meta["shadow_fields_match"] is True
+    assert empty_meta["shadow_both_empty"] is True
+
+    # Turn 2: both agent and legacy save student_full_name -> real match.
+    captured_runs.clear()
+    memory.reset_checkpointer()
+    save_agent_model = _NamedProviderFakeModel(
+        provider_tag="openai",
+        model_name="gpt-4o-mini",
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "propose_fields",
+                    "args": {
+                        "fields": {"student_full_name": "Canary Student"},
+                        "evidence": "Canary Student",
+                    },
+                    "id": "tc_real_match",
+                }],
+            ),
+            AIMessage(content="Thanks! What is the date of birth?"),
+        ],
+    )
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: save_agent_model)
+
+    async def fake_legacy_match(_messages, provider=None):
+        return {
+            "message": "What is the date of birth?",
+            "extracted_fields": {"student_full_name": "Canary Student"},
+            "topic_complete": False,
+        }
+
+    monkeypatch.setattr(chatbot_service, "_call_langchain", fake_legacy_match)
+    session2 = _make_session()
+    svc2 = chatbot_service.ChatbotService(_FakeDB(session2))
+    asyncio.run(svc2.process_response(session2.id, session2.parent_id, "My child is Canary Student"))
+    client = chatbot_observability._langsmith_client()
+    if client is not None:
+        client.flush()
+
+    real_root = _root_run(captured_runs)
+    real_meta = (real_root.get("extra") or {}).get("metadata") or {}
+    assert real_meta["shadow_changed_fields"] == ["student_full_name"]
+    assert real_meta["shadow_legacy_changed_fields"] == ["student_full_name"]
+    assert real_meta["shadow_fields_match"] is True
+    assert real_meta["shadow_both_empty"] is False

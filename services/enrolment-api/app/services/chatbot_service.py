@@ -36,6 +36,7 @@ from app.services.chatbot_observability import (
     record_agent_fallback,
     record_agent_shadow_summary,
     record_chatbot_execution,
+    record_turn_progress,
     run_parent_chatbot_request,
     trace_parent_chatbot_operation,
     trace_persistence,
@@ -109,7 +110,76 @@ _INTERNAL_KEYS = {
     "_school_filters",
     "_age_grade_warning",
     "_rejected_corrections",
+    "_awaiting_field",
 }
+
+_ORDERED_ALL_FIELDS: tuple[str, ...] = tuple(
+    field for fields in TOPIC_FIELDS.values() for field in fields
+)
+
+
+def _set_awaiting_field(
+    app_data: dict, field: str | None, *, topic: str | None = None
+) -> None:
+    """Persist the single field the bot is currently awaiting, or clear it."""
+    if field and field in ALL_FIELDS:
+        app_data["_awaiting_field"] = field
+    elif topic in TOPIC_FIELDS:
+        app_data["_awaiting_field"] = None
+    else:
+        app_data.pop("_awaiting_field", None)
+
+
+def _get_awaiting_field(app_data: dict | None) -> str | None:
+    """Return the valid field name the bot is currently awaiting, if any."""
+    val = (app_data or {}).get("_awaiting_field")
+    return val if isinstance(val, str) and val in ALL_FIELDS else None
+
+
+def _next_missing_field_for_topic(topic: str, app_data: dict) -> str | None:
+    """Return the first missing field in ``topic`` from validated state, or None."""
+    if topic not in TOPIC_FIELDS:
+        return None
+    validated = _app_fields(app_data)
+    return next((f for f in TOPIC_FIELDS[topic] if not validated.get(f)), None)
+
+
+def _resolve_awaiting_field(
+    topic: str,
+    app_data: dict | None,
+    *,
+    has_prior_assistant_turn: bool = True,
+) -> str | None:
+    """Return explicit ``_awaiting_field`` or derive it from validated state."""
+    if isinstance(app_data, dict) and "_awaiting_field" in app_data:
+        return _get_awaiting_field(app_data)
+    if not has_prior_assistant_turn:
+        return None
+    return _next_missing_field_for_topic(topic, app_data or {})
+
+
+def _format_saved_acknowledgement(
+    before_fields: dict[str, Any],
+    after_fields: dict[str, Any],
+) -> str:
+    """Format a deterministic acknowledgement for fields newly saved or updated this turn."""
+    updated_labels = [
+        f"{field.replace('_', ' ').title()}: {after_fields[field]}"
+        for field in _ORDERED_ALL_FIELDS
+        if before_fields.get(field) != after_fields.get(field) and after_fields.get(field)
+    ]
+    return f"Thanks, I've noted {', '.join(updated_labels)}. " if updated_labels else ""
+
+
+def _parse_awaiting_field(system_msg: str) -> tuple[bool, str | None]:
+    """Read the explicit ``Awaiting field:`` marker from a system prompt, if present."""
+    match = re.search(r"(?im)^Awaiting field:\s*([a-z_]+)\s*$", system_msg or "")
+    if not match:
+        return False, None
+    raw_field = match.group(1).strip()
+    if raw_field in ALL_FIELDS:
+        return True, raw_field
+    return True, None
 
 VALID_GENDERS = {"male", "female", "other"}
 _GENDER_INDICATORS = {
@@ -479,6 +549,14 @@ def _build_system_prompt(session: ChatbotSession) -> str:
             f"\nOther fields you can also extract if mentioned: {all_fields_not_collected}"
         )
 
+    has_prior_assistant_turn = any(
+        entry.get("role") == "assistant"
+        for entry in (session.conversation_history or [])
+    )
+    awaiting_field = _resolve_awaiting_field(
+        topic, collected, has_prior_assistant_turn=has_prior_assistant_turn
+    )
+
     return (
         f"{SYSTEM_PROMPT}\n\n"
         f"CURRENT TOPIC: {topic}\n"
@@ -488,6 +566,7 @@ def _build_system_prompt(session: ChatbotSession) -> str:
         f"{field_status}"
         f"{ahead_hint}"
         f"{collected_summary}"
+        f"\nAwaiting field: {awaiting_field or 'none'}"
     )
 
 
@@ -768,44 +847,6 @@ def _previous_assistant_question(messages: list[dict[str, str]]) -> str:
     return ""
 
 
-def _asked_for_student_name(question: str) -> bool:
-    text = question.casefold()
-    return (
-        "?" in question
-        and "name" in text
-        and any(word in text for word in ("child", "student"))
-    )
-
-
-_OPTIONAL_QUESTION_CUES: dict[str, tuple[str, ...]] = {
-    "nationality": ("nationality", "citizen"),
-    "previous_school_name": ("attend a previous school", "previous school name", "previous school's name", "what was the school name", "school name"),
-    "previous_board": ("which board", "previous board", "school board"),
-    "previous_marks": ("previous marks", "marks or percentage", "percentage"),
-    "medical_conditions": ("medical condition", "health condition"),
-    "special_needs": ("special need", "support need"),
-}
-
-
-def _targeted_optional_field_from_question(
-    question: str,
-    topic: str,
-    answered_fields: dict[str, Any] | None = None,
-) -> str | None:
-    if not question or topic not in TOPIC_FIELDS:
-        return None
-    q_lower = question.casefold()
-    answered = answered_fields or {}
-    matches = [
-        field
-        for field in TOPIC_FIELDS[topic]
-        if field in OPTIONAL_FIELDS
-        and not answered.get(field)
-        and any(cue in q_lower for cue in _OPTIONAL_QUESTION_CUES.get(field, ()))
-    ]
-    return matches[0] if len(matches) == 1 else None
-
-
 def _parse_already_have(system_msg: str) -> set[str]:
     """Parse 'Already have' fields from the system message."""
     m = re.search(r"Already have:\s*\[([^\]]*)\]", system_msg)
@@ -850,9 +891,14 @@ def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[st
         r"\b(?:called|named)\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
     ]
     parent_intro = re.search(r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]m|this\s+is)\b", raw_text)
-    prior_question = _previous_assistant_question(messages)
+    has_awaiting_marker, awaiting_field = _parse_awaiting_field(system_msg)
+    if not has_awaiting_marker and _previous_assistant_question(messages):
+        awaiting_field = next(
+            (f for f in TOPIC_FIELDS["student_details"] if f not in already_have),
+            None,
+        )
     bare_name = re.fullmatch(r"[A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3}[.!]?", raw_text.strip())
-    if bare_name and _asked_for_student_name(prior_question):
+    if bare_name and awaiting_field == "student_full_name":
         fields["student_full_name"] = raw_text.strip().rstrip(".!?").title()
     for pattern in name_patterns:
         m = re.search(pattern, raw_text, re.IGNORECASE)
@@ -989,11 +1035,19 @@ def _extract_additional_fallback(messages: list[dict[str, str]]) -> dict[str, An
             fields["emergency_contact_phone"] = validated_ph
 
     cleaned_raw = re.sub(r"[^\w\s]", " ", raw_text).strip()
-    question = _previous_assistant_question(messages).casefold()
-    asks_contact_name = (
-        "contact" in question
-        and any(word in question for word in ("name", "person", "guardian"))
-    )
+    has_awaiting_marker, awaiting_field = _parse_awaiting_field(system_msg)
+    if has_awaiting_marker:
+        asks_contact_name = awaiting_field == "emergency_contact_name"
+        asks_medical = awaiting_field == "medical_conditions"
+        asks_special = awaiting_field == "special_needs"
+    else:
+        question = _previous_assistant_question(messages).casefold()
+        asks_contact_name = (
+            "contact" in question
+            and any(word in question for word in ("name", "person", "guardian"))
+        )
+        asks_medical = "medical condition" in question or "health condition" in question
+        asks_special = "special need" in question or "support need" in question
     name_patterns = [
         r"(?:contact\s+(?:(?:name\s+)?is\s+)?|emergency\s+contact\s+)([a-zA-Z]+(?:\s+[a-zA-Z]+)*)",
     ]
@@ -1013,8 +1067,6 @@ def _extract_additional_fallback(messages: list[dict[str, str]]) -> dict[str, An
                 fields["emergency_contact_name"] = " ".join(parts)
                 break
 
-    asks_medical = "medical condition" in question or "health condition" in question
-    asks_special = "special need" in question or "support need" in question
     words = re.findall(r"[a-zA-Z]+", text)
     explicit_medical = bool(re.search(r"(?i)\bmedical\s+conditions?\b", raw_text))
     explicit_special = bool(re.search(r"(?i)\bspecial\s+needs?\b", raw_text))
@@ -1515,6 +1567,21 @@ def _next_topic(current: str) -> str | None:
     return None
 
 
+_COMMAND_MESSAGES = frozenset({
+    "__new_child__",
+    "__edit_details__",
+    "__continue_to_schools__",
+    "__application_submitted__",
+    "__apply_more_schools__",
+})
+
+
+def _is_chatbot_command_message(message: str) -> bool:
+    if not message or not message.strip():
+        return True
+    return message in _COMMAND_MESSAGES or message.startswith("__select_schools__:")
+
+
 # ---------------------------------------------------------------------------
 # ChatbotService
 # ---------------------------------------------------------------------------
@@ -1591,15 +1658,21 @@ class ChatbotService:
                 "special_needs": c.special_needs,
             })
 
+        initial_app_data = {
+            "_parent_context": parent_context,
+            "_children": children_data,
+        }
+        _set_awaiting_field(
+            initial_app_data,
+            _next_missing_field_for_topic("student_details", initial_app_data),
+        )
+
         session = ChatbotSession(
             parent_id=parent_id,
             current_topic="welcome",
             status="active",
             conversation_history=[],
-            application_data={
-                "_parent_context": parent_context,
-                "_children": children_data,
-            },
+            application_data=initial_app_data,
         )
         self.db.add(session)
         await trace_persistence(self.db, "chatbot_session_flush")
@@ -1690,6 +1763,8 @@ class ChatbotService:
                     include_preface=(current_topic != session.current_topic),
                 )
                 history.append({"role": "assistant", "content": transition})
+
+        _set_awaiting_field(app_data, _next_missing_field_for_topic(current_topic, app_data))
 
         session.conversation_history = history
         session.application_data = app_data
@@ -1993,7 +2068,7 @@ class ChatbotService:
         message: str,
         mode: str,
         *,
-        allow_bare_name: bool = True,
+        allow_bare_name: bool | None = None,
         failed_providers: dict[str, str] | None = None,
     ) -> dict | None:
         """AGENT_MODE hook. Returns a response, or None to run the legacy turn.
@@ -2020,6 +2095,18 @@ class ChatbotService:
             cached_submitted = set(str(x) for x in (app_data.get("_already_submitted_school_ids") or []))
 
             ctx: AgentContext
+            if allow_bare_name is None:
+                has_prior_assistant = any(
+                    entry.get("role") == "assistant" for entry in history
+                )
+                allow_bare_name = (
+                    _resolve_awaiting_field(
+                        session.current_topic,
+                        session.application_data,
+                        has_prior_assistant_turn=has_prior_assistant,
+                    )
+                    == "student_full_name"
+                )
 
             async def _after_agent_commit(reply_text: str) -> None:
                 nonlocal committed_response
@@ -2078,13 +2165,29 @@ class ChatbotService:
             )
             return None
 
+        agent_failures = [
+            {"provider": p, "category": c}
+            for p, c in ctx.failed_providers.items()
+        ]
+        agent_provider = (
+            "google"
+            if ("openai" in ctx.failed_providers and settings.GOOGLE_API_KEY)
+            else _provider_name()
+        )
         record_chatbot_execution(
-            final_provider=_provider_name(),
+            final_provider=agent_provider,
             execution_status="success",
-            provider_failures=[],
-            fallback_depth=0,
+            provider_failures=agent_failures,
+            fallback_depth=len(agent_failures),
         )
         if result.limit_hit:
+            if "_awaiting_field" not in app_data:
+                _set_awaiting_field(
+                    app_data,
+                    _next_missing_field_for_topic(session.current_topic, app_data),
+                    topic=session.current_topic,
+                )
+                session.application_data = app_data
             history.append({"role": "assistant", "content": result.reply})
             session.conversation_history = history
             session.updated_at = datetime.now(timezone.utc)
@@ -2192,6 +2295,21 @@ class ChatbotService:
                         app_data[key] = value
                 app_data["_draft_confirmed"] = True
 
+        if len(rejected_attempts) == 1:
+            only_rejected = next(iter(rejected_attempts))
+            if only_rejected not in newly_rejected_corrections:
+                _set_awaiting_field(app_data, only_rejected)
+            else:
+                _set_awaiting_field(
+                    app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                )
+        elif rejected_attempts or age_message:
+            _set_awaiting_field(app_data, None, topic=session.current_topic)
+        else:
+            _set_awaiting_field(
+                app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+            )
+
         history.append({"role": "assistant", "content": reply})
         session.application_data = app_data
         session.conversation_history = history
@@ -2204,6 +2322,29 @@ class ChatbotService:
 
     async def _process_response(self, session_id: UUID, parent_id: UUID, message: str) -> dict:
         session = await self._get_session(session_id, parent_id)
+        before_fields = dict(_app_fields(session.application_data or {}))
+        before_topic = session.current_topic
+        result = await self._process_response_for_session(session, parent_id, message)
+        after_fields = (
+            result["application_data"]
+            if isinstance(result, dict) and isinstance(result.get("application_data"), dict)
+            else _app_fields(session.application_data or {})
+        )
+        after_topic = (
+            result["current_topic"]
+            if isinstance(result, dict) and isinstance(result.get("current_topic"), str)
+            else session.current_topic
+        )
+        record_turn_progress(
+            fields_changed=any(after_fields.get(f) != before_fields.get(f) for f in ALL_FIELDS),
+            topic_changed=after_topic != before_topic,
+            is_command=_is_chatbot_command_message(message),
+        )
+        return result
+
+    async def _process_response_for_session(
+        self, session: ChatbotSession, parent_id: UUID, message: str
+    ) -> dict:
 
         history = list(session.conversation_history or [])
         previous_assistant_question = next(
@@ -2214,7 +2355,15 @@ class ChatbotService:
             ),
             "",
         )
-        allow_bare_student_name = _asked_for_student_name(previous_assistant_question)
+        has_prior_assistant_turn = any(
+            entry.get("role") == "assistant" for entry in history
+        )
+        awaiting_field = _resolve_awaiting_field(
+            session.current_topic,
+            session.application_data,
+            has_prior_assistant_turn=has_prior_assistant_turn,
+        )
+        allow_bare_student_name = awaiting_field == "student_full_name"
         msg_count = sum(1 for h in history if h["role"] == "user")
         if msg_count >= settings.CHATBOT_MAX_MESSAGES_PER_SESSION:
             raise AppError(429, "Session message limit reached. Please review your application or switch to the form.")
@@ -2229,6 +2378,7 @@ class ChatbotService:
         if message == "__new_child__":
             app_data = dict(session.application_data or {})
             app_data["_skip_child_match"] = True
+            _set_awaiting_field(app_data, "student_full_name")
             session.application_data = app_data
             session.current_topic = "student_details"
             history.append({"role": "assistant", "content": "No problem! Let's start fresh. Please tell me your child's full name."})
@@ -2239,6 +2389,7 @@ class ChatbotService:
 
         if message == "__edit_details__":
             app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None)
             fields = _app_fields(app_data)
             field_list = []
             for f in ALL_FIELDS:
@@ -2250,6 +2401,7 @@ class ChatbotService:
                     field_list.append(f"• {label}: (not provided)")
             session.status = "active"
             session.current_topic = "review"
+            session.application_data = app_data
             history.append({
                 "role": "assistant",
                 "content": (
@@ -2276,6 +2428,9 @@ class ChatbotService:
                     (topic for topic, topic_fields in TOPIC_FIELDS.items() if first_missing in topic_fields),
                     session.current_topic,
                 )
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(app_data, first_missing)
+                session.application_data = app_data
                 history.append({
                     "role": "assistant",
                     "content": f"I still need {first_missing.replace('_', ' ')} before we can continue. Please provide it first.",
@@ -2286,6 +2441,7 @@ class ChatbotService:
                 return self._session_to_response(session)
             session.current_topic = "schools"
             app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None)
             app_data["_selected_school_ids"] = []
             already_submitted_ids = await self._get_already_submitted_school_ids(session)
             app_data["_already_submitted_school_ids"] = already_submitted_ids
@@ -2308,6 +2464,11 @@ class ChatbotService:
         if message.startswith("__select_schools__:"):
             missing_required, _ = _get_missing_fields(_app_fields(session.application_data or {}))
             if missing_required:
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(
+                    app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                )
+                session.application_data = app_data
                 history.append({
                     "role": "assistant",
                     "content": "Please complete the required student details before selecting schools.",
@@ -2318,6 +2479,9 @@ class ChatbotService:
             school_ids_str = message.split(":", 1)[1]
             raw_school_ids = [sid.strip() for sid in school_ids_str.split(",") if sid.strip()]
             if not raw_school_ids:
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(app_data, None, topic=session.current_topic)
+                session.application_data = app_data
                 history.append({"role": "assistant", "content": "Please select at least one school to continue."})
                 session.conversation_history = history
                 await trace_persistence(self.db, "chatbot_session_flush")
@@ -2335,6 +2499,9 @@ class ChatbotService:
                     seen_uuids.add(parsed_id)
                     parsed_school_ids.append(parsed_id)
             if invalid_ids:
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(app_data, None, topic=session.current_topic)
+                session.application_data = app_data
                 history.append({
                     "role": "assistant",
                     "content": "One or more selected school IDs are invalid. Please choose schools from the active list.",
@@ -2355,6 +2522,9 @@ class ChatbotService:
             )
             schools_by_id = {s.id: s for s in active_schools}
             if len(schools_by_id) != len(parsed_school_ids):
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(app_data, None, topic=session.current_topic)
+                session.application_data = app_data
                 history.append({
                     "role": "assistant",
                     "content": "Some selected schools are unavailable or inactive. Please choose only active schools.",
@@ -2365,6 +2535,7 @@ class ChatbotService:
 
             school_ids = [str(uid) for uid in parsed_school_ids]
             app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None)
             app_data["_selected_school_ids"] = school_ids
             session.application_data = app_data
             prev_topic = session.current_topic
@@ -2397,6 +2568,11 @@ class ChatbotService:
             selected_school_ids = (session.application_data or {}).get("_selected_school_ids") or []
             missing_required, _ = _get_missing_fields(_app_fields(session.application_data or {}))
             if missing_required or not selected_school_ids:
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(
+                    app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                )
+                session.application_data = app_data
                 history.append({
                     "role": "assistant",
                     "content": "I can’t mark this chat as submitted until the required details and school selection are complete.",
@@ -2405,6 +2581,9 @@ class ChatbotService:
                 await trace_persistence(self.db, "chatbot_session_flush")
                 return self._session_to_response(session)
             if not await self._has_verified_submitted_application(session, selected_school_ids):
+                app_data = dict(session.application_data or {})
+                _set_awaiting_field(app_data, None, topic=session.current_topic)
+                session.application_data = app_data
                 history.append({
                     "role": "assistant",
                     "content": "I couldn’t verify a submitted application with required documents for the selected schools yet. Please submit your application first.",
@@ -2412,6 +2591,9 @@ class ChatbotService:
                 session.conversation_history = history
                 await trace_persistence(self.db, "chatbot_session_flush")
                 return self._session_to_response(session)
+            app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None)
+            session.application_data = app_data
             session.status = "submitted"
             history.append({
                 "role": "assistant",
@@ -2430,6 +2612,7 @@ class ChatbotService:
             session.status = "active"
             session.current_topic = "schools"
             app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None)
             app_data["_selected_school_ids"] = []
             already_submitted_ids = await self._get_already_submitted_school_ids(session)
             app_data["_already_submitted_school_ids"] = already_submitted_ids
@@ -2453,6 +2636,7 @@ class ChatbotService:
         if session.current_topic == "schools":
             history.append({"role": "user", "content": message})
             app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None)
             applied_filters = _normalize_school_filters(app_data.get("_school_filters"))
             action = self._parse_school_filter_action(message)
 
@@ -2483,6 +2667,9 @@ class ChatbotService:
         history.append({"role": "user", "content": message})
 
         if re.search(r"(?i)^\s*same as before[.!?\s]*$", message):
+            app_data = dict(session.application_data or {})
+            _set_awaiting_field(app_data, None, topic=session.current_topic)
+            session.application_data = app_data
             history.append({
                 "role": "assistant",
                 "content": "What should be the same as before? Please tell me which detail you mean.",
@@ -2519,6 +2706,13 @@ class ChatbotService:
                             if target_field in topic_fields:
                                 session.current_topic = topic
                                 break
+                        _set_awaiting_field(app_data, target_field)
+                    elif session.current_topic not in TOPIC_FIELDS:
+                        _set_awaiting_field(app_data, None)
+                    else:
+                        _set_awaiting_field(
+                            app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                        )
 
                     history.append({
                         "role": "assistant",
@@ -2536,6 +2730,11 @@ class ChatbotService:
                     return self._session_to_response(session)
                 else:
                     label = target_field.replace("_", " ").title()
+                    if "_awaiting_field" not in app_data:
+                        _set_awaiting_field(
+                            app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                        )
+                        session.application_data = app_data
                     history.append({
                         "role": "assistant",
                         "content": f"{label} is not currently set, so there's nothing to remove.",
@@ -2574,10 +2773,14 @@ class ChatbotService:
             required_here = [f for f in TOPIC_FIELDS[session.current_topic] if f in REQUIRED_FIELDS]
             missing_required = [f for f in required_here if not validated_fields.get(f)]
             if not missing_required:
-                target_opt = _targeted_optional_field_from_question(
-                    previous_assistant_question,
-                    session.current_topic,
-                    answered_fields=validated_fields,
+                target_opt = (
+                    awaiting_field
+                    if (
+                        awaiting_field in OPTIONAL_FIELDS
+                        and awaiting_field in TOPIC_FIELDS[session.current_topic]
+                        and not validated_fields.get(awaiting_field)
+                    )
+                    else None
                 )
                 if not target_opt:
                     target_opt = next(
@@ -2588,6 +2791,7 @@ class ChatbotService:
                         None,
                     )
                 if target_opt:
+                    _set_awaiting_field(app_data, target_opt)
                     detail_prompt = _narrow_missing_field_prompt(target_opt, previous_assistant_question)
                     history.append({"role": "assistant", "content": detail_prompt})
                     session.application_data = app_data
@@ -2604,6 +2808,7 @@ class ChatbotService:
                 None,
             )
             if first_missing:
+                _set_awaiting_field(app_data, first_missing)
                 reask = _build_dynamic_transition(
                     session.current_topic, validated_fields, include_preface=False
                 )
@@ -2625,10 +2830,14 @@ class ChatbotService:
             missing_required = [f for f in required_here if not validated_fields.get(f)]
 
             if not missing_required:
-                target_opt = _targeted_optional_field_from_question(
-                    previous_assistant_question,
-                    session.current_topic,
-                    answered_fields=validated_fields,
+                target_opt = (
+                    awaiting_field
+                    if (
+                        awaiting_field in OPTIONAL_FIELDS
+                        and awaiting_field in TOPIC_FIELDS[session.current_topic]
+                        and not validated_fields.get(awaiting_field)
+                    )
+                    else None
                 )
                 explicit_multi_skip = (
                     msg_lower_stripped in {"skip all", "skip optional", "skip optionals"}
@@ -2653,10 +2862,14 @@ class ChatbotService:
                     if not validated_after.get(f)
                 ]
                 if not remaining_in_topic:
+                    ack = _format_saved_acknowledgement(validated_fields, validated_after)
                     nxt = _next_topic(session.current_topic)
                     if nxt:
                         trace_state_transition(session.current_topic, nxt)
                         session.current_topic = nxt
+                    _set_awaiting_field(
+                        app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                    )
                     if session.current_topic == "review":
                         missing_m, _ = _get_missing_fields(validated_after)
                         if not missing_m:
@@ -2668,15 +2881,15 @@ class ChatbotService:
                                 summary_lines.append(f"  {label}{opt}: {val}")
                             history.append({
                                 "role": "assistant",
-                                "content": "All details collected! Here's a summary:\n" + "\n".join(summary_lines) + "\n\nPlease review and click 'Select Schools' to continue.",
+                                "content": f"{ack}All details collected! Here's a summary:\n" + "\n".join(summary_lines) + "\n\nPlease review and click 'Select Schools' to continue.",
                             })
                         else:
-                            history.append({"role": "assistant", "content": "No problem! Let's move on."})
+                            history.append({"role": "assistant", "content": f"{ack}No problem! Let's move on."})
                     else:
                         transition = _build_dynamic_transition(
                             session.current_topic, validated_after, include_preface=True
                         )
-                        history.append({"role": "assistant", "content": transition})
+                        history.append({"role": "assistant", "content": f"{ack}{transition}"})
                     session.application_data = app_data
                     session.conversation_history = history
                     session.updated_at = datetime.now(timezone.utc)
@@ -2684,6 +2897,9 @@ class ChatbotService:
                     return self._session_to_response(session)
 
                 if updated_optional or remaining_in_topic:
+                    _set_awaiting_field(
+                        app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                    )
                     next_prompt = _build_dynamic_transition(session.current_topic, validated_after)
                     if updated_optional and target_opt:
                         label = target_opt.replace("_", " ").title()
@@ -2906,6 +3122,7 @@ class ChatbotService:
                         '• "update emergency phone to 9876543210"'
                     ),
                 })
+            _set_awaiting_field(app_data, None)
             session.conversation_history = history
             session.application_data = app_data
             session.updated_at = datetime.now(timezone.utc)
@@ -3093,14 +3310,8 @@ class ChatbotService:
             required_completion_cache[completion_key] = required_complete
             if not required_complete:
                 next_question = _build_dynamic_transition(session.current_topic, app_data)
-                updated_labels = [
-                    f"{field.replace('_', ' ').title()}: {app_data[field]}"
-                    for field in ALL_FIELDS
-                    if fields_before_turn.get(field) != app_data.get(field) and app_data.get(field)
-                ]
-                acknowledgement = (
-                    f"Thanks, I’ve noted {', '.join(updated_labels)}. "
-                    if updated_labels else ""
+                acknowledgement = _format_saved_acknowledgement(
+                    fields_before_turn, _app_fields(app_data)
                 )
                 if not acknowledgement and confirmed_kept:
                     kept_summary = ", ".join(
@@ -3121,9 +3332,11 @@ class ChatbotService:
 
         current_topic = session.current_topic
 
-        # Handle legacy "documents" topic from old sessions
+        # Handle legacy "documents" topic from old sessions and welcome fallback
         if current_topic == "documents":
             current_topic = "review"
+        elif current_topic == "welcome":
+            current_topic = "student_details"
 
         topic_advanced = False
 
@@ -3149,14 +3362,9 @@ class ChatbotService:
                     ]
                     if optional_for_topic:
                         next_opt_q = _build_dynamic_transition(current_topic, validated_now)
-                        updated_labels = [
-                            f"{field.replace('_', ' ').title()}: {validated_now[field]}"
-                            for field in ALL_FIELDS
-                            if fields_before_turn.get(field) != validated_now.get(field) and validated_now.get(field)
-                        ]
                         ack = (
-                            f"Thanks, I’ve noted {', '.join(updated_labels)}. "
-                            if updated_labels and not topic_advanced else ""
+                            _format_saved_acknowledgement(fields_before_turn, validated_now)
+                            if not topic_advanced else ""
                         )
                         if not ack and confirmed_kept and not topic_advanced:
                             kept_summary = ", ".join(
@@ -3179,28 +3387,34 @@ class ChatbotService:
                 break
 
         if topic_advanced:
+            validated_final = _app_fields(app_data)
+            ack = _format_saved_acknowledgement(fields_before_turn, validated_final)
+            if not ack and confirmed_kept:
+                kept_summary = ", ".join(
+                    f"{f.replace('_', ' ').lower()} ({val})" for f, val in confirmed_kept
+                )
+                ack = f"Got it, I've kept the saved {kept_summary}. "
             if current_topic == "review":
-                fields = _app_fields(app_data)
-                missing_m, _ = _get_missing_fields(fields)
+                missing_m, _ = _get_missing_fields(validated_final)
                 if not missing_m:
                     summary_lines = []
                     for f in ALL_FIELDS:
                         label = f.replace("_", " ").title()
-                        val = fields.get(f)
+                        val = validated_final.get(f)
                         opt = " (Optional)" if f in OPTIONAL_FIELDS else ""
                         summary_lines.append(f"  - {label}{opt}: {val or '—'}")
                     summary = "\n".join(summary_lines)
                     review_msg = TOPIC_TRANSITIONS.get("review", "Please review your details.")
                     history[-1] = {
                         "role": "assistant",
-                        "content": f"{review_msg}\n\n{summary}",
+                        "content": f"{ack}{review_msg}\n\n{summary}",
                     }
                 else:
                     current_topic = session.current_topic
                     topic_advanced = False
             else:
                 transition = _build_dynamic_transition(current_topic, app_data, include_preface=True)
-                history[-1] = {"role": "assistant", "content": transition}
+                history[-1] = {"role": "assistant", "content": f"{ack}{transition}"}
 
         if last_bot and history and history[-1]["role"] == "assistant" and history[-1]["content"].strip() == last_bot.strip():
             if current_topic in TOPIC_FIELDS:
@@ -3219,6 +3433,24 @@ class ChatbotService:
                         "role": "assistant",
                         "content": "Great, I have everything I need for this section! Let me move on.",
                     }
+
+        if rejected_fields:
+            if (
+                all_rejected_had_saved_value
+                and current_topic in TOPIC_FIELDS
+                and _next_missing_field_for_topic(current_topic, app_data)
+            ):
+                _set_awaiting_field(
+                    app_data, _next_missing_field_for_topic(current_topic, app_data)
+                )
+            elif len(rejected_fields) == 1 and next(iter(rejected_fields)) not in newly_rejected_corrections:
+                _set_awaiting_field(app_data, next(iter(rejected_fields)))
+            else:
+                _set_awaiting_field(app_data, None, topic=current_topic)
+        elif age_grade_warned:
+            _set_awaiting_field(app_data, None, topic=current_topic)
+        else:
+            _set_awaiting_field(app_data, _next_missing_field_for_topic(current_topic, app_data))
 
         session.conversation_history = history
         session.application_data = app_data
@@ -3382,6 +3614,7 @@ class ChatbotService:
         if session.status == "abandoned":
             session.status = "active"
         app_data = dict(session.application_data or {})
+        app_data_changed = False
         if "_children" not in app_data or "_parent_context" not in app_data:
             profile, children = await self._load_parent_context(parent_id)
             if profile and "_parent_context" not in app_data:
@@ -3391,6 +3624,7 @@ class ChatbotService:
                     "city": profile.city,
                     "state": profile.state,
                 }
+                app_data_changed = True
             if "_children" not in app_data:
                 app_data["_children"] = [
                     {
@@ -3406,6 +3640,21 @@ class ChatbotService:
                     }
                     for c in children
                 ]
+                app_data_changed = True
+        if "_awaiting_field" not in app_data:
+            target_topic = (
+                "student_details"
+                if session.current_topic == "welcome"
+                else session.current_topic
+            )
+            derived = _next_missing_field_for_topic(target_topic, app_data)
+            if derived is not None:
+                _set_awaiting_field(app_data, derived)
+                app_data_changed = True
+            elif session.current_topic not in TOPIC_FIELDS and session.current_topic != "welcome":
+                _set_awaiting_field(app_data, None)
+                app_data_changed = True
+        if app_data_changed:
             session.application_data = app_data
             await trace_persistence(self.db, "chatbot_session_flush")
         resp = self._session_to_response(session)

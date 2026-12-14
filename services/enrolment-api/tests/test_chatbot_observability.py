@@ -1623,4 +1623,224 @@ def test_fallback_tags_reflect_final_provider_and_survive_filter(monkeypatch):
     ]
 
 
+def test_root_metadata_model_uses_answering_provider_or_none(monkeypatch):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from app.services import chatbot_observability
+
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("AGENT_MODE", "off")
+    monkeypatch.setattr(
+        chatbot_observability,
+        "get_settings",
+        lambda: SimpleNamespace(
+            LANGSMITH_TRACING=True,
+            LANGSMITH_API_KEY="synthetic-langsmith-key",
+            LANGSMITH_PROJECT="VedaAcademy-Parent-Chatbot",
+            LLM_MODEL="gpt-4o-mini",
+            LLM_FALLBACK_MODEL="gemini-2.5-flash",
+            OPENAI_API_KEY="synthetic-openai-key",
+            GOOGLE_API_KEY="synthetic-google-key",
+            AGENT_MODE="off",
+        ),
+    )
+
+    snapshot_msg = AIMessage(
+        content="What is your child's date of birth?",
+        response_metadata={"model_name": "gpt-4o-mini-2024-07-18"},
+    )
+    fake_openai = GenericFakeChatModel(messages=iter([snapshot_msg]))
+
+    async def op_openai():
+        fake_openai.invoke([HumanMessage(content="Example Student")])
+        chatbot_observability.record_chatbot_execution(
+            final_provider="openai",
+            execution_status="success",
+            provider_failures=[],
+            fallback_depth=0,
+        )
+        return {"current_topic": "student_details"}
+
+    async def op_google():
+        chatbot_observability.record_chatbot_execution(
+            final_provider="google",
+            execution_status="success",
+            provider_failures=[{"provider": "openai", "category": "timeout"}],
+            fallback_depth=1,
+        )
+        return {"current_topic": "student_details"}
+
+    async def op_fallback():
+        chatbot_observability.record_chatbot_execution(
+            final_provider="fallback",
+            execution_status="success",
+            provider_failures=[
+                {"provider": "openai", "category": "timeout"},
+                {"provider": "google", "category": "network"},
+            ],
+            fallback_depth=2,
+            fallback_reason="all_ai_providers_failed",
+        )
+        return {"current_topic": "student_details"}
+
+    async def op_deterministic():
+        return {"session_id": "s1", "current_topic": "welcome"}
+
+    asyncio.run(chatbot_observability.trace_parent_chatbot_operation("chatbot.respond", op_openai))
+    asyncio.run(chatbot_observability.trace_parent_chatbot_operation("chatbot.respond", op_google))
+    asyncio.run(chatbot_observability.trace_parent_chatbot_operation("chatbot.respond", op_fallback))
+    asyncio.run(chatbot_observability.trace_parent_chatbot_operation("chatbot.start", op_deterministic))
+    client = chatbot_observability._langsmith_client()
+    if client is not None:
+        client.flush()
+
+    completed_roots = [
+        r for r in captured_runs
+        if r.get("name") == "parent_chatbot_request" and r.get("end_time") is not None
+    ]
+    assert [
+        ((r.get("extra") or {}).get("metadata") or {}).get("model")
+        for r in completed_roots
+    ] == ["gpt-4o-mini", "gemini-2.5-flash", "rule-based", "none"]
+
+    assert _redact_mapping({"model": "none"})["model"] == "none"
+    assert _redact_mapping({"model": "Example Student private-model"})["model"] == "unknown"
+
+
+def test_progress_tags_cover_saved_advanced_none_and_command_turns(monkeypatch):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from app.services import chatbot_observability, chatbot_service
+
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("AGENT_MODE", "off")
+    monkeypatch.setattr(
+        chatbot_service,
+        "settings",
+        SimpleNamespace(
+            OPENAI_API_KEY="synthetic-openai-key",
+            GOOGLE_API_KEY="synthetic-google-key",
+            LLM_MODEL="gpt-4o-mini",
+            LLM_FALLBACK_MODEL="gemini-2.5-flash",
+            LLM_TIMEOUT=5,
+            LLM_MAX_RETRIES=0,
+            AGENT_MODE="off",
+            CHATBOT_MAX_MESSAGES_PER_SESSION=100,
+        ),
+    )
+
+    class _FakeSession:
+        def __init__(self, topic: str = "student_details", app_data: dict | None = None):
+            self.id = uuid4()
+            self.parent_id = uuid4()
+            self.child_id = None
+            self.status = "active"
+            self.current_topic = topic
+            self.application_data = dict(app_data or {})
+            self.conversation_history = []
+            self.created_at = datetime.now(timezone.utc)
+            self.updated_at = datetime.now(timezone.utc)
+
+    class _FakeDB:
+        def __init__(self, session):
+            self.session = session
+
+        async def scalar(self, _stmt):
+            return self.session
+
+        async def flush(self):
+            return None
+
+    async def fake_call_langchain(messages, provider=None):
+        user_msg = messages[-1]["content"]
+        if "Canary Student" in user_msg:
+            return {
+                "message": "What is your child's date of birth?",
+                "extracted_fields": {"student_full_name": "Canary Student"},
+                "topic_complete": False,
+            }
+        return {
+            "message": "Could you share your child's full name?",
+            "extracted_fields": {},
+            "topic_complete": False,
+        }
+
+    monkeypatch.setattr(chatbot_service, "_call_langchain", fake_call_langchain)
+
+    # 1. saved: field changed
+    s_saved = _FakeSession()
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(s_saved)).process_response(
+            s_saved.id, s_saved.parent_id, "My child is Canary Student"
+        )
+    )
+    # 2. advanced: topic changed without changing any field
+    s_adv = _FakeSession(
+        topic="student_details",
+        app_data={
+            "student_full_name": "Canary Student",
+            "date_of_birth": "2016-05-14",
+            "gender": "Female",
+            "nationality": "Indian",
+        },
+    )
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(s_adv)).process_response(
+            s_adv.id, s_adv.parent_id, "skip"
+        )
+    )
+    # 3. none: stalled non-command turn
+    s_none = _FakeSession()
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(s_none)).process_response(
+            s_none.id, s_none.parent_id, "Hello"
+        )
+    )
+    # 4. command turn with no field/topic change -> no progress:* tag
+    s_cmd = _FakeSession()
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(s_cmd)).process_response(
+            s_cmd.id, s_cmd.parent_id, "__application_submitted__"
+        )
+    )
+    s_empty = _FakeSession()
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(s_empty)).process_response(
+            s_empty.id, s_empty.parent_id, ""
+        )
+    )
+
+    client = chatbot_observability._langsmith_client()
+    if client is not None:
+        client.flush()
+
+    completed_roots = [
+        r for r in captured_runs
+        if r.get("name") == "parent_chatbot_request" and r.get("end_time") is not None
+    ]
+    assert len(completed_roots) == 5
+    assert "progress:saved" in (completed_roots[0].get("tags") or [])
+    assert "progress:advanced" in (completed_roots[1].get("tags") or [])
+    assert "progress:none" in (completed_roots[2].get("tags") or [])
+    assert not any(t.startswith("progress:") for t in (completed_roots[3].get("tags") or []))
+    assert not any(t.startswith("progress:") for t in (completed_roots[4].get("tags") or []))
+
+    filtered = _privacy_filter_run_operations([{
+        "id": "r-progress",
+        "name": "parent_chatbot_request",
+        "run_type": "chain",
+        "tags": ["progress:saved", "progress:advanced", "progress:none", "progress:bogus"],
+    }])
+    assert filtered[0]["tags"] == ["progress:saved", "progress:advanced", "progress:none"]
+
+
+
 

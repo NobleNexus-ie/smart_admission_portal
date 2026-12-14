@@ -603,6 +603,7 @@ def test_ambiguous_optional_question_no_does_not_skip_all_optionals(monkeypatch)
         "application_data": {
             "emergency_contact_name": "Meera Test",
             "emergency_contact_phone": "+919876543210",
+            "_awaiting_field": None,
         },
         "conversation_history": [{
             "role": "assistant",

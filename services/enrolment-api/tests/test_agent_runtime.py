@@ -357,7 +357,7 @@ def test_agent_failure_falls_back_to_legacy_with_nothing_written(monkeypatch):
     monkeypatch.setattr(chatbot_service, "_call_llm", legacy)
     s = _Session()
     resp = _respond(s, "Her name is Asha Rao")
-    assert called == [1] and s.application_data == {} and resp["application_data"] == {}
+    assert called == [1] and chatbot_service._app_fields(s.application_data) == {} and resp["application_data"] == {}
 
 
 def test_shadow_mode_never_writes_and_uses_legacy(monkeypatch):
@@ -377,7 +377,7 @@ def test_shadow_mode_never_writes_and_uses_legacy(monkeypatch):
     resp = _respond(s, "Her name is Asha Rao")
     assert called == [1] and fake.idx == 2
     assert "agent reply" not in json.dumps(s.conversation_history) and "agent reply" not in resp["message"]
-    assert s.application_data == {} and "student_full_name" not in s.application_data
+    assert chatbot_service._app_fields(s.application_data) == {} and "student_full_name" not in s.application_data
 
 
 def test_review_save_requires_parent_confirmation_message(monkeypatch):

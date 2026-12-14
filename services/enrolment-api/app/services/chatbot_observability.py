@@ -64,6 +64,7 @@ _SAFE_KEYS = frozenset({
     "env", "agent_mode", "session_id", "latency_ms",
     "shadow_tool_names", "shadow_tool_call_count", "shadow_limit_hit",
     "shadow_changed_fields", "shadow_legacy_changed_fields", "shadow_fields_match",
+    "shadow_both_empty",
     "shadow_agent_topic", "shadow_legacy_topic", "shadow_topic_match",
     "shadow_reply_produced", "shadow_agent_failed",
     "agent_fallback_to_legacy", "agent_failure_category",
@@ -114,7 +115,7 @@ _SAFE_RUN_NAMES = frozenset({
     "_prompt.wrap_model_call", "_prompt.awrap_model_call",
 })
 _SAFE_TAG_RE = re.compile(
-    r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on)|provider:(?:openai|google|rule_based|none)|turn:(?:llm|deterministic)|fallback:(?:none|used|legacy_from_agent))$"
+    r"^(?:env:[a-z0-9_-]{1,32}|agent_mode:(?:off|shadow|on)|provider:(?:openai|google|rule_based|none)|turn:(?:llm|deterministic)|fallback:(?:none|used|legacy_from_agent)|progress:(?:saved|advanced|none))$"
 )
 _ENV_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _HASHED_SESSION_RE = re.compile(r"^sha256:[0-9a-f]{16,64}$")
@@ -184,6 +185,8 @@ def _safe_value(key: str, value: Any) -> Any:
             getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash"),
             "rule-based",
         }
+        if key == "model":
+            allowed_models.add("none")
         return value if isinstance(value, str) and value in allowed_models else "unknown"
     if key == "env":
         return value if isinstance(value, str) and _ENV_RE.fullmatch(value) else "unknown"
@@ -233,6 +236,7 @@ def _safe_value(key: str, value: Any) -> Any:
     if key in {
         "success", "persistence_succeeded", "message_present",
         "shadow_limit_hit", "shadow_topic_match", "shadow_fields_match",
+        "shadow_both_empty",
         "shadow_reply_produced", "shadow_agent_failed", "agent_fallback_to_legacy",
     }:
         return bool(value)
@@ -565,7 +569,7 @@ def resolve_model_name(*, model: Any = None, settings: Any = None) -> str:
     s = settings or get_settings()
     primary = str(getattr(s, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
     fallback = str(getattr(s, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
-    allowed = {primary, fallback, "rule-based"}
+    allowed = {primary, fallback, "rule-based", "none"}
     if isinstance(model, str) and model in allowed:
         return model
     if model is not None and not isinstance(model, str):
@@ -820,7 +824,7 @@ async def trace_parent_chatbot_operation(
 
         execution_state: dict[str, Any] = {"entrypoint": entrypoint}
         tags = build_trace_tags(agent_mode=agent_mode)
-        resolved_model = resolve_model_name(model=model)
+        resolved_model = resolve_model_name(model=model) if model is not None else "none"
         metadata = build_trace_metadata(
             session_id=session_id,
             model=resolved_model,
@@ -859,9 +863,11 @@ async def trace_parent_chatbot_operation(
                     if run_tree is not None:
                         meta_update: dict[str, Any] = {
                             "latency_ms": latency_ms,
+                            "model": _resolve_answered_model(
+                                execution_state.get("final_provider"),
+                                usage_cb.last_model,
+                            ),
                         }
-                        if usage_cb.last_model:
-                            meta_update["model"] = _safe_value("model", usage_cb.last_model)
                         for obs_key in _AGENT_OBSERVABILITY_META_KEYS:
                             if obs_key in execution_state:
                                 meta_update[obs_key] = _safe_value(obs_key, execution_state[obs_key])
@@ -873,6 +879,9 @@ async def trace_parent_chatbot_operation(
                             )
                             if execution_state.get("agent_fallback_to_legacy"):
                                 extra_tags = [*extra_tags, "fallback:legacy_from_agent"]
+                            progress = execution_state.get("progress")
+                            if progress in {"saved", "advanced", "none"}:
+                                extra_tags = [*extra_tags, f"progress:{progress}"]
                             run_tree.add_tags(extra_tags)
                 except Exception:
                     pass
@@ -942,6 +951,7 @@ _AGENT_OBSERVABILITY_META_KEYS = (
     "shadow_changed_fields",
     "shadow_legacy_changed_fields",
     "shadow_fields_match",
+    "shadow_both_empty",
     "shadow_agent_topic",
     "shadow_legacy_topic",
     "shadow_topic_match",
@@ -993,7 +1003,9 @@ def finalize_agent_shadow_comparison(
     if "shadow_agent_topic" in state:
         state["shadow_topic_match"] = state["shadow_agent_topic"] == safe_legacy_topic
     if "shadow_changed_fields" in state:
-        state["shadow_fields_match"] = sorted(set(state["shadow_changed_fields"])) == safe_legacy_fields
+        shadow_fields = sorted(set(state["shadow_changed_fields"]))
+        state["shadow_fields_match"] = shadow_fields == safe_legacy_fields
+        state["shadow_both_empty"] = (not shadow_fields) and (not safe_legacy_fields)
 
 
 def record_agent_fallback(*, failure_category: str, mode: str) -> None:
@@ -1007,6 +1019,19 @@ def record_agent_fallback(*, failure_category: str, mode: str) -> None:
         state["shadow_agent_failed"] = True
     elif mode == "on":
         state["agent_fallback_to_legacy"] = True
+
+
+def record_turn_progress(*, fields_changed: bool, topic_changed: bool, is_command: bool = False) -> None:
+    """Record whether a chat turn saved fields, advanced the topic, or stalled."""
+    state = _CURRENT_REQUEST_EXECUTION.get()
+    if state is None:
+        return
+    if fields_changed:
+        state["progress"] = "saved"
+    elif topic_changed:
+        state["progress"] = "advanced"
+    elif not is_command:
+        state["progress"] = "none"
 
 
 def record_chatbot_execution(
@@ -1052,13 +1077,43 @@ def _parent_request_trace_output(output: Any, execution_state: dict[str, Any]) -
     return trace_out
 
 
-def _provider_model(provider: str) -> str:
+def _provider_model(provider: str | None) -> str:
     settings = get_settings()
     if provider == "openai":
-        return settings.LLM_MODEL
+        return str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
     if provider in {"google", "google_genai"}:
-        return settings.LLM_FALLBACK_MODEL
-    return "rule-based"
+        return str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+    if provider == "fallback":
+        return "rule-based"
+    return "none"
+
+
+def _match_configured_model(model_name: Any) -> str | None:
+    if not isinstance(model_name, str):
+        return None
+    raw = model_name.strip()
+    if not raw:
+        return None
+    settings = get_settings()
+    primary = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+    fallback = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+    if raw == primary or raw.startswith(f"{primary}-"):
+        return primary
+    normalized = raw.removeprefix("models/")
+    if normalized == fallback or normalized.startswith(f"{fallback}-"):
+        return fallback
+    if raw == "rule-based":
+        return "rule-based"
+    return None
+
+
+def _resolve_answered_model(final_provider: Any, last_model: str | None = None) -> str:
+    if final_provider in {"openai", "google", "google_genai", "fallback"}:
+        return _safe_value("model", _provider_model(final_provider))
+    if last_model:
+        matched = _match_configured_model(last_model)
+        return _safe_value("model", matched) if matched else "unknown"
+    return "none"
 
 
 def _model_output_summary(result: Any) -> dict[str, Any]:
