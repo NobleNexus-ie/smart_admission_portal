@@ -31,6 +31,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "controlled_candidates_for": ("evals.runner", "controlled_candidates_for"),
     "EvaluationResult": ("evals.evaluators", "EvaluationResult"),
     "HARD_GATE_KEYS": ("evals.evaluators", "HARD_GATE_KEYS"),
+    "INFORMATIONAL_METRIC_KEYS": ("evals.evaluators", "INFORMATIONAL_METRIC_KEYS"),
     "METRIC_APPLICABILITY": ("evals.evaluators", "METRIC_APPLICABILITY"),
     "METRIC_KEYS": ("evals.evaluators", "METRIC_KEYS"),
     "MetricResult": ("evals.evaluators", "MetricResult"),
@@ -43,6 +44,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "eval_mandatory_completion": ("evals.evaluators", "eval_mandatory_completion"),
     "eval_next_action_topic": ("evals.evaluators", "eval_next_action_topic"),
     "eval_persistence_delta": ("evals.evaluators", "eval_persistence_delta"),
+    "eval_reply_wording_expected": ("evals.evaluators", "eval_reply_wording_expected"),
     "eval_validation_decision_reason": (
         "evals.evaluators",
         "eval_validation_decision_reason",

@@ -51,6 +51,46 @@ SYSTEM_PROMPT = (
 )
 
 
+STATE_PROMPT_TEMPLATES: dict[str, str] = {
+    "header_topic": "CURRENT TOPIC: {topic}",
+    "header_missing_topic": "Missing in this topic: {missing_in_topic}",
+    "header_missing_required": "Missing required overall: {missing_required}",
+    "next_field_label": "NEXT FIELD BEING ASKED: {next_field}",
+    "next_field_rule": (
+        "Rule: A short or bare reply answers {next_field}; never assign it to a different field."
+    ),
+    "next_field_exception": (
+        "Exception: If the parent explicitly names or states a concrete value for another field "
+        "(even in another topic, e.g. grade_applying_for or previous_school_name), "
+        "call propose_fields for that field with an exact quote as evidence. "
+        "This includes grade, class, std, or pre-primary levels (Nursery, LKG, UKG, Grade 1-12). "
+        "Always call propose_fields first; never only acknowledge a stated value in prose."
+    ),
+    "no_advance_yet": (
+        "Do not call advance_topic yet; call advance_topic only when the topic complete banner is shown "
+        "(all fields in this topic, including optional ones, must be answered or declined first)."
+    ),
+    "topic_complete": (
+        "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
+    ),
+    "welcome_need_name": (
+        "Welcome: If the parent gives a child's name to apply for (e.g. 'apply for Krish'), "
+        "record it as student_full_name via propose_fields with an exact quote as evidence, "
+        "then call advance_topic to move to student_details."
+    ),
+    "welcome_has_name": (
+        "Welcome: student_full_name is recorded; call advance_topic now to move to student_details."
+    ),
+    "corrections_and_validation": (
+        "Corrections & validation: Whenever the parent states a concrete value or correction for any field "
+        "(including an already-saved field), always call propose_fields with that stated value and exact quote "
+        "as evidence even if it looks invalid so code validates it, preserves the prior value, and records the "
+        "rejection. Never infer, guess, or complete a value when the parent only gives an approximate age or "
+        "vague/relative phrase."
+    ),
+}
+
+
 def _state_prompt(ctx: AgentContext):
     @dynamic_prompt
     def _prompt(request) -> str:
@@ -59,47 +99,28 @@ def _state_prompt(ctx: AgentContext):
         parts = [
             SYSTEM_PROMPT,
             "",
-            f"CURRENT TOPIC: {snap['topic']}",
-            f"Missing in this topic: {snap['missing_in_topic']}",
-            f"Missing required overall: {snap['missing_required']}",
+            STATE_PROMPT_TEMPLATES["header_topic"].format(topic=snap["topic"]),
+            STATE_PROMPT_TEMPLATES["header_missing_topic"].format(
+                missing_in_topic=snap["missing_in_topic"]
+            ),
+            STATE_PROMPT_TEMPLATES["header_missing_required"].format(
+                missing_required=snap["missing_required"]
+            ),
         ]
         if next_field:
-            parts.append(f"NEXT FIELD BEING ASKED: {next_field}")
-            parts.append(
-                f"Rule: A short or bare reply answers {next_field}; never assign it to a different field."
-            )
-            parts.append(
-                "Exception: If the parent explicitly names or states a concrete value for another field "
-                "(even in another topic, e.g. grade_applying_for or previous_school_name), "
-                "call propose_fields for that field with an exact quote as evidence."
-            )
+            parts.append(STATE_PROMPT_TEMPLATES["next_field_label"].format(next_field=next_field))
+            parts.append(STATE_PROMPT_TEMPLATES["next_field_rule"].format(next_field=next_field))
+            parts.append(STATE_PROMPT_TEMPLATES["next_field_exception"])
             if snap["topic"] != "welcome":
-                parts.append(
-                    "Do not call advance_topic yet; call advance_topic only when the topic complete banner is shown "
-                    "(all fields in this topic, including optional ones, must be answered or declined first)."
-                )
+                parts.append(STATE_PROMPT_TEMPLATES["no_advance_yet"])
         elif snap.get("topic_complete"):
-            parts.append(
-                "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
-            )
+            parts.append(STATE_PROMPT_TEMPLATES["topic_complete"])
         if snap["topic"] == "welcome":
             if not snap["fields"].get("student_full_name"):
-                parts.append(
-                    "Welcome: If the parent gives a child's name to apply for (e.g. 'apply for Krish'), "
-                    "record it as student_full_name via propose_fields with an exact quote as evidence, "
-                    "then call advance_topic to move to student_details."
-                )
+                parts.append(STATE_PROMPT_TEMPLATES["welcome_need_name"])
             else:
-                parts.append(
-                    "Welcome: student_full_name is recorded; call advance_topic now to move to student_details."
-                )
-        parts.append(
-            "Corrections & validation: Whenever the parent states a concrete value or correction for any field "
-            "(including an already-saved field), always call propose_fields with that stated value and exact quote "
-            "as evidence even if it looks invalid so code validates it, preserves the prior value, and records the "
-            "rejection. Never infer, guess, or complete a value when the parent only gives an approximate age or "
-            "vague/relative phrase."
-        )
+                parts.append(STATE_PROMPT_TEMPLATES["welcome_has_name"])
+        parts.append(STATE_PROMPT_TEMPLATES["corrections_and_validation"])
         return "\n".join(parts)
 
     _prompt.trace_policy = TRACE_POLICY

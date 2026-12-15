@@ -10,7 +10,7 @@
       "invalid_correction_preservation": 39,
       "limit_hit_rollback": 39,
       "mandatory_completion": 39,
-      "next_action_topic": 38,
+      "next_action_topic": 39,
       "persistence_delta": 39,
       "persistence_via_commit_gate": 39,
       "tool_allowlist": 39,

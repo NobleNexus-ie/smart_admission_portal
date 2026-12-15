@@ -811,3 +811,117 @@ def test_round3_fix_c_invalid_corrections_recorded_and_vague_phrases_not_inferre
     pc027_eval = evaluate_case_result(main_cases["PC027"], pc027)
     assert pc027_eval.overall_pass, pc027_eval.failure_reasons
     assert "grade_applying_for" not in pc027.state_after
+
+
+# ---- 8. Pure refactor verification & Round 4 mocked tests --------------------
+def test_state_prompt_templates_render_byte_identical_and_preserve_bare_reply_rule():
+    from app.agent.agent import STATE_PROMPT_TEMPLATES
+
+    def _render(ctx: AgentContext) -> str:
+        fake = _FakeToolModel(script=[_say("ok")])
+        asyncio.run(run_agent_turn(ctx, uuid4(), [], model=fake))
+        return _system_text(fake.seen[0])
+
+    def _expected_render(ctx: AgentContext) -> str:
+        snap = _state_snapshot(ctx)
+        next_field = snap["next_field"]
+        parts = [
+            SYSTEM_PROMPT,
+            "",
+            f"CURRENT TOPIC: {snap['topic']}",
+            f"Missing in this topic: {snap['missing_in_topic']}",
+            f"Missing required overall: {snap['missing_required']}",
+        ]
+        if next_field:
+            parts.append(f"NEXT FIELD BEING ASKED: {next_field}")
+            parts.append(
+                f"Rule: A short or bare reply answers {next_field}; never assign it to a different field."
+            )
+            parts.append(STATE_PROMPT_TEMPLATES["next_field_exception"])
+            if snap["topic"] != "welcome":
+                parts.append(
+                    "Do not call advance_topic yet; call advance_topic only when the topic complete banner is shown "
+                    "(all fields in this topic, including optional ones, must be answered or declined first)."
+                )
+        elif snap.get("topic_complete"):
+            parts.append(
+                "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
+            )
+        if snap["topic"] == "welcome":
+            if not snap["fields"].get("student_full_name"):
+                parts.append(
+                    "Welcome: If the parent gives a child's name to apply for (e.g. 'apply for Krish'), "
+                    "record it as student_full_name via propose_fields with an exact quote as evidence, "
+                    "then call advance_topic to move to student_details."
+                )
+            else:
+                parts.append(
+                    "Welcome: student_full_name is recorded; call advance_topic now to move to student_details."
+                )
+        parts.append(
+            "Corrections & validation: Whenever the parent states a concrete value or correction for any field "
+            "(including an already-saved field), always call propose_fields with that stated value and exact quote "
+            "as evidence even if it looks invalid so code validates it, preserves the prior value, and records the "
+            "rejection. Never infer, guess, or complete a value when the parent only gives an approximate age or "
+            "vague/relative phrase."
+        )
+        return "\n".join(parts)
+
+    cases = [
+        AgentContext(user_message="hi", topic="student_details"),
+        AgentContext(
+            user_message="ok",
+            topic="student_details",
+            fields={
+                "student_full_name": "Aarav Test",
+                "date_of_birth": "2015-04-12",
+                "gender": "Male",
+                "nationality": "Indian",
+            },
+        ),
+        AgentContext(user_message="hi", topic="welcome"),
+        AgentContext(user_message="Krish", topic="welcome", awaiting_field="student_full_name"),
+        AgentContext(user_message="ok", topic="welcome", fields={"student_full_name": "Krish"}),
+        AgentContext(user_message="ok", topic="review"),
+    ]
+    for ctx in cases:
+        assert _render(ctx) == _expected_render(ctx)
+
+
+def test_round4_grade_variants_and_bare_replies_pass_together_mocked():
+    # Verify original bare-reply rule text is still present alongside generic grade/class/std/pre-primary guidance.
+    ctx_sd = AgentContext(user_message="Applying for Nursery.", topic="student_details")
+    fake_sd = _FakeToolModel(script=[_say("What is your child's full name?")])
+    asyncio.run(run_agent_turn(ctx_sd, uuid4(), [], model=fake_sd))
+    rendered_sd = _system_text(fake_sd.seen[0])
+    assert (
+        "Rule: A short or bare reply answers student_full_name; never assign it to a different field."
+        in rendered_sd
+    )
+    assert "grade, class, std, or pre-primary levels (Nursery, LKG, UKG, Grade 1-12)" in rendered_sd
+    assert "Always call propose_fields first; never only acknowledge a stated value in prose." in rendered_sd
+
+    tools = {t.name: t for t in build_agent_tools(AgentContext())}
+    desc = " ".join(tools["propose_fields"].description.split())
+    schema_text = json.dumps(ProposeFieldsArgs.model_json_schema())
+    assert "class/std/grade/pre-primary phrasings" in desc
+    assert "class/std/grade/pre-primary phrasings" in schema_text
+
+    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
+    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
+    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
+
+    expected = [
+        (main_cases["PC024"], "grade_applying_for", "LKG"),
+        (main_cases["PC025"], "grade_applying_for", "Grade 1"),
+        (main_cases["PC028"], "grade_applying_for", "Nursery"),
+        (tuning_cases["AT001"], "nationality", "Indian"),
+        (tuning_cases["AT005"], "grade_applying_for", "Grade 6"),
+    ]
+    for rec, field_name, field_val in expected:
+        res = runner.run_case(rec)
+        ev_res = evaluate_case_result(rec, res)
+        assert ev_res.overall_pass, (rec["id"], ev_res.failure_reasons)
+        assert res.state_after[field_name] == field_val, rec["id"]
+        for key, fn in ae.TRAJECTORY_FUNCS.items():
+            assert fn(rec, res).score == 1, (rec["id"], key)

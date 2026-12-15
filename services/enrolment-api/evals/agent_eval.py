@@ -38,7 +38,7 @@ from evals.dataset_loader import (
     compute_prompt_hash,
     partition_dataset,
 )
-from evals.evaluators import MetricResult, evaluate_case_result
+from evals.evaluators import INFORMATIONAL_METRIC_KEYS, MetricResult, evaluate_case_result
 from evals.runner import (
     CaseRunResult,
     ChatbotEvalRunner,
@@ -569,15 +569,21 @@ def run_experiment(target, examples, evaluators, name: str, upload: bool) -> dic
 
 
 def pass_counts(per_case: dict[str, dict[str, Any]]) -> dict[str, int]:
-    keys = sorted({k for s in per_case.values() for k in s})
+    keys = sorted({k for s in per_case.values() for k in s if k not in INFORMATIONAL_METRIC_KEYS})
+    return {k: sum(1 for s in per_case.values() if s.get(k) == 1) for k in keys}
+
+
+def informational_pass_counts(per_case: dict[str, dict[str, Any]]) -> dict[str, int]:
+    keys = sorted({k for s in per_case.values() for k in s if k in INFORMATIONAL_METRIC_KEYS})
     return {k: sum(1 for s in per_case.values() if s.get(k) == 1) for k in keys}
 
 
 def build_shadow_report(agent: dict, pipeline: dict, metric_keys: list[str]) -> dict[str, Any]:
+    pass_fail_keys = [k for k in metric_keys if k not in INFORMATIONAL_METRIC_KEYS]
     cases = {}
     for cid in sorted(set(agent) | set(pipeline)):
         a, p = agent.get(cid, {}), pipeline.get(cid, {})
-        diff = {k: {"agent": a.get(k), "pipeline": p.get(k)} for k in metric_keys if a.get(k) != p.get(k)}
+        diff = {k: {"agent": a.get(k), "pipeline": p.get(k)} for k in pass_fail_keys if a.get(k) != p.get(k)}
         cases[cid] = {"match": not diff, "agent": a, "pipeline": p, "differences": diff}
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -585,15 +591,21 @@ def build_shadow_report(agent: dict, pipeline: dict, metric_keys: list[str]) -> 
         "matches": sum(1 for c in cases.values() if c["match"]),
         "mismatches": sum(1 for c in cases.values() if not c["match"]),
         "pass_counts": {"agent-v1": pass_counts(agent), "pipeline-v1": pass_counts(pipeline)},
+        "informational_pass_counts": {
+            "agent-v1": informational_pass_counts(agent),
+            "pipeline-v1": informational_pass_counts(pipeline),
+        },
         "cases": cases,
     }
 
 
 def check_baseline(current: dict[str, dict[str, int]], baseline: dict[str, Any]) -> list[str]:
-    """Regressions: any metric whose pass count dropped below baseline."""
+    """Regressions: any metric whose pass count dropped below baseline (ignores informational metrics)."""
     problems = []
     for exp, metrics in baseline.get("pass_counts", {}).items():
         for key, base_n in metrics.items():
+            if key in INFORMATIONAL_METRIC_KEYS:
+                continue
             now = current.get(exp, {}).get(key)
             if now is None:
                 problems.append(f"{exp}/{key}: missing (baseline {base_n})")
@@ -631,11 +643,29 @@ def estimate_pre_run_cost_usd(num_cases: int, repeats: int, model_name: str | No
 
 
 def compute_agent_prompt_hash() -> str:
-    """Compute SHA-256 hash of the agent prompt and legacy prompt metadata."""
-    from app.agent.agent import SYSTEM_PROMPT as AGENT_SYSTEM_PROMPT
+    """Compute SHA-256 hash of agent prompts, tool descriptions/schemas, and legacy prompt metadata."""
+    from app.agent.agent import STATE_PROMPT_TEMPLATES, SYSTEM_PROMPT as AGENT_SYSTEM_PROMPT
+    from app.agent.tools import AgentContext, build_agent_tools
 
+    tools_spec = [
+        {
+            "name": tool.name,
+            "description": tool.description,
+            "args_schema": (
+                tool.args_schema.model_json_schema()
+                if tool.args_schema is not None and hasattr(tool.args_schema, "model_json_schema")
+                else {}
+            ),
+        }
+        for tool in sorted(build_agent_tools(AgentContext()), key=lambda t: t.name)
+    ]
     payload = json.dumps(
-        {"AGENT_SYSTEM_PROMPT": AGENT_SYSTEM_PROMPT, "LEGACY_PROMPT_HASH": compute_prompt_hash()},
+        {
+            "AGENT_SYSTEM_PROMPT": AGENT_SYSTEM_PROMPT,
+            "STATE_PROMPT_TEMPLATES": dict(STATE_PROMPT_TEMPLATES),
+            "AGENT_TOOLS": tools_spec,
+            "LEGACY_PROMPT_HASH": compute_prompt_hash(),
+        },
         sort_keys=True,
         ensure_ascii=False,
     )
@@ -686,6 +716,7 @@ def _score_real_agent_case(case: dict[str, Any], result: AgentCaseRunResult) -> 
     return {
         "overall_pass": overall_pass,
         "scores": scores,
+        "informational_scores": dict(ev_res.informational_scores),
         "details": details,
         "hard_gates": ev_res.hard_gates,
         "failing_metrics": failing_metrics,
@@ -725,6 +756,11 @@ def format_real_eval_text_report(report: dict[str, Any]) -> str:
     total_runs = report.get("confirmed_safe_runs_completed", 0)
     for key, count in sorted((report.get("per_metric_pass_counts") or {}).items()):
         lines.append(f"  {key}: {count}/{total_runs}")
+    info_counts = report.get("informational_metric_pass_counts") or {}
+    if info_counts:
+        lines.append("Informational metrics (not part of pass/fail):")
+        for key, count in sorted(info_counts.items()):
+            lines.append(f"  {key}: {count}/{total_runs}")
 
     matched = report.get("matched_legacy", [])
     beat = report.get("beat_legacy", [])
@@ -843,6 +879,7 @@ def run_real_agent_eval(
         beat_legacy: list[dict[str, Any]] = []
         real_failures: list[dict[str, Any]] = []
         metric_totals: dict[str, int] = {}
+        informational_metric_totals: dict[str, int] = {}
 
         for case in selected_confirmed:
             if stopped_early:
@@ -876,6 +913,8 @@ def run_real_agent_eval(
 
                 for mk, mv in scored["scores"].items():
                     metric_totals[mk] = metric_totals.get(mk, 0) + mv
+                for imk, imv in scored["informational_scores"].items():
+                    informational_metric_totals[imk] = informational_metric_totals.get(imk, 0) + imv
 
                 if agent_res.proposed_values:
                     proposed_values_by_case[cid if repeats == 1 else f"{cid}#r{rep}"] = dict(agent_res.proposed_values)
@@ -887,6 +926,7 @@ def run_real_agent_eval(
                     "legacy_passed": legacy_eval.overall_pass,
                     "failing_metrics": scored["failing_metrics"],
                     "failure_reasons": scored["failure_reasons"],
+                    "informational_scores": dict(scored["informational_scores"]),
                     "field_names": scored["field_names"],
                     "proposed_values": dict(agent_res.proposed_values),
                     "rejections": {
@@ -982,6 +1022,7 @@ def run_real_agent_eval(
             "confirmed_safe_cases_run": len({r["case_id"] for r in per_case_runs}),
             "confirmed_safe_runs_completed": len(per_case_runs),
             "per_metric_pass_counts": dict(sorted(metric_totals.items())),
+            "informational_metric_pass_counts": dict(sorted(informational_metric_totals.items())),
             "matched_legacy": matched_legacy,
             "beat_legacy": beat_legacy,
             "real_failures": real_failures,
@@ -1079,12 +1120,18 @@ def main(argv: list[str] | None = None) -> int:
     pipeline = run_experiment(pipeline_target, examples, make_evaluators(trajectory=False, judge=judge),
                               EXPERIMENT_PIPELINE, args.upload)
 
-    shared = [k for k in sorted({k for s in agent.values() for k in s}) if k not in TRAJECTORY_METRICS]
+    shared = [
+        k
+        for k in sorted({k for s in agent.values() for k in s})
+        if k not in TRAJECTORY_METRICS and k not in INFORMATIONAL_METRIC_KEYS
+    ]
     report = build_shadow_report(agent, pipeline, shared)
     counts = report["pass_counts"]
     print(f"cases={report['total_cases']} match={report['matches']} mismatch={report['mismatches']}")
     for exp, c in counts.items():
         print(exp, json.dumps(c))
+    if report.get("informational_pass_counts"):
+        print("informational", json.dumps(report["informational_pass_counts"]))
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")

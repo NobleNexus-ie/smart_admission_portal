@@ -179,6 +179,7 @@ class ProposeFieldsArgs(BaseModel):
         description=(
             "Field -> value stated by the parent. Use canonical format for grade_applying_for: "
             "Nursery, LKG, UKG, or 'Grade 1' to 'Grade 12'. "
+            "Map class/std/grade/pre-primary phrasings to canonical grade_applying_for immediately, even during another topic. "
             "Pass date_of_birth exactly as the parent wrote it (code parses the date; do not convert or reformat it). "
             "Pass gender and other fields as the parent said them."
         )
@@ -282,8 +283,9 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         updated application state snapshot.
         Always call this when the parent states a concrete value or correction for any
         field (even outside the current topic or if it looks invalid), with an exact
-        quote in evidence; never infer or complete vague phrases like an approximate age
-        or relative class."""
+        quote in evidence; map class/std/grade/pre-primary phrasings to grade_applying_for
+        immediately, even in another topic. never infer or complete vague phrases like
+        an approximate age or relative class."""
         try:
             ev_norm = _norm(evidence)
             msg_norm = _norm(ctx.user_message)

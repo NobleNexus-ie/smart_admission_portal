@@ -754,6 +754,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"  - {metric_key}: {metric_info['passed']}/{metric_info['total']} "
                 f"[{metric_info['applicability']}]"
             )
+        if summary.get("informational_metric_results"):
+            print("Informational metrics (not part of pass/fail):")
+            for metric_key, metric_info in summary["informational_metric_results"].items():
+                print(
+                    f"  - {metric_key}: {metric_info['passed']}/{metric_info['total']} "
+                    f"[{metric_info['applicability']}]"
+                )
         print("Hard gates:")
         for gate_key, gate_info in summary["hard_gate_results"].items():
             print(

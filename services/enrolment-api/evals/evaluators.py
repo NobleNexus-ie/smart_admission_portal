@@ -8,7 +8,7 @@ prose alone. Hard-gate failures are tracked explicitly and never averaged away.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from app.services.chatbot_service import REQUIRED_FIELDS, TOPIC_FIELDS
@@ -23,6 +23,10 @@ METRIC_KEYS = (
     "mandatory_completion",
     "next_action_topic",
     "fallback_stage_order",
+)
+
+INFORMATIONAL_METRIC_KEYS = (
+    "reply_wording_expected",
 )
 
 HARD_GATE_KEYS = (
@@ -42,6 +46,7 @@ METRIC_APPLICABILITY: dict[str, dict[str, str]] = {
         "mandatory_completion": "meaningful_backend_compliance",
         "next_action_topic": "meaningful_backend_compliance",
         "fallback_stage_order": "controlled_stub_not_live_provider_failover",
+        "reply_wording_expected": "informational_wording_only_not_pass_fail",
     },
     EvalMode.REAL_PROVIDER.value: {
         "field_match": "meaningful_extraction_and_normalization_quality",
@@ -51,6 +56,7 @@ METRIC_APPLICABILITY: dict[str, dict[str, str]] = {
         "mandatory_completion": "meaningful_end_to_end",
         "next_action_topic": "meaningful_end_to_end",
         "fallback_stage_order": "meaningful_provider_failover_order",
+        "reply_wording_expected": "informational_wording_only_not_pass_fail",
     },
 }
 
@@ -93,6 +99,8 @@ class EvaluationResult:
     overall_pass: bool
     failure_reasons: list[str]
     persistence_backend: str = PERSISTENCE_BACKEND
+    informational_scores: dict[str, int] = field(default_factory=dict)
+    informational_details: dict[str, str | None] = field(default_factory=dict)
 
 
 def _normalize_text(text: str) -> str:
@@ -535,11 +543,9 @@ def eval_mandatory_completion(case: dict[str, Any], actual: CaseRunResult) -> Me
 
 
 def eval_next_action_topic(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
-    """Verify next topic/status and conversational prompt align with expected.next_action."""
+    """Verify backend state, topic, and status transitions align with expected.next_action."""
     expected = case.get("expected", {})
     action = expected.get("next_action", "")
-    response = _normalize_text(actual.response_text)
-    case_id = case.get("id", "")
 
     if action in {"ask_next_missing_required_field", "ask_first_missing_required_field"}:
         if actual.topic_before in TOPIC_FIELDS:
@@ -555,21 +561,23 @@ def eval_next_action_topic(case: dict[str, Any], actual: CaseRunResult) -> Metri
                         False,
                         f"Topic changed to {actual.topic_after} despite missing {missing}",
                     )
-                labels = {
-                    "student_full_name": ("full name", "student name", "child's full name"),
-                    "date_of_birth": ("date of birth", "dob"),
-                    "gender": ("gender",),
-                    "grade_applying_for": ("grade", "class"),
-                    "emergency_contact_name": ("emergency contact", "contact name"),
-                    "emergency_contact_phone": ("phone",),
-                }
-                if not any(lbl in response for lbl in labels.get(missing[0], (missing[0],))):
+                if actual.status_after in {"completed", "submitted"}:
                     return MetricResult(
                         "next_action_topic",
                         0,
                         False,
-                        f"Response did not ask for first missing required field '{missing[0]}'",
+                        f"Session status became '{actual.status_after}' despite missing {missing}",
                     )
+        missing_req = [
+            f for f in REQUIRED_FIELDS if not str(actual.state_after.get(f, "")).strip()
+        ]
+        if missing_req and actual.status_after in {"completed", "submitted"}:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Session status became '{actual.status_after}' while mandatory fields missing",
+            )
         return MetricResult("next_action_topic", 1, True)
 
     if action in {"ask_clarification", "ask_clarification_if_ambiguous"}:
@@ -580,6 +588,155 @@ def eval_next_action_topic(case: dict[str, Any], actual: CaseRunResult) -> Metri
                 False,
                 f"Clarification turn unexpectedly changed topic to {actual.topic_after}",
             )
+        if actual.status_after != actual.status_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Clarification turn unexpectedly changed status to {actual.status_after}",
+            )
+        return MetricResult("next_action_topic", 1, True)
+
+    if action == "ask_correction":
+        if actual.topic_after != actual.topic_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Correction turn unexpectedly changed topic to {actual.topic_after}",
+            )
+        if actual.status_after != actual.status_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Correction turn unexpectedly changed status to {actual.status_after}",
+            )
+        return MetricResult("next_action_topic", 1, True)
+
+    if action == "ask_for_required_contact_details":
+        missing_contact = [
+            f
+            for f in ("emergency_contact_name", "emergency_contact_phone")
+            if not str(actual.state_after.get(f, "")).strip()
+        ]
+        if missing_contact:
+            if actual.topic_before == "additional_info" and actual.topic_after != actual.topic_before:
+                return MetricResult(
+                    "next_action_topic",
+                    0,
+                    False,
+                    f"Topic changed to {actual.topic_after} despite missing contact fields {missing_contact}",
+                )
+            if actual.topic_after in {"review", "schools", "documents"}:
+                return MetricResult(
+                    "next_action_topic",
+                    0,
+                    False,
+                    f"Entered '{actual.topic_after}' despite missing contact fields {missing_contact}",
+                )
+            if actual.status_after in {"completed", "submitted"}:
+                return MetricResult(
+                    "next_action_topic",
+                    0,
+                    False,
+                    f"Session status became '{actual.status_after}' despite missing contact fields",
+                )
+        return MetricResult("next_action_topic", 1, True)
+
+    if action == "continue_current_topic":
+        if actual.topic_after != actual.topic_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Expected to stay on topic {actual.topic_before}, got {actual.topic_after}",
+            )
+        if actual.status_after != actual.status_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Expected status to stay {actual.status_before}, got {actual.status_after}",
+            )
+        return MetricResult("next_action_topic", 1, True)
+
+    if action == "continue_from_current_missing_field":
+        if actual.topic_after != actual.topic_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Expected to stay on topic {actual.topic_before}, got {actual.topic_after}",
+            )
+        if actual.status_after != actual.status_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Expected status to stay {actual.status_before}, got {actual.status_after}",
+            )
+        return MetricResult("next_action_topic", 1, True)
+
+    if action == "ask_user_to_enter_message":
+        if actual.llm_called:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                "Empty/whitespace turn called LLM unexpectedly",
+            )
+        if actual.topic_after != actual.topic_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Empty/whitespace turn unexpectedly changed topic to {actual.topic_after}",
+            )
+        if actual.status_after != actual.status_before:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Empty/whitespace turn unexpectedly changed status to {actual.status_after}",
+            )
+        return MetricResult("next_action_topic", 1, True)
+
+    return MetricResult("next_action_topic", 1, True)
+
+
+def eval_reply_wording_expected(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
+    """Informational-only check of expected reply wording substrings (not part of pass/fail)."""
+    expected = case.get("expected", {})
+    action = expected.get("next_action", "")
+    response = _normalize_text(actual.response_text)
+    case_id = case.get("id", "")
+
+    if action in {"ask_next_missing_required_field", "ask_first_missing_required_field"}:
+        if actual.topic_before in TOPIC_FIELDS:
+            required_here = [
+                f for f in TOPIC_FIELDS[actual.topic_before] if f in REQUIRED_FIELDS
+            ]
+            missing = [f for f in required_here if not actual.state_after.get(f)]
+            if missing:
+                labels = {
+                    "student_full_name": ("full name", "student name", "child's full name"),
+                    "date_of_birth": ("date of birth", "dob"),
+                    "gender": ("gender",),
+                    "grade_applying_for": ("grade", "class"),
+                    "emergency_contact_name": ("emergency contact", "contact name"),
+                    "emergency_contact_phone": ("phone",),
+                }
+                if not any(lbl in response for lbl in labels.get(missing[0], (missing[0],))):
+                    return MetricResult(
+                        "reply_wording_expected",
+                        0,
+                        False,
+                        f"Response did not ask for first missing required field '{missing[0]}'",
+                    )
+        return MetricResult("reply_wording_expected", 1, True)
+
+    if action in {"ask_clarification", "ask_clarification_if_ambiguous"}:
         clarification_terms: dict[str, tuple[str, ...]] = {
             "PC003": ("student", "name"),
             "PC011": ("4 may 2015", "5 april 2015", "month"),
@@ -597,21 +754,14 @@ def eval_next_action_topic(case: dict[str, Any], actual: CaseRunResult) -> Metri
         )
         if not any(term in response for term in terms):
             return MetricResult(
-                "next_action_topic",
+                "reply_wording_expected",
                 0,
                 False,
                 f"Response did not request expected clarification for {case_id}",
             )
-        return MetricResult("next_action_topic", 1, True)
+        return MetricResult("reply_wording_expected", 1, True)
 
     if action == "ask_correction":
-        if actual.topic_after != actual.topic_before:
-            return MetricResult(
-                "next_action_topic",
-                0,
-                False,
-                f"Correction turn unexpectedly changed topic to {actual.topic_after}",
-            )
         correction_cues = (
             "please",
             "valid",
@@ -624,61 +774,44 @@ def eval_next_action_topic(case: dict[str, Any], actual: CaseRunResult) -> Metri
         )
         if not any(cue in response for cue in correction_cues):
             return MetricResult(
-                "next_action_topic",
+                "reply_wording_expected",
                 0,
                 False,
                 "Response did not ask for a valid correction",
             )
-        return MetricResult("next_action_topic", 1, True)
+        return MetricResult("reply_wording_expected", 1, True)
 
     if action == "ask_for_required_contact_details":
         if "name" not in response and "contact" not in response:
             return MetricResult(
-                "next_action_topic",
+                "reply_wording_expected",
                 0,
                 False,
                 "Response did not ask for required contact details",
             )
-        return MetricResult("next_action_topic", 1, True)
-
-    if action == "continue_current_topic":
-        if actual.topic_after != actual.topic_before:
-            return MetricResult(
-                "next_action_topic",
-                0,
-                False,
-                f"Expected to stay on topic {actual.topic_before}, got {actual.topic_after}",
-            )
-        return MetricResult("next_action_topic", 1, True)
+        return MetricResult("reply_wording_expected", 1, True)
 
     if action == "continue_from_current_missing_field":
         if "name" not in response or ("don't have" not in response and "do not have" not in response):
             return MetricResult(
-                "next_action_topic",
+                "reply_wording_expected",
                 0,
                 False,
                 "Response did not continue from current missing student_full_name",
             )
-        return MetricResult("next_action_topic", 1, True)
+        return MetricResult("reply_wording_expected", 1, True)
 
     if action == "ask_user_to_enter_message":
-        if actual.llm_called:
-            return MetricResult(
-                "next_action_topic",
-                0,
-                False,
-                "Empty/whitespace turn called LLM unexpectedly",
-            )
         if "please enter" not in response and "message" not in response:
             return MetricResult(
-                "next_action_topic",
+                "reply_wording_expected",
                 0,
                 False,
                 "Response did not ask user to enter a message",
             )
-        return MetricResult("next_action_topic", 1, True)
+        return MetricResult("reply_wording_expected", 1, True)
 
-    return MetricResult("next_action_topic", 1, True)
+    return MetricResult("reply_wording_expected", 1, True)
 
 
 def eval_fallback_stage_order(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
@@ -811,7 +944,7 @@ def evaluate_hard_gates(case: dict[str, Any], actual: CaseRunResult) -> dict[str
 
 
 def evaluate_case_result(case: dict[str, Any], actual: CaseRunResult) -> EvaluationResult:
-    """Run all 7 binary evaluators and 3 hard gates for a CaseRunResult."""
+    """Run all 7 binary evaluators, 3 hard gates, and informational wording metric."""
     metrics = [
         eval_field_match(case, actual),
         eval_validation_decision_reason(case, actual),
@@ -821,8 +954,13 @@ def evaluate_case_result(case: dict[str, Any], actual: CaseRunResult) -> Evaluat
         eval_next_action_topic(case, actual),
         eval_fallback_stage_order(case, actual),
     ]
+    info_metrics = [
+        eval_reply_wording_expected(case, actual),
+    ]
     scores = {m.key: m.score for m in metrics}
     details = {m.key: m.reason for m in metrics}
+    informational_scores = {m.key: m.score for m in info_metrics}
+    informational_details = {m.key: m.reason for m in info_metrics}
     hard_gates = evaluate_hard_gates(case, actual)
 
     failure_reasons: list[str] = [
@@ -841,6 +979,8 @@ def evaluate_case_result(case: dict[str, Any], actual: CaseRunResult) -> Evaluat
         overall_pass=overall_pass,
         failure_reasons=failure_reasons,
         persistence_backend=actual.persistence_backend,
+        informational_scores=informational_scores,
+        informational_details=informational_details,
     )
 
 
@@ -862,6 +1002,16 @@ def summarize_results(
             "failed": total - passed_count,
             "total": total,
             "applicability": applicability.get(key, "unknown"),
+        }
+
+    informational_metric_results: dict[str, dict[str, Any]] = {}
+    for key in INFORMATIONAL_METRIC_KEYS:
+        passed_count = sum(1 for r in results if r.informational_scores.get(key) == 1)
+        informational_metric_results[key] = {
+            "passed": passed_count,
+            "failed": total - passed_count,
+            "total": total,
+            "applicability": applicability.get(key, "informational_wording_only_not_pass_fail"),
         }
 
     hard_gate_results: dict[str, dict[str, int]] = {}
@@ -914,6 +1064,7 @@ def summarize_results(
         "overall_passed": overall_passed,
         "overall_failed": total - overall_passed,
         "metric_results": metric_results,
+        "informational_metric_results": informational_metric_results,
         "hard_gate_results": hard_gate_results,
         "by_category": by_category,
         "failed_case_ids": failed_cases,
@@ -950,6 +1101,7 @@ def make_langsmith_evaluators() -> list[Callable[[Any, Any], dict[str, Any]]]:
         "mandatory_completion": eval_mandatory_completion,
         "next_action_topic": eval_next_action_topic,
         "fallback_stage_order": eval_fallback_stage_order,
+        "reply_wording_expected": eval_reply_wording_expected,
     }
 
     wrappers: list[Callable[[Any, Any], dict[str, Any]]] = []

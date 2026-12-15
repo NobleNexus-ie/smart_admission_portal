@@ -48,12 +48,30 @@ def test_baseline_check_flags_regressions_only():
     assert len(ae.check_baseline({"agent-v1": {"a": 4, "b": 3}}, base)) == 1
     assert len(ae.check_baseline({"agent-v1": {"a": 5}}, base)) == 1
 
+    # Old baseline files without reply_wording_expected do not crash; informational key is ignored even if present.
+    assert ae.check_baseline(
+        {"agent-v1": {"a": 5, "b": 3, "reply_wording_expected": 0}},
+        base,
+    ) == []
+    assert ae.check_baseline(
+        {"agent-v1": {"a": 5, "b": 3}},
+        {"pass_counts": {"agent-v1": {"a": 5, "b": 3, "reply_wording_expected": 39}}},
+    ) == []
+
 
 def test_shadow_report_marks_mismatches():
-    rep = ae.build_shadow_report({"C1": {"m": 1}, "C2": {"m": 0}}, {"C1": {"m": 1}, "C2": {"m": 1}}, ["m"])
+    rep = ae.build_shadow_report(
+        {"C1": {"m": 1, "reply_wording_expected": 0}, "C2": {"m": 0, "reply_wording_expected": 1}},
+        {"C1": {"m": 1, "reply_wording_expected": 1}, "C2": {"m": 1, "reply_wording_expected": 1}},
+        ["m", "reply_wording_expected"],
+    )
     assert rep["matches"] == 1 and rep["mismatches"] == 1
+    assert "reply_wording_expected" not in rep["cases"]["C1"]["differences"]
+    assert rep["cases"]["C1"]["match"] is True
     assert rep["cases"]["C2"]["differences"]["m"] == {"agent": 0, "pipeline": 1}
     assert rep["pass_counts"]["agent-v1"] == {"m": 1}
+    assert rep["informational_pass_counts"]["agent-v1"] == {"reply_wording_expected": 1}
+    assert rep["informational_pass_counts"]["pipeline-v1"] == {"reply_wording_expected": 2}
 
 
 def test_judge_requires_confirm_live():
@@ -91,7 +109,7 @@ def test_agent_run_all_cases_mocked_matches_committed_baseline():
         assert counts["agent-v1"][key] == 39
 
 
-def _make_patched_real_model(monkeypatch, *, pass_pc046: bool = False):
+def _make_patched_real_model(monkeypatch, *, pass_pc046: bool = False, fail_pc001: bool = False):
     import uuid
     from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.messages import AIMessage, HumanMessage
@@ -115,7 +133,10 @@ def _make_patched_real_model(monkeypatch, *, pass_pc046: bool = False):
                 if "hi" in last_human.lower():
                     reply = "What is your child's full name?"
                 msg = AIMessage(content=reply, response_metadata=meta, usage_metadata=usage)
-            elif "Meera Test" in last_human or "Aarav" in last_human or "Arjun Kumar" in last_human:
+            elif (
+                not (fail_pc001 and "Arjun Kumar" in last_human)
+                and ("Meera Test" in last_human or "Aarav" in last_human or "Arjun Kumar" in last_human)
+            ):
                 name_val = "Arjun Kumar" if "Arjun Kumar" in last_human else ("Aarav Test" if "Aarav" in last_human else "Meera Test")
                 ev_str = "Arjun Kumar" if "Arjun Kumar" in last_human else last_human
                 msg = AIMessage(
@@ -190,7 +211,7 @@ def test_real_agent_eval_offline_report_buckets_budget_and_policy_pending(monkey
         "_langsmith_client",
         lambda: (_ for _ in ()).throw(AssertionError("LangSmith must not be called without --upload")),
     )
-    _make_patched_real_model(monkeypatch, pass_pc046=False)
+    _make_patched_real_model(monkeypatch, pass_pc046=False, fail_pc001=True)
 
     report_path = tmp_path / "real_report.json"
     text_path = tmp_path / "real_report.txt"
@@ -201,18 +222,23 @@ def test_real_agent_eval_offline_report_buckets_budget_and_policy_pending(monkey
         "--report", str(report_path),
         "--text-report", str(text_path),
     ])
-    assert rc == 1  # PC046 intentionally fails with pass_pc046=False
+    assert rc == 1  # PC001 intentionally fails to extract when fail_pc001=True
     data = json.loads(report_path.read_text(encoding="utf-8"))
     txt = text_path.read_text(encoding="utf-8")
 
     assert data["agent_model_mode"] == "real"
     assert data["uploaded_to_langsmith"] is False
     assert data["confirmed_safe_cases_run"] == 3
-    assert [c["case_id"] for c in data["matched_legacy"]] == ["PC001", "AT009"]
+    # PC046 passes overall despite alternate reply wording; reply_wording_expected=0 is informational only.
+    assert [c["case_id"] for c in data["matched_legacy"]] == ["PC046", "AT009"]
     assert data["beat_legacy"] == []
-    assert [c["case_id"] for c in data["real_failures"]] == ["PC046"]
+    assert [c["case_id"] for c in data["real_failures"]] == ["PC001"]
     assert data["real_failures"][0]["legacy_passed"] is True
-    assert data["proposed_values"]["PC001"] == {"student_full_name": "Arjun Kumar"}
+    assert data["informational_metric_pass_counts"]["reply_wording_expected"] == 1
+    pc046_run = next(r for r in data["runs"] if r["case_id"] == "PC046")
+    assert pc046_run["agent_passed"] is True
+    assert pc046_run["informational_scores"]["reply_wording_expected"] == 0
+    assert "Informational metrics (not part of pass/fail):" in txt
     assert data["models"]["models_used"] == ["gpt-4o-mini"]
     assert data["token_totals"]["total_tokens"] > 0
     assert data["estimated_cost_usd"] > 0
@@ -366,3 +392,48 @@ def test_real_agent_eval_local_report_records_reply_and_rejections_without_trace
         canary_reply_rejected,
     ):
         assert sensitive not in captured_text
+
+
+def test_agent_prompt_hash_covers_state_templates_and_tool_descriptions(monkeypatch):
+    from app.agent import agent as agent_mod
+    from app.agent import tools as tools_mod
+
+    tools = tools_mod.build_agent_tools(tools_mod.AgentContext())
+    assert len(tools) == 7
+
+    base_hash = ae.compute_agent_prompt_hash()
+    assert len(base_hash) == 64
+    assert base_hash == ae.compute_agent_prompt_hash()
+
+    monkeypatch.setitem(
+        agent_mod.STATE_PROMPT_TEMPLATES,
+        "next_field_exception",
+        agent_mod.STATE_PROMPT_TEMPLATES["next_field_exception"] + " Extra.",
+    )
+    assert ae.compute_agent_prompt_hash() != base_hash
+    monkeypatch.undo()
+    assert ae.compute_agent_prompt_hash() == base_hash
+
+    orig_build = tools_mod.build_agent_tools
+
+    def _patched_tools(ctx, retriever=None):
+        built = orig_build(ctx, retriever)
+        built[0].description = built[0].description + " Mutated."
+        return built
+
+    monkeypatch.setattr(tools_mod, "build_agent_tools", _patched_tools)
+    assert ae.compute_agent_prompt_hash() != base_hash
+    monkeypatch.undo()
+    assert ae.compute_agent_prompt_hash() == base_hash
+
+    orig_schema = tools_mod.ProposeFieldsArgs.model_json_schema
+
+    @classmethod  # type: ignore[misc]
+    def _mutated_schema(cls, *a, **kw):
+        s = orig_schema(*a, **kw)
+        s = json.loads(json.dumps(s))
+        s["properties"]["evidence"]["description"] += " Mutated."
+        return s
+
+    monkeypatch.setattr(tools_mod.ProposeFieldsArgs, "model_json_schema", _mutated_schema)
+    assert ae.compute_agent_prompt_hash() != base_hash

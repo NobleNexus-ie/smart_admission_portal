@@ -19,7 +19,7 @@ INFRA_FIXTURE_IDS = frozenset({"PC059", "PC060", "PC061"})
 BLOCKED_POLICY_TAG = "blocked_pending_rule_confirmation"
 
 DATASET_VERSION = "v1"
-EVALUATOR_VERSION = "1.0.0"
+EVALUATOR_VERSION = "1.1.0"
 
 TRACKED_DEPENDENCIES = (
     "fastapi",

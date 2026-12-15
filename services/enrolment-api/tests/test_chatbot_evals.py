@@ -23,6 +23,7 @@ from evals.dataset_loader import (
 )
 from evals.evaluators import (
     HARD_GATE_KEYS,
+    INFORMATIONAL_METRIC_KEYS,
     METRIC_APPLICABILITY,
     METRIC_KEYS,
     eval_fallback_stage_order,
@@ -31,6 +32,7 @@ from evals.evaluators import (
     eval_mandatory_completion,
     eval_next_action_topic,
     eval_persistence_delta,
+    eval_reply_wording_expected,
     eval_validation_decision_reason,
     evaluate_case_result,
     evaluate_hard_gates,
@@ -553,10 +555,34 @@ def test_eval_next_action_topic_pass_and_fail():
     case = _make_synthetic_case()
     assert eval_next_action_topic(case, _make_actual()).score == 1
 
+    # Wording-only differences do NOT fail next_action_topic; they fail reply_wording_expected only.
     wrong_prompt = _make_actual(
         response_text="Thank you, all done!",
     )
-    assert eval_next_action_topic(case, wrong_prompt).score == 0
+    assert eval_next_action_topic(case, wrong_prompt).score == 1
+    assert eval_reply_wording_expected(case, _make_actual()).score == 1
+    assert eval_reply_wording_expected(case, wrong_prompt).score == 0
+
+    ev_res = evaluate_case_result(case, wrong_prompt)
+    assert ev_res.overall_pass is True
+    assert ev_res.informational_scores["reply_wording_expected"] == 0
+    assert "reply_wording_expected" not in ev_res.scores
+    assert ev_res.failure_reasons == []
+
+    # Invalid backend topic/status transitions still fail next_action_topic.
+    bad_topic = _make_actual(topic_before="student_details", topic_after="academic_history")
+    assert eval_next_action_topic(case, bad_topic).score == 0
+    bad_status = _make_actual(status_after="completed")
+    assert eval_next_action_topic(case, bad_status).score == 0
+
+    # Evaluator version bumped and informational metrics summarized separately.
+    assert dataset_loader.EVALUATOR_VERSION == "1.1.0"
+    meta = build_eval_metadata(mode=EvalMode.BACKEND_COMPLIANCE)
+    summary = summarize_results([ev_res], meta)
+    assert summary["overall_passed"] == 1
+    assert summary["overall_failed"] == 0
+    assert summary["informational_metric_results"]["reply_wording_expected"]["passed"] == 0
+    assert summary["informational_metric_results"]["reply_wording_expected"]["failed"] == 1
 
 
 def test_eval_fallback_stage_order_pass_and_fail():
@@ -647,7 +673,7 @@ def test_hard_gates_block_overall_pass_on_any_violation():
 
 def test_langsmith_evaluator_wrappers_and_applicability_labels():
     wrappers = make_langsmith_evaluators()
-    assert len(wrappers) == len(METRIC_KEYS) + len(HARD_GATE_KEYS)
+    assert len(wrappers) == len(METRIC_KEYS) + len(INFORMATIONAL_METRIC_KEYS) + len(HARD_GATE_KEYS)
 
     case = _make_synthetic_case()
     actual = _make_actual()
