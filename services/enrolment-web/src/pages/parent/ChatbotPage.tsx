@@ -179,10 +179,42 @@ export function ChatbotPage() {
     }
   }
 
+  function resetChatState() {
+    if (filterTimerRef.current !== undefined) {
+      window.clearTimeout(filterTimerRef.current);
+      filterTimerRef.current = undefined;
+    }
+    schoolReqIdRef.current += 1;
+    setMessages([]);
+    setSessionId(null);
+    setCurrentTopic('welcome');
+    setCompleteness(0);
+    setAppData({});
+    setRejectedCorrections({});
+    setSessionStatus('active');
+    setChildren([]);
+    setMissingMandatory([]);
+    setSelectedSchoolIds(new Set());
+    setAlreadySubmittedSchoolIds(new Set());
+    setInput('');
+    setShowChildPicker(false);
+    setIsEditing(false);
+    setError(null);
+    setSchools([]);
+    setSchoolSearch('');
+    setSchoolFilterBoard('');
+    setSchoolFilterCity('');
+    setBirthCert(null);
+    setPhoto(null);
+    setTranscripts(null);
+    setExtraDocs({});
+    setDocError(null);
+  }
+
   async function resumeChat(id: string) {
+    resetChatState();
     setView('chat');
     setIsLoading(true);
-    setError(null);
     try {
       const res = await chatbotApi.resume(id);
       applyResponse(res);
@@ -202,9 +234,9 @@ export function ChatbotPage() {
   }
 
   async function startNewChat() {
+    resetChatState();
     setView('chat');
     setIsLoading(true);
-    setError(null);
     try {
       const res = await chatbotApi.start();
       applyResponse(res);
@@ -241,12 +273,8 @@ export function ChatbotPage() {
       setShowChildPicker(false);
     }
     setMissingMandatory(res.missing_mandatory || []);
-    if (res.selected_school_ids?.length) {
-      setSelectedSchoolIds(new Set(res.selected_school_ids));
-    }
-    if (res.already_submitted_school_ids?.length) {
-      setAlreadySubmittedSchoolIds(new Set(res.already_submitted_school_ids));
-    }
+    setSelectedSchoolIds(new Set(res.selected_school_ids || []));
+    setAlreadySubmittedSchoolIds(new Set(res.already_submitted_school_ids || []));
     if (res.school_filters !== undefined || res.schools !== undefined) {
       if (filterTimerRef.current !== undefined) {
         window.clearTimeout(filterTimerRef.current);
@@ -310,6 +338,14 @@ export function ChatbotPage() {
   async function handleNewChildInstead() {
     if (!sessionId) return;
     setShowChildPicker(false);
+    setIsEditing(false);
+    setDocError(null);
+    setSelectedSchoolIds(new Set());
+    setAlreadySubmittedSchoolIds(new Set());
+    setBirthCert(null);
+    setPhoto(null);
+    setTranscripts(null);
+    setExtraDocs({});
     setIsSending(true);
     setError(null);
     try {
@@ -498,26 +534,7 @@ export function ChatbotPage() {
 
   function handleBackToList() {
     setView('list');
-    setMessages([]);
-    setSessionId(null);
-    setCurrentTopic('welcome');
-    setCompleteness(0);
-    setSessionStatus('active');
-    setShowChildPicker(false);
-    setError(null);
-    if (filterTimerRef.current !== undefined) {
-      window.clearTimeout(filterTimerRef.current);
-      filterTimerRef.current = undefined;
-    }
-    setSchools([]);
-    setSchoolSearch('');
-    setSchoolFilterBoard('');
-    setSchoolFilterCity('');
-    setSelectedSchoolIds(new Set());
-    setBirthCert(null);
-    setPhoto(null);
-    setTranscripts(null);
-    setExtraDocs({});
+    resetChatState();
     loadSessions();
   }
 

@@ -42,6 +42,130 @@ GRADE_ALIASES = {
     "lower kg": "LKG", "lower kindergarten": "LKG",
     "upper kg": "UKG", "upper kindergarten": "UKG",
 }
+_GRADE_ORDINAL_TO_NUM = {
+    f"{n}{'st' if n == 1 else 'nd' if n == 2 else 'rd' if n == 3 else 'th'}": n
+    for n in range(1, 13)
+}
+_GRADE_WORD_TO_NUM = {
+    "one": 1, "first": 1,
+    "two": 2, "second": 2,
+    "three": 3, "third": 3,
+    "four": 4, "fourth": 4,
+    "five": 5, "fifth": 5,
+    "six": 6, "sixth": 6,
+    "seven": 7, "seventh": 7,
+    "eight": 8, "eighth": 8,
+    "nine": 9, "ninth": 9,
+    "ten": 10, "tenth": 10,
+    "eleven": 11, "eleventh": 11,
+    "twelve": 12, "twelfth": 12,
+}
+_GRADE_ROMAN_TO_NUM = {
+    "i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6,
+    "vii": 7, "viii": 8, "ix": 9, "x": 10, "xi": 11, "xii": 12,
+}
+_AGE_GRADE_RE = re.compile(r"(?i)\b(?:age(?:d)?|years?|yrs?|old)\b")
+DECLINE_MARKERS = frozenset({"none", "skip"})
+
+
+def is_decline_marker(value: object) -> bool:
+    """Return True when value is a decline marker ('none' or 'skip', any case)."""
+    if value is None:
+        return False
+    cleaned = str(value).strip().rstrip(".!?").strip().casefold()
+    return cleaned in DECLINE_MARKERS
+
+
+def normalize_grade_value(value: object) -> str | None:
+    """Normalize grade strings (digits, ordinals, number words, Roman numerals, KG aliases)."""
+    if value is None:
+        return None
+    cleaned = re.sub(r"\s+", " ", str(value)).strip().casefold().rstrip(".")
+    if not cleaned or _AGE_GRADE_RE.search(cleaned):
+        return None
+    if cleaned in VALID_GRADES:
+        return VALID_GRADES[cleaned]
+    if cleaned in GRADE_ALIASES:
+        return GRADE_ALIASES[cleaned]
+
+    core = re.sub(r"^(?:grade|class|std\.?|standard)(?:\s+|(?=\d))", "", cleaned)
+    core = re.sub(r"\s+(?:grade|class|std\.?|standard)$", "", core).strip()
+    if not core:
+        return None
+    if core in VALID_GRADES:
+        return VALID_GRADES[core]
+    if core in GRADE_ALIASES:
+        return GRADE_ALIASES[core]
+
+    num: int | None = None
+    if core.isdigit():
+        num = int(core)
+    elif core in _GRADE_ORDINAL_TO_NUM:
+        num = _GRADE_ORDINAL_TO_NUM[core]
+    elif core in _GRADE_WORD_TO_NUM:
+        num = _GRADE_WORD_TO_NUM[core]
+    elif core in _GRADE_ROMAN_TO_NUM:
+        num = _GRADE_ROMAN_TO_NUM[core]
+
+    if num is not None and 1 <= num <= 12:
+        return VALID_GRADES.get(f"grade {num}")
+    return None
+
+
+def extract_grade_mentions(raw_input: str) -> set[str]:
+    """Return canonical grade values explicitly mentioned in raw_input, ignoring ages/dates."""
+    if not raw_input or not raw_input.strip():
+        return set()
+    direct = normalize_grade_value(raw_input)
+    if direct is not None:
+        return {direct}
+
+    masked = raw_input
+    for pattern in (
+        r"(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)",
+        r"(?<!\d)\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}(?!\d)",
+        r"(?i)\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{2,4}\b",
+        r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{2,4}\b",
+        r"(?i)\b(?:about|around|approximately|roughly)?\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(?:years?|yrs?)(?:\s+old)?\b",
+        r"(?i)\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)[ -]years?[ -]old\b",
+        r"(?i)\bage(?:d)?\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
+        r"(?i)\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)[ -]?ish\b",
+    ):
+        masked = re.sub(pattern, " ", masked)
+
+    found: set[str] = set()
+    low_masked = masked.casefold()
+    for alias, canonical in {**VALID_GRADES, **GRADE_ALIASES}.items():
+        if re.search(rf"(?i)(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low_masked):
+            found.add(canonical)
+
+    for m in re.finditer(
+        r"(?i)\b(?:grade|class|std\.?|standard)\s+([a-z0-9]+)\b|\b([a-z0-9]+)\s+(?:grade|class|std\.?|standard)\b",
+        masked,
+    ):
+        token = m.group(1) or m.group(2)
+        norm = normalize_grade_value(token)
+        if norm:
+            found.add(norm)
+
+    for m in re.finditer(r"(?i)\b(1[0-2]|[1-9])(?:st|nd|rd|th)\b", masked):
+        norm = normalize_grade_value(m.group(0))
+        if norm:
+            found.add(norm)
+
+    for m in re.finditer(r"(?<![+\d/-])\b(1[0-2]|[1-9])\b(?![\d/-])", masked):
+        norm = normalize_grade_value(m.group(1))
+        if norm:
+            found.add(norm)
+
+    for m in re.finditer(r"\b([A-Za-z]+)\b", masked):
+        tok = m.group(1).casefold()
+        if tok in _GRADE_WORD_TO_NUM or (tok in _GRADE_ROMAN_TO_NUM and tok != "i"):
+            norm = normalize_grade_value(tok)
+            if norm:
+                found.add(norm)
+
+    return found
 BOARD_ALIASES = {
     "cbse": "CBSE", "icse": "ICSE", "isc": "ICSE",
     "matriculation": "Matriculation", "matric": "Matriculation",
@@ -315,6 +439,11 @@ def _message_targets_field(
     if len(val_clean) >= 2 and val_clean in lowered:
         return True
 
+    if is_decline_marker(raw_value):
+        return is_decline_marker(raw_input) or any(
+            is_decline_marker(tok) for tok in re.findall(r"[a-zA-Z]+", lowered)
+        )
+
     if key == "gender":
         return message_has_gender_content(raw_input)
     if key == "date_of_birth":
@@ -338,6 +467,8 @@ def _message_targets_field(
     if key == "grade_applying_for":
         return bool(
             grade_input_issue_from_message(raw_input)
+            or normalize_grade_value(raw_input) is not None
+            or extract_grade_mentions(raw_input)
             or re.search(r"(?i)\b(?:grade|class|std|standard|nursery|lkg|ukg|kg|kindergarten)\b|\d", raw_input)
         )
     if key == "emergency_contact_phone":
@@ -372,6 +503,8 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
     text = str(value).strip()
     if not text:
         return FieldValidation(None, "empty_value")
+    if key in APPLICATION_REQUIRED_FIELDS and is_decline_marker(text):
+        return FieldValidation(None, "required_field_cannot_be_declined")
 
     if key == "gender":
         if has_negated_gender_mention(raw_input):
@@ -387,12 +520,7 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         return FieldValidation(normalized)
 
     if key == "grade_applying_for":
-        normalized_text = re.sub(r"\s+", " ", text).strip().casefold().rstrip(".")
-        normalized_text = re.sub(r"^(?:class|std\.?|standard)\s*", "grade ", normalized_text)
-        normalized_text = GRADE_ALIASES.get(normalized_text, normalized_text)
-        if normalized_text.isdigit():
-            normalized_text = f"grade {int(normalized_text)}"
-        result = VALID_GRADES.get(normalized_text)
+        result = normalize_grade_value(text)
         return FieldValidation(result, None if result else "unsupported_grade")
 
     if key == "date_of_birth":
@@ -478,6 +606,9 @@ def merge_validated_fields(
 
     for key, value in candidates.items():
         if value is None or value == "":
+            continue
+        if key in APPLICATION_REQUIRED_FIELDS and is_decline_marker(value):
+            _record_rejection(key, value, "required_field_cannot_be_declined")
             continue
         if key == "gender" and updated.get("gender") and raw_input and not message_has_gender_content(raw_input):
             # Drop empty/stale/unsupported gender candidates silently when a

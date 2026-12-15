@@ -85,3 +85,32 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
   - `services/enrolment-api/tests/test_agent_phase1_observability.py`: Added 9 mocked/offline unit tests (shadow PII canary, shadow failure metadata-only, `on` fallback tag, middleware sync/async, OpenAI-fails/Gemini-succeeds dedupe, both-providers-fail dedupe, non-outage non-skip, next-turn isolation, `AGENT_MODE=off` unchanged).
   - `docs/SHADOW_RUNBOOK.md`: Added runbook for manual synthetic `AGENT_MODE=shadow` verification.
 - **Pending manual verification:** Live real-LLM `AGENT_MODE=shadow` conversations in LangSmith (to be run by the user per `docs/SHADOW_RUNBOOK.md` before Phase 2).
+
+## Stage 1 Results (Legacy & Agent Bug Fixes)
+
+- **Pytest (`~/venvs/enrolment-test/bin/pytest -q`):**
+  - **Before:** 379 passed, 0 failed, 0 skipped
+  - **After:** 431 passed, 0 failed, 0 skipped
+- **`python -m evals.agent_eval --check-baseline evals/baselines/agent_mocked_baseline.json`:**
+  - `cases=39 match=38 mismatch=1`, `baseline OK` (`PC046` unchanged)
+- **Frontend (`services/enrolment-web`):** `npx tsc --noEmit` passed (exit 0); `npm run build` (`tsc -b && vite build`) passed (exit 0).
+- **Changes made:**
+  - **1a (`services/enrolment-api/app/services/chatbot_service.py`):** Added `@field_validator("extracted_fields", mode="before")` on `ChatbotExtraction` to coerce `None`/`{}` to `[]` and `{field: value}` dicts to item lists (dropping `None` values) while still rejecting unknown field names.
+  - **1b (`services/enrolment-api/app/services/chatbot_validation.py`, `chatbot_observability.py`, `chatbot_service.py`):** Added shared `is_decline_marker` helper used by `validate_field`, `merge_validated_fields`, and `_message_targets_field` so `"none"`/`"skip"` (any case) are rejected on required fields (`required_field_cannot_be_declined`) with a clear re-ask without blocking subsequent valid answers, while allowed on optional fields; added `_CONVERSATIONAL_NON_NAME_TOKENS` guard in `_extract_student_details_fallback` so `"hi"`/`"hello"`/`"hey"`/`"yes"`/`"no"`/`"ok"`/`"thanks"` are never saved as `student_full_name` in rule-based fallback.
+  - **1c (`services/enrolment-api/app/services/chatbot_validation.py`, `app/agent/tools.py`):** Added `normalize_grade_value` and `extract_grade_mentions` supporting ordinals (`"6th"`, `"class 6th"`, `"6th standard"`), number words (`"six"`, `"sixth"`, `"grade six"`), and Roman numerals (`"VI"`, `"class VI"`), retaining KG aliases and rejecting `"6 years"`/`"age 6"`; updated grade-only `_grounded` check in `tools.py` so canonical `"Grade 6"` matches `"sixth"`, `"6th"`, `"VI"`, `"class six"`.
+  - **1d (`services/enrolment-api/app/agent/tools.py`, `app/agent/agent.py`):** Added `"Call advance_topic only when TOPIC COMPLETE is shown"` to `advance_topic` docstring and added do-not-advance-yet guidance in dynamic `_state_prompt` when `next_field` is present (leaving `SYSTEM_PROMPT` unchanged).
+  - **1e (`services/enrolment-api/app/services/chatbot_service.py`, `chatbot_observability.py`, `app/main.py`):** Categorized `ImportError`/`ModuleNotFoundError` as `"dependency_missing"`, allowlisted in `chatbot_observability.py` and excluded from `_OUTAGE_FAILURE_CATEGORIES`; added one-shot `_check_agent_imports()` warning at startup in `lifespan` when `AGENT_MODE != off`.
+  - **1f (`services/enrolment-web/src/pages/parent/ChatbotPage.tsx`):** Added `resetChatState()` called on `startNewChat`, `resumeChat`, and `handleBackToList`, plus full set/state clearing in `applyResponse` and `handleNewChildInstead`.
+  - **1g (`services/enrolment-api/evals/agent_tuning_dataset.jsonl`, `tests/test_agent_tuning.py`, `tests/test_stage1_fixes.py`):** Added `AT008` (bare new child name with saved children) and `AT009` (`"hi"` at name question), updated dataset assertions in `test_agent_tuning.py`, and added Stage 1 unit/regression tests in `tests/test_stage1_fixes.py`.
+
+## Stage 2 Results (Real-Model Agent Eval)
+
+- **Pytest (`~/venvs/enrolment-test/bin/pytest -q`):**
+  - **Before:** 431 passed, 0 failed, 0 skipped
+  - **After:** 433 passed, 0 failed, 0 skipped
+- **`python -m evals.agent_eval --check-baseline evals/baselines/agent_mocked_baseline.json`:**
+  - `cases=39 match=38 mismatch=1`, `baseline OK` (`PC046` unchanged)
+- **Changes made:**
+  - `services/enrolment-api/app/agent/agent.py`: Added optional `callbacks` parameter on `run_agent_turn` and non-breaking telemetry fields (`input_tokens`, `output_tokens`, `total_tokens`, `models_used`, `proposed_values`) on `AgentTurnResult`.
+  - `services/enrolment-api/evals/agent_eval.py`: Added `RealAgentEvalRunner` and `--agent-model real` (default `mocked`), requiring `--confirm-live` and API keys in env; added `--case-ids`, `--limit`, `--repeats`, `--max-cost-usd` (default `0.25` with pre-run estimate + early stop), `--include-policy-pending` (informational only), `--tuning-dataset`, `--text-report`, legacy comparison buckets (`matched_legacy`, `beat_legacy`, `real_failures`), local-only `proposed_values`, model/token/tool/prompt-hash totals, and no upload unless `--upload`.
+  - `services/enrolment-api/tests/test_agent_eval.py`: Added offline patched-model tests for `--confirm-live`/API key checks, JSON + text report buckets, budget stop, `--repeats`, and `--include-policy-pending`.

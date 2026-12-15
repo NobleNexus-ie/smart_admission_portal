@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -464,6 +464,21 @@ class ChatbotExtraction(BaseModel):
         description="True when ALL required fields for the current topic are collected",
     )
 
+    @field_validator("extracted_fields", mode="before")
+    @classmethod
+    def _coerce_extracted_fields(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            if not value:
+                return []
+            return [
+                {"field": k, "value": str(v)}
+                for k, v in value.items()
+                if v is not None
+            ]
+        return value
+
 
 def _extracted_fields_to_dict(
     items: list[ExtractedFieldItem] | dict[str, Any] | None,
@@ -679,6 +694,8 @@ def _provider_failure_category(exc: Exception) -> str:
 
     if any("providerconfiguration" in name for name in class_names):
         return "configuration"
+    if isinstance(exc, ImportError):
+        return "dependency_missing"
     if status_code == 404 or any("notfound" in name for name in class_names):
         return "model_not_found"
     if isinstance(exc, TimeoutError) or any("timeout" in name for name in class_names):
@@ -862,6 +879,11 @@ def _parse_already_have(system_msg: str) -> set[str]:
     return {s.strip().strip("'\"") for s in raw.split(",") if s.strip().strip("'\"") }
 
 
+_CONVERSATIONAL_NON_NAME_TOKENS = frozenset({
+    "hi", "hello", "hey", "yes", "no", "ok", "thanks",
+})
+
+
 def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[str, Any]:
     last_msg = _get_recent_user_text(messages)
     if not last_msg:
@@ -904,7 +926,12 @@ def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[st
             None,
         )
     bare_name = re.fullmatch(r"[A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3}[.!]?", raw_text.strip())
-    if bare_name and awaiting_field == "student_full_name":
+    bare_token = raw_text.strip().rstrip(".!?").strip().casefold()
+    if (
+        bare_name
+        and awaiting_field == "student_full_name"
+        and bare_token not in _CONVERSATIONAL_NON_NAME_TOKENS
+    ):
         fields["student_full_name"] = raw_text.strip().rstrip(".!?").title()
     for pattern in name_patterns:
         m = re.search(pattern, raw_text, re.IGNORECASE)
@@ -1198,6 +1225,9 @@ def _match_field_from_text(text: str) -> str | None:
 def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> str:
     """Return a user-friendly message explaining why a value was rejected."""
     label = key.replace("_", " ").title()
+    if reason == "required_field_cannot_be_declined":
+        prompt = _FIELD_PROMPTS.get(key) or f"Please provide your child's {label.lower()}."
+        return f"{label} is required and cannot be skipped. {prompt}"
     if key == "student_full_name" and reason == "parent_name_not_student_name":
         return "Nice to meet you! This application is for your child — could you please tell me your child's full name?"
     if key == "student_full_name" and reason in {"ambiguous_student_name", "ambiguous_student_referent"}:

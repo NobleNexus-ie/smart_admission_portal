@@ -68,6 +68,10 @@ def _state_prompt(ctx: AgentContext):
             parts.append(
                 f"Rule: A short or bare reply answers {next_field}; never assign it to a different field."
             )
+            parts.append(
+                "Do not call advance_topic yet; call advance_topic only when the topic complete banner is shown "
+                "(all fields in this topic, including optional ones, must be answered or declined first)."
+            )
         elif snap.get("topic_complete"):
             parts.append(
                 "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
@@ -88,6 +92,11 @@ class AgentTurnResult:
     tool_calls: int = 0
     tool_names: list[str] = field(default_factory=list)
     selected_school_ids: list[str] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    models_used: list[str] = field(default_factory=list)
+    proposed_values: dict[str, Any] = field(default_factory=dict)
 
 
 class _RecordProviderFailureMiddleware(AgentMiddleware):
@@ -163,6 +172,65 @@ def _text(message: Any) -> str:
     )
 
 
+def _collect_turn_telemetry(
+    messages_slice: list[Any],
+    *,
+    fallback_model_name: str,
+) -> tuple[int, int, int, list[str], dict[str, Any]]:
+    """Extract token counts, model names, and proposed field values from turn messages."""
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    models_used: list[str] = []
+    proposed_values: dict[str, Any] = {}
+
+    for msg in messages_slice:
+        if not isinstance(msg, AIMessage):
+            continue
+        for tc in msg.tool_calls or []:
+            if isinstance(tc, dict) and tc.get("name") == "propose_fields":
+                args = tc.get("args")
+                if isinstance(args, dict) and isinstance(args.get("fields"), dict):
+                    for k, v in args["fields"].items():
+                        proposed_values[str(k)] = v
+
+        resp_meta = getattr(msg, "response_metadata", None)
+        if isinstance(resp_meta, dict):
+            m_name = resp_meta.get("model_name") or resp_meta.get("model")
+            if isinstance(m_name, str) and m_name and m_name not in models_used:
+                models_used.append(m_name)
+
+        usage_meta = getattr(msg, "usage_metadata", None)
+        if isinstance(usage_meta, dict):
+            inp = usage_meta.get("input_tokens")
+            out = usage_meta.get("output_tokens")
+            tot = usage_meta.get("total_tokens")
+            if isinstance(inp, int) and inp >= 0:
+                input_tokens += inp
+            if isinstance(out, int) and out >= 0:
+                output_tokens += out
+            if isinstance(tot, int) and tot >= 0:
+                total_tokens += tot
+        elif isinstance(resp_meta, dict):
+            raw_usage = resp_meta.get("token_usage") or resp_meta.get("usage")
+            if isinstance(raw_usage, dict):
+                inp = raw_usage.get("input_tokens") or raw_usage.get("prompt_tokens") or 0
+                out = raw_usage.get("output_tokens") or raw_usage.get("completion_tokens") or 0
+                tot = raw_usage.get("total_tokens") or (inp + out)
+                if isinstance(inp, int) and inp >= 0:
+                    input_tokens += inp
+                if isinstance(out, int) and out >= 0:
+                    output_tokens += out
+                if isinstance(tot, int) and tot >= 0:
+                    total_tokens += tot
+
+    if total_tokens == 0 and (input_tokens or output_tokens):
+        total_tokens = input_tokens + output_tokens
+    if not models_used and fallback_model_name:
+        models_used.append(fallback_model_name)
+    return input_tokens, output_tokens, total_tokens, models_used, proposed_values
+
+
 async def run_agent_turn(
     ctx: AgentContext,
     session_id: UUID | str,
@@ -174,6 +242,7 @@ async def run_agent_turn(
     thread_prefix: str = "",
     agent_mode: str | None = None,
     extra_middleware: list[Any] | None = None,
+    callbacks: list[Any] | None = None,
 ) -> AgentTurnResult:
     """Run one parent turn. ``ctx.user_message`` is the current parent message and
     ``prior_history`` the stored history WITHOUT it (used only to seed a new thread)."""
@@ -198,6 +267,8 @@ async def run_agent_turn(
             component="parent_chatbot",
         )
     )
+    if callbacks:
+        config["callbacks"] = list(callbacks)
 
     snapshot = (
         copy.deepcopy(ctx.fields),
@@ -232,6 +303,9 @@ async def run_agent_turn(
     ]
     requested = len(tool_names)
     executed = sum(1 for m in new if isinstance(m, ToolMessage) and m.status != "error")
+    inp_tok, out_tok, tot_tok, models_used, proposed_values = _collect_turn_telemetry(
+        new, fallback_model_name=model_name
+    )
     limit_hit = bool(getattr(ctx, "_limit_hit", False)) or requested > settings.AGENT_MAX_TOOL_CALLS
 
     if limit_hit:  # safe reply, persist nothing new
@@ -250,6 +324,11 @@ async def run_agent_turn(
             tool_calls=executed,
             tool_names=tool_names,
             selected_school_ids=list(ctx.selected_school_ids),
+            input_tokens=inp_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+            models_used=models_used,
+            proposed_values=proposed_values,
         )
 
     final = next((m for m in reversed(new) if isinstance(m, AIMessage) and not m.tool_calls and _text(m).strip()), None)
@@ -263,4 +342,9 @@ async def run_agent_turn(
         tool_calls=executed,
         tool_names=tool_names,
         selected_school_ids=list(ctx.selected_school_ids),
+        input_tokens=inp_tok,
+        output_tokens=out_tok,
+        total_tokens=tot_tok,
+        models_used=models_used,
+        proposed_values=proposed_values,
     )

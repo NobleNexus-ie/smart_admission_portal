@@ -353,8 +353,8 @@ def test_propose_fields_snapshot_redacted_in_trace_outputs_and_metadata(monkeypa
 # ---- 5. Synthetic tuning dataset partition & mocked replay -------------------
 def test_agent_tuning_dataset_partition_and_mocked_replay():
     part = partition_dataset(TUNING_DATASET)
-    assert part.total == 7
-    assert [r["id"] for r in part.confirmed_safe] == ["AT001", "AT002", "AT004", "AT005", "AT007"]
+    assert part.total == 9
+    assert [r["id"] for r in part.confirmed_safe] == ["AT001", "AT002", "AT004", "AT005", "AT007", "AT008", "AT009"]
     assert [r["id"] for r in part.policy_pending] == ["AT003", "AT006"]
 
     runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
@@ -394,6 +394,17 @@ def test_agent_tuning_dataset_partition_and_mocked_replay():
     assert at007.state_after["gender"] == "Female"
     assert at007.topic_after == "academic_history"
     assert "grade" in at007.response_text.lower()
+
+    # AT008: bare new name when saved children exist -> student_full_name=Rohan Test
+    at008 = by_id["AT008"]
+    assert at008.state_after["student_full_name"] == "Rohan Test"
+    assert at008.topic_after == "student_details"
+
+    # AT009: "hi" at the name question -> nothing saved, same question re-asked
+    at009 = by_id["AT009"]
+    assert at009.state_after == {}
+    assert at009.topic_after == "student_details"
+    assert "full name" in at009.response_text.lower()
 
     # AT003 (policy-pending): "amerca" must not be silently saved
     at003_rec = next(r for r in part.policy_pending if r["id"] == "AT003")

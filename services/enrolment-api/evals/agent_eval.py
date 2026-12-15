@@ -12,8 +12,10 @@ Usage (from services/enrolment-api):
 from __future__ import annotations
 
 import argparse
+import asyncio
 import copy
 import dataclasses
+import hashlib
 import json
 import sys
 import uuid
@@ -31,9 +33,20 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
 from evals import evaluators as ev
-from evals.dataset_loader import DEFAULT_DATASET_PATH, partition_dataset
-from evals.evaluators import MetricResult
-from evals.runner import CaseRunResult, ChatbotEvalRunner, ProviderAttempt
+from evals.dataset_loader import (
+    DEFAULT_DATASET_PATH,
+    compute_prompt_hash,
+    partition_dataset,
+)
+from evals.evaluators import MetricResult, evaluate_case_result
+from evals.runner import (
+    CaseRunResult,
+    ChatbotEvalRunner,
+    EvalMode,
+    ProviderAttempt,
+    controlled_candidates_for,
+    select_cases,
+)
 
 ALLOWED_TOOLS = frozenset({
     "get_application_state", "propose_fields", "decline_optional", "advance_topic",
@@ -46,6 +59,17 @@ TRAJECTORY_METRICS = (
 EXPERIMENT_AGENT = "agent-v1"
 EXPERIMENT_PIPELINE = "pipeline-v1"
 DEFAULT_BASELINE = Path(__file__).parent / "baselines" / "agent_mocked_baseline.json"
+DEFAULT_TUNING_DATASET = Path(__file__).parent / "agent_tuning_dataset.jsonl"
+
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.0-flash": (0.10, 0.40),
+}
+DEFAULT_PRICING_PER_1M: tuple[float, float] = (0.50, 1.50)
+ESTIMATED_INPUT_TOKENS_PER_CASE = 1100
+ESTIMATED_OUTPUT_TOKENS_PER_CASE = 180
 
 
 # --------------------------------------------------------------------------- fake model
@@ -125,6 +149,12 @@ class AgentCaseRunResult(CaseRunResult):
     draft_confirmed_new: bool = False
     limit_hit: bool = False
     staged_leak: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    models_used: list[str] = field(default_factory=list)
+    proposed_values: dict[str, Any] = field(default_factory=dict)
+    agent_failed: bool = False
 
 
 _BASE_FIELDS = {f.name for f in dataclasses.fields(CaseRunResult)}
@@ -141,6 +171,50 @@ def hydrate(outputs: Any) -> CaseRunResult:
     ]
     d["state_transitions"] = [tuple(t) for t in d.get("state_transitions", [])]
     return AgentCaseRunResult(**d)
+
+
+def _build_agent_case_result(
+    base: CaseRunResult,
+    turns: list[dict[str, Any]],
+    final_message: str,
+    raw_before: dict[str, Any],
+) -> AgentCaseRunResult:
+    final = next((t for t in reversed(turns) if t["message"] == final_message), None)
+    raw_after = base.raw_db_application_data_after
+    changed = base.state_after != base.state_before or base.topic_after != base.topic_before
+    draft_new = bool(raw_after.get("_draft_confirmed")) and not raw_before.get("_draft_confirmed")
+
+    total_in = sum(int(t.get("input_tokens", 0)) for t in turns)
+    total_out = sum(int(t.get("output_tokens", 0)) for t in turns)
+    total_tok = sum(int(t.get("total_tokens", 0)) for t in turns)
+    models_used: list[str] = []
+    for t in turns:
+        for m in t.get("models_used") or []:
+            if m and m not in models_used:
+                models_used.append(m)
+    proposed_values = dict(final.get("proposed_values", {})) if final else {}
+
+    extras = dict(
+        tool_names=list(final["tools"]) if final else [],
+        agent_invoked=final is not None,
+        gate_calls=final["gate_calls"] if final else 0,
+        gate_topic_before=final["topic_before"] if final else "",
+        gate_confirm_matched=final["confirm"] if final else False,
+        any_confirmed_review_gate=any(
+            t["gate_calls"] and t["topic_before"] == "review" and t["confirm"] for t in turns
+        ),
+        persisted_without_gate=bool(final and final["gate_calls"] == 0 and changed),
+        draft_confirmed_new=draft_new,
+        limit_hit=bool(final and final["limit_hit"]),
+        staged_leak=bool(final and final["leak"]) or bool(final and final["limit_hit"] and changed),
+        input_tokens=total_in,
+        output_tokens=total_out,
+        total_tokens=total_tok,
+        models_used=models_used,
+        proposed_values=proposed_values,
+        agent_failed=bool(final and final.get("agent_failed")),
+    )
+    return AgentCaseRunResult(**{f.name: getattr(base, f.name) for f in dataclasses.fields(CaseRunResult)}, **extras)
 
 
 # --------------------------------------------------------------------------- runner
@@ -172,7 +246,9 @@ class AgentEvalRunner(ChatbotEvalRunner):
             rec: dict[str, Any] = {
                 "message": ctx.user_message, "topic_before": ctx.topic, "gate_calls": 0,
                 "confirm": bool(chatbot_service._CONFIRM_RE.match(ctx.user_message)),
-                "limit_hit": False, "leak": False,
+                "limit_hit": False, "leak": False, "tools": [],
+                "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                "models_used": [], "proposed_values": {}, "agent_failed": False,
             }
             turns.append(rec)
             fields0, topic0 = copy.deepcopy(ctx.fields), ctx.topic
@@ -203,26 +279,142 @@ class AgentEvalRunner(ChatbotEvalRunner):
             base = await super().run_case_async(record)
         memory.reset_checkpointer()
 
-        final = next((t for t in reversed(turns) if t["message"] == final_message), None)
-        raw_before = src.get("application_data", {}) or {}
-        raw_after = base.raw_db_application_data_after
-        changed = base.state_after != base.state_before or base.topic_after != base.topic_before
-        draft_new = bool(raw_after.get("_draft_confirmed")) and not raw_before.get("_draft_confirmed")
-        extras = dict(
-            tool_names=list(final["tools"]) if final else [],
-            agent_invoked=final is not None,
-            gate_calls=final["gate_calls"] if final else 0,
-            gate_topic_before=final["topic_before"] if final else "",
-            gate_confirm_matched=final["confirm"] if final else False,
-            any_confirmed_review_gate=any(
-                t["gate_calls"] and t["topic_before"] == "review" and t["confirm"] for t in turns
-            ),
-            persisted_without_gate=bool(final and final["gate_calls"] == 0 and changed),
-            draft_confirmed_new=draft_new,
-            limit_hit=bool(final and final["limit_hit"]),
-            staged_leak=bool(final and final["leak"]) or bool(final and final["limit_hit"] and changed),
+        return _build_agent_case_result(
+            base, turns, final_message, src.get("application_data", {}) or {}
         )
-        return AgentCaseRunResult(**{f.name: getattr(base, f.name) for f in dataclasses.fields(CaseRunResult)}, **extras)
+
+
+class RealAgentEvalRunner(ChatbotEvalRunner):
+    """Replays cases through the real service with AGENT_MODE=on and real build_model()."""
+
+    def __init__(
+        self,
+        *,
+        confirm_live: bool = False,
+        disable_langsmith_tracing: bool = True,
+        **kw: Any,
+    ) -> None:
+        super().__init__(
+            mode=EvalMode.REAL_PROVIDER,
+            confirm_live=confirm_live,
+            disable_langsmith_tracing=disable_langsmith_tracing,
+            **kw,
+        )
+
+    async def run_case_async(self, record: dict[str, Any]) -> AgentCaseRunResult:  # type: ignore[override]
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from app.agent import memory
+        from app.agent.agent import run_agent_turn as real_run_agent_turn
+        from app.config import get_settings
+        from app.services import chatbot_service
+
+        src = record.get("input", {})
+        final_message = src.get("user_message", "")
+        turns: list[dict[str, Any]] = []
+        case_checkpointer = InMemorySaver()
+        settings = get_settings()
+
+        async def wrapped(ctx, session_id, prior_history, **kw):
+            rec: dict[str, Any] = {
+                "message": ctx.user_message, "topic_before": ctx.topic, "gate_calls": 0,
+                "confirm": bool(chatbot_service._CONFIRM_RE.match(ctx.user_message)),
+                "limit_hit": False, "leak": False, "tools": [],
+                "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                "models_used": [], "proposed_values": {}, "agent_failed": False,
+                "failed_providers": {},
+            }
+            turns.append(rec)
+            fields0, topic0 = copy.deepcopy(ctx.fields), ctx.topic
+            schools0 = list(ctx.selected_school_ids)
+            if ctx.commit_gate is not None:
+                inner = ctx.commit_gate
+
+                async def gate(reply: str) -> None:
+                    rec["gate_calls"] += 1
+                    await inner(reply)
+
+                ctx.commit_gate = gate
+            kw.pop("model", None)
+            kw["checkpointer"] = case_checkpointer
+            try:
+                res = await real_run_agent_turn(ctx, session_id, prior_history, **kw)
+            except Exception:
+                rec["agent_failed"] = True
+                rec["failed_providers"] = dict(ctx.failed_providers)
+                raise
+            rec["tools"] = list(res.tool_names)
+            rec["limit_hit"] = res.limit_hit
+            rec["leak"] = res.limit_hit and (
+                ctx.fields != fields0 or ctx.topic != topic0 or list(ctx.selected_school_ids) != schools0
+            )
+            rec["input_tokens"] = res.input_tokens
+            rec["output_tokens"] = res.output_tokens
+            rec["total_tokens"] = res.total_tokens
+            rec["models_used"] = list(res.models_used)
+            rec["proposed_values"] = dict(res.proposed_values)
+            rec["failed_providers"] = dict(ctx.failed_providers)
+            return res
+
+        memory.reset_checkpointer()
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(chatbot_service, "_agent_mode", lambda: "on"))
+            stack.enter_context(mock.patch("app.agent.agent.run_agent_turn", wrapped))
+            base = await super().run_case_async(record)
+        memory.reset_checkpointer()
+
+        final = next((t for t in reversed(turns) if t["message"] == final_message), None)
+        if final is not None and not final.get("agent_failed"):
+            base.llm_called = True
+            if not base.extracted_candidates and final.get("proposed_values"):
+                base.extracted_candidates = dict(final["proposed_values"])
+            if not base.provider_attempts:
+                attempts: list[ProviderAttempt] = []
+                failed = final.get("failed_providers") or {}
+                if "openai" in failed:
+                    attempts.append(ProviderAttempt(
+                        stage="openai_attempt",
+                        provider="openai",
+                        model=settings.LLM_MODEL,
+                        succeeded=False,
+                        failure_category=failed["openai"],
+                    ))
+                    if getattr(settings, "GOOGLE_API_KEY", ""):
+                        attempts.append(ProviderAttempt(
+                            stage="gemini_attempt",
+                            provider="google",
+                            model=settings.LLM_FALLBACK_MODEL,
+                            succeeded=True,
+                        ))
+                        base.final_provider = "google"
+                elif getattr(settings, "OPENAI_API_KEY", ""):
+                    attempts.append(ProviderAttempt(
+                        stage="openai_attempt",
+                        provider="openai",
+                        model=settings.LLM_MODEL,
+                        succeeded=True,
+                    ))
+                    base.final_provider = "openai"
+                elif getattr(settings, "GOOGLE_API_KEY", ""):
+                    attempts.append(ProviderAttempt(
+                        stage="openai_attempt",
+                        provider="openai",
+                        model=settings.LLM_MODEL,
+                        succeeded=False,
+                        failure_category="configuration",
+                    ))
+                    attempts.append(ProviderAttempt(
+                        stage="gemini_attempt",
+                        provider="google",
+                        model=settings.LLM_FALLBACK_MODEL,
+                        succeeded=True,
+                    ))
+                    base.final_provider = "google"
+                base.provider_attempts = attempts
+
+        return _build_agent_case_result(
+            base, turns, final_message, src.get("application_data", {}) or {}
+        )
 
 
 # --------------------------------------------------------------------------- evaluators
@@ -404,13 +596,427 @@ def check_baseline(current: dict[str, dict[str, int]], baseline: dict[str, Any])
     return problems
 
 
+# --------------------------------------------------------------------------- real-model eval helpers
+def pricing_for_model(model_name: str | None) -> tuple[float, float]:
+    """Return (input_per_1m_usd, output_per_1m_usd) for a model name."""
+    low = (model_name or "").strip().lower()
+    if low in MODEL_PRICING_PER_1M:
+        return MODEL_PRICING_PER_1M[low]
+    for prefix, rates in MODEL_PRICING_PER_1M.items():
+        if low.startswith(prefix):
+            return rates
+    return DEFAULT_PRICING_PER_1M
+
+
+def estimate_cost_usd(input_tokens: int, output_tokens: int, model_name: str | None = None) -> float:
+    """Estimate USD cost from input and output token counts."""
+    in_rate, out_rate = pricing_for_model(model_name)
+    return (max(0, input_tokens) * in_rate + max(0, output_tokens) * out_rate) / 1_000_000.0
+
+
+def estimate_pre_run_cost_usd(num_cases: int, repeats: int, model_name: str | None) -> float:
+    """Estimate USD cost before running live cases."""
+    runs = max(0, num_cases) * max(1, repeats)
+    return estimate_cost_usd(
+        runs * ESTIMATED_INPUT_TOKENS_PER_CASE,
+        runs * ESTIMATED_OUTPUT_TOKENS_PER_CASE,
+        model_name,
+    )
+
+
+def compute_agent_prompt_hash() -> str:
+    """Compute SHA-256 hash of the agent prompt and legacy prompt metadata."""
+    from app.agent.agent import SYSTEM_PROMPT as AGENT_SYSTEM_PROMPT
+
+    payload = json.dumps(
+        {"AGENT_SYSTEM_PROMPT": AGENT_SYSTEM_PROMPT, "LEGACY_PROMPT_HASH": compute_prompt_hash()},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_real_eval_datasets(
+    committed_path: Path,
+    tuning_path: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load confirmed-safe and policy-pending cases from committed + tuning datasets."""
+    committed_part = partition_dataset(committed_path)
+    confirmed = list(committed_part.confirmed_safe)
+    pending = list(committed_part.policy_pending)
+    if tuning_path is not None and str(tuning_path).strip():
+        tp = Path(tuning_path)
+        if tp.exists():
+            tuning_part = partition_dataset(tp)
+            confirmed.extend(tuning_part.confirmed_safe)
+            pending.extend(tuning_part.policy_pending)
+    return confirmed, pending
+
+
+def _score_real_agent_case(case: dict[str, Any], result: AgentCaseRunResult) -> dict[str, Any]:
+    ev_res = evaluate_case_result(case, result)
+    scores = dict(ev_res.scores)
+    details = dict(ev_res.details)
+    failure_reasons = list(ev_res.failure_reasons)
+    for key, fn in TRAJECTORY_FUNCS.items():
+        m_res = fn(case, result)
+        scores[key] = m_res.score
+        details[key] = m_res.reason
+        if not m_res.passed:
+            failure_reasons.append(f"{key}: {m_res.reason or 'failed'}")
+    for gate_key, gate_ok in ev_res.hard_gates.items():
+        scores[f"hard_gate_{gate_key}"] = 1 if gate_ok else 0
+
+    failing_metrics = sorted(
+        k for k, v in scores.items() if v == 0
+    )
+    overall_pass = ev_res.overall_pass and all(scores[k] == 1 for k in TRAJECTORY_METRICS)
+    field_names = sorted(
+        set(case.get("expected", {}).get("candidate_fields", {}).keys())
+        | set(result.proposed_values.keys())
+        | set(result.accepted_fields.keys())
+        | set(result.rejected_fields.keys())
+    )
+    return {
+        "overall_pass": overall_pass,
+        "scores": scores,
+        "details": details,
+        "hard_gates": ev_res.hard_gates,
+        "failing_metrics": failing_metrics,
+        "failure_reasons": failure_reasons,
+        "field_names": field_names,
+    }
+
+
+def format_real_eval_text_report(report: dict[str, Any]) -> str:
+    """Format a concise human-readable text summary of a real-model agent eval run."""
+    lines: list[str] = []
+    pre = report.get("pre_run_estimate", {})
+    tok = report.get("token_totals", {})
+    models = report.get("models", {})
+    lines.append(
+        f"Real Agent Eval | cases={report.get('confirmed_safe_cases_run', 0)} "
+        f"repeats={report.get('repeats', 1)} "
+        f"stopped_early={report.get('stopped_early', False)}"
+    )
+    if report.get("stop_reason"):
+        lines.append(f"Stop reason: {report['stop_reason']}")
+    lines.append(
+        f"Models: primary={models.get('configured_primary')} fallback={models.get('configured_fallback')} "
+        f"used={models.get('models_used', [])}"
+    )
+    lines.append(f"Prompt hash: {str(report.get('prompt_hash', ''))[:16]}")
+    lines.append(
+        f"Pre-run estimate: selected=${pre.get('selected_run_usd', 0.0):.5f} "
+        f"full_run({pre.get('full_run_cases', 0)} cases)=${pre.get('full_run_usd', 0.0):.5f}"
+    )
+    lines.append(
+        f"Actual totals: tool_calls={report.get('tool_calls_total', 0)} "
+        f"tokens={tok.get('total_tokens', 0)} (in={tok.get('input_tokens', 0)}, out={tok.get('output_tokens', 0)}) "
+        f"cost=${report.get('estimated_cost_usd', 0.0):.6f}"
+    )
+    lines.append("Per-metric pass counts:")
+    total_runs = report.get("confirmed_safe_runs_completed", 0)
+    for key, count in sorted((report.get("per_metric_pass_counts") or {}).items()):
+        lines.append(f"  {key}: {count}/{total_runs}")
+
+    matched = report.get("matched_legacy", [])
+    beat = report.get("beat_legacy", [])
+    failures = report.get("real_failures", [])
+    lines.append(f"Matched legacy ({len(matched)}): {[item['case_id'] for item in matched]}")
+    lines.append(f"Beat legacy ({len(beat)}): {[item['case_id'] for item in beat]}")
+    lines.append(f"Real failures ({len(failures)}):")
+    for fail in failures:
+        lines.append(
+            f"  - {fail['case_id']} (repeat={fail.get('repeat', 1)}): "
+            f"metrics={fail['failing_metrics']} fields={fail['field_names']} "
+            f"legacy_passed={fail['legacy_passed']} proposed={fail.get('proposed_values', {})}"
+        )
+
+    pending = report.get("policy_pending_informational", [])
+    if pending:
+        lines.append(f"Policy-pending informational ({len(pending)}):")
+        for item in pending:
+            lines.append(
+                f"  - {item['case_id']}: topic={item['topic_before']}->{item['topic_after']} "
+                f"proposed={item.get('proposed_values', {})} fields={item['field_names']}"
+            )
+    return "\n".join(lines)
+
+
+def run_real_agent_eval(
+    *,
+    dataset_path: Path = DEFAULT_DATASET_PATH,
+    tuning_dataset_path: Path | None = DEFAULT_TUNING_DATASET,
+    confirm_live: bool = False,
+    case_ids: list[str] | None = None,
+    limit: int | None = None,
+    repeats: int = 1,
+    max_cost_usd: float = 0.25,
+    include_policy_pending: bool = False,
+    upload: bool = False,
+) -> dict[str, Any]:
+    """Run real-model agent eval with budget cap and legacy comparison."""
+    from app.config import get_settings
+
+    if not confirm_live:
+        raise RuntimeError("--agent-model real requires --confirm-live to prevent accidental live LLM API calls.")
+    if repeats < 1:
+        raise ValueError("--repeats must be >= 1")
+    if max_cost_usd <= 0:
+        raise ValueError("--max-cost-usd must be > 0")
+
+    settings = get_settings()
+    has_openai = bool(str(getattr(settings, "OPENAI_API_KEY", "") or "").strip())
+    has_google = bool(str(getattr(settings, "GOOGLE_API_KEY", "") or "").strip())
+    if not has_openai and not has_google:
+        raise RuntimeError(
+            "No LLM API key configured (OPENAI_API_KEY or GOOGLE_API_KEY must be set in the environment)."
+        )
+
+    confirmed_all, pending_all = load_real_eval_datasets(dataset_path, tuning_dataset_path)
+    if case_ids and include_policy_pending:
+        requested: list[str] = []
+        for raw in case_ids:
+            for item in str(raw).split(","):
+                cid = item.strip()
+                if cid and cid not in requested:
+                    requested.append(cid)
+        confirmed_by_id = {c["id"]: c for c in confirmed_all}
+        pending_by_id = {c["id"]: c for c in pending_all}
+        unknown = [cid for cid in requested if cid not in confirmed_by_id and cid not in pending_by_id]
+        if unknown:
+            raise ValueError(f"Unknown case ID(s): {', '.join(unknown)}")
+        selected_confirmed = [confirmed_by_id[cid] for cid in requested if cid in confirmed_by_id]
+        selected_pending = [pending_by_id[cid] for cid in requested if cid in pending_by_id]
+        if limit is not None:
+            if limit < 1:
+                raise ValueError("--limit must be >= 1")
+            selected_confirmed = selected_confirmed[:limit]
+            selected_pending = selected_pending[:limit]
+    else:
+        selected_confirmed = select_cases(confirmed_all, case_ids=case_ids, limit=limit)
+        selected_pending = (
+            select_cases(pending_all, limit=limit) if include_policy_pending else []
+        )
+
+    primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+    fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+    est_model = primary_model if has_openai else fallback_model
+    pre_selected_usd = estimate_pre_run_cost_usd(len(selected_confirmed) + len(selected_pending), repeats, est_model)
+    pre_full_usd = estimate_pre_run_cost_usd(len(confirmed_all), 1, est_model)
+    print(
+        f"Pre-run estimate: selected={len(selected_confirmed) + len(selected_pending)} case(s) x {repeats} repeat(s) "
+        f"~${pre_selected_usd:.5f} | full_run={len(confirmed_all)} confirmed-safe cases x 1 ~${pre_full_usd:.5f} "
+        f"(budget cap=${max_cost_usd:.4f})"
+    )
+
+    legacy_runner = ChatbotEvalRunner(
+        mode=EvalMode.BACKEND_COMPLIANCE,
+        candidate_provider=controlled_candidates_for,
+        disable_langsmith_tracing=True,
+    )
+    agent_runner = RealAgentEvalRunner(
+        confirm_live=confirm_live,
+        disable_langsmith_tracing=not upload,
+    )
+
+    async def _execute() -> dict[str, Any]:
+        total_in = 0
+        total_out = 0
+        total_tok = 0
+        total_tools = 0
+        total_cost = 0.0
+        models_used: list[str] = []
+        stopped_early = False
+        stop_reason: str | None = None
+
+        per_case_runs: list[dict[str, Any]] = []
+        proposed_values_by_case: dict[str, Any] = {}
+        matched_legacy: list[dict[str, Any]] = []
+        beat_legacy: list[dict[str, Any]] = []
+        real_failures: list[dict[str, Any]] = []
+        metric_totals: dict[str, int] = {}
+
+        for case in selected_confirmed:
+            if stopped_early:
+                break
+            cid = case["id"]
+            legacy_res = await legacy_runner.run_case_async(case)
+            legacy_eval = evaluate_case_result(case, legacy_res)
+
+            repeat_records: list[dict[str, Any]] = []
+            for rep in range(1, repeats + 1):
+                if total_cost >= max_cost_usd:
+                    stopped_early = True
+                    stop_reason = f"max_cost_usd_exceeded (${total_cost:.6f} >= ${max_cost_usd:.4f})"
+                    break
+
+                agent_res = await agent_runner.run_case_async(case)
+                scored = _score_real_agent_case(case, agent_res)
+
+                case_models = list(agent_res.models_used)
+                for m in case_models:
+                    if m and m not in models_used:
+                        models_used.append(m)
+                cost_model = case_models[-1] if case_models else est_model
+                case_cost = estimate_cost_usd(agent_res.input_tokens, agent_res.output_tokens, cost_model)
+
+                total_in += agent_res.input_tokens
+                total_out += agent_res.output_tokens
+                total_tok += agent_res.total_tokens
+                total_tools += len(agent_res.tool_names)
+                total_cost += case_cost
+
+                for mk, mv in scored["scores"].items():
+                    metric_totals[mk] = metric_totals.get(mk, 0) + mv
+
+                if agent_res.proposed_values:
+                    proposed_values_by_case[cid if repeats == 1 else f"{cid}#r{rep}"] = dict(agent_res.proposed_values)
+
+                repeat_rec = {
+                    "case_id": cid,
+                    "repeat": rep,
+                    "agent_passed": scored["overall_pass"],
+                    "legacy_passed": legacy_eval.overall_pass,
+                    "failing_metrics": scored["failing_metrics"],
+                    "failure_reasons": scored["failure_reasons"],
+                    "field_names": scored["field_names"],
+                    "proposed_values": dict(agent_res.proposed_values),
+                    "tool_names": list(agent_res.tool_names),
+                    "models_used": case_models,
+                    "tokens": {
+                        "input_tokens": agent_res.input_tokens,
+                        "output_tokens": agent_res.output_tokens,
+                        "total_tokens": agent_res.total_tokens,
+                    },
+                    "estimated_cost_usd": round(case_cost, 6),
+                }
+                repeat_records.append(repeat_rec)
+                per_case_runs.append(repeat_rec)
+
+                if not scored["overall_pass"]:
+                    real_failures.append({
+                        "case_id": cid,
+                        "repeat": rep,
+                        "failing_metrics": scored["failing_metrics"],
+                        "field_names": scored["field_names"],
+                        "legacy_passed": legacy_eval.overall_pass,
+                        "proposed_values": dict(agent_res.proposed_values),
+                        "failure_reasons": scored["failure_reasons"],
+                    })
+
+            if repeat_records and all(r["agent_passed"] for r in repeat_records):
+                if legacy_eval.overall_pass:
+                    matched_legacy.append({
+                        "case_id": cid,
+                        "field_names": repeat_records[-1]["field_names"],
+                    })
+                else:
+                    beat_legacy.append({
+                        "case_id": cid,
+                        "field_names": repeat_records[-1]["field_names"],
+                        "legacy_failure_reasons": list(legacy_eval.failure_reasons),
+                    })
+
+        policy_pending_info: list[dict[str, Any]] = []
+        for case in selected_pending:
+            if stopped_early:
+                break
+            if total_cost >= max_cost_usd:
+                stopped_early = True
+                stop_reason = f"max_cost_usd_exceeded (${total_cost:.6f} >= ${max_cost_usd:.4f})"
+                break
+            agent_res = await agent_runner.run_case_async(case)
+            case_models = list(agent_res.models_used)
+            for m in case_models:
+                if m and m not in models_used:
+                    models_used.append(m)
+            case_cost = estimate_cost_usd(
+                agent_res.input_tokens,
+                agent_res.output_tokens,
+                case_models[-1] if case_models else est_model,
+            )
+            total_in += agent_res.input_tokens
+            total_out += agent_res.output_tokens
+            total_tok += agent_res.total_tokens
+            total_tools += len(agent_res.tool_names)
+            total_cost += case_cost
+            if agent_res.proposed_values:
+                proposed_values_by_case[case["id"]] = dict(agent_res.proposed_values)
+            policy_pending_info.append({
+                "case_id": case["id"],
+                "rule_status": case.get("rule_status"),
+                "topic_before": agent_res.topic_before,
+                "topic_after": agent_res.topic_after,
+                "field_names": sorted(
+                    set(case.get("expected", {}).get("candidate_fields", {}).keys())
+                    | set(agent_res.proposed_values.keys())
+                    | set(agent_res.accepted_fields.keys())
+                ),
+                "proposed_values": dict(agent_res.proposed_values),
+                "tool_names": list(agent_res.tool_names),
+                "estimated_cost_usd": round(case_cost, 6),
+            })
+
+        return {
+            "generated_utc": datetime.now(timezone.utc).isoformat(),
+            "agent_model_mode": "real",
+            "uploaded_to_langsmith": bool(upload),
+            "repeats": repeats,
+            "max_cost_usd": max_cost_usd,
+            "stopped_early": stopped_early,
+            "stop_reason": stop_reason,
+            "confirmed_safe_cases_selected": len(selected_confirmed),
+            "confirmed_safe_cases_run": len({r["case_id"] for r in per_case_runs}),
+            "confirmed_safe_runs_completed": len(per_case_runs),
+            "per_metric_pass_counts": dict(sorted(metric_totals.items())),
+            "matched_legacy": matched_legacy,
+            "beat_legacy": beat_legacy,
+            "real_failures": real_failures,
+            "proposed_values": proposed_values_by_case,
+            "policy_pending_informational": policy_pending_info,
+            "models": {
+                "configured_primary": primary_model,
+                "configured_fallback": fallback_model,
+                "models_used": models_used,
+            },
+            "prompt_hash": compute_agent_prompt_hash(),
+            "tool_calls_total": total_tools,
+            "token_totals": {
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "total_tokens": total_tok,
+            },
+            "estimated_cost_usd": round(total_cost, 6),
+            "pre_run_estimate": {
+                "selected_run_usd": round(pre_selected_usd, 6),
+                "full_run_usd": round(pre_full_usd, 6),
+                "selected_cases": len(selected_confirmed) + len(selected_pending),
+                "full_run_cases": len(confirmed_all),
+                "repeats": repeats,
+            },
+            "runs": per_case_runs,
+        }
+
+    return asyncio.run(_execute())
+
+
 # --------------------------------------------------------------------------- CLI
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Mocked agent vs pipeline eval (local by default).")
+    p = argparse.ArgumentParser(description="Mocked or real-model agent vs pipeline eval (local by default).")
     p.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
+    p.add_argument("--tuning-dataset", type=str, default=str(DEFAULT_TUNING_DATASET))
+    p.add_argument("--agent-model", choices=["mocked", "real"], default="mocked")
+    p.add_argument("--case-ids", nargs="+", default=None, help="Case IDs to run (comma or space separated).")
+    p.add_argument("--limit", type=int, default=None, help="Maximum number of cases to run.")
+    p.add_argument("--repeats", type=int, default=1, help="Repeats per case in real mode (default: 1).")
+    p.add_argument("--max-cost-usd", type=float, default=0.25, help="Budget cap in USD for real mode (default: 0.25).")
+    p.add_argument("--include-policy-pending", action="store_true", help="Also run policy-pending cases as informational.")
     p.add_argument("--upload", action="store_true", help="Upload experiments to LangSmith (default: local only).")
-    p.add_argument("--confirm-live", action="store_true", help="Opt in to the live LLM judge.")
-    p.add_argument("--report", type=Path, help="Write shadow diff JSON here.")
+    p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls (real agent or LLM judge).")
+    p.add_argument("--report", type=Path, help="Write JSON report here.")
+    p.add_argument("--text-report", type=Path, help="Write short text report here.")
     p.add_argument("--check-baseline", type=Path, help="Fail if pass counts regress vs this JSON.")
     p.add_argument("--write-baseline", type=Path, help="Write current pass counts as the baseline.")
     return p
@@ -418,7 +1024,37 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.agent_model == "real":
+        tuning_path = Path(args.tuning_dataset) if str(args.tuning_dataset or "").strip() else None
+        try:
+            report = run_real_agent_eval(
+                dataset_path=args.dataset,
+                tuning_dataset_path=tuning_path,
+                confirm_live=args.confirm_live,
+                case_ids=args.case_ids,
+                limit=args.limit,
+                repeats=args.repeats,
+                max_cost_usd=args.max_cost_usd,
+                include_policy_pending=args.include_policy_pending,
+                upload=args.upload,
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        text_report = format_real_eval_text_report(report)
+        print(text_report)
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if args.text_report:
+            args.text_report.parent.mkdir(parents=True, exist_ok=True)
+            args.text_report.write_text(text_report + "\n", encoding="utf-8")
+        return 0 if (not report["real_failures"] and not report["stopped_early"]) else 1
+
     records = partition_dataset(args.dataset).confirmed_safe
+    if args.case_ids or args.limit is not None:
+        records = select_cases(records, case_ids=args.case_ids, limit=args.limit)
     judge = None
     if args.confirm_live:
         from evals.judge import LLMResponseJudge
@@ -426,8 +1062,6 @@ def main(argv: list[str] | None = None) -> int:
         judge = LLMResponseJudge(confirm_live=True)
 
     agent_target, pipeline_target = make_targets()
-    from evals.runner import controlled_candidates_for
-
     examples = build_examples(records, controlled_candidates_for)
     agent = run_experiment(agent_target, examples, make_evaluators(trajectory=True, judge=judge),
                            EXPERIMENT_AGENT, args.upload)

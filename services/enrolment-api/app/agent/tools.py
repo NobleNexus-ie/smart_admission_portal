@@ -22,9 +22,12 @@ from app.services.chatbot_validation import (
     APPLICATION_REQUIRED_FIELDS,
     CHATBOT_FIELDS,
     check_grade_age_fit,
+    extract_grade_mentions,
     merge_validated_fields,
+    normalize_grade_value,
     validate_field,
 )
+from app.services.chatbot_validation import grade_input_issue_from_message
 
 logger = logging.getLogger(__name__)
 
@@ -103,12 +106,19 @@ def _norm(text: str) -> str:
 
 
 def _grounded(field_name: str, value: str, message: str) -> bool:
-    """Parent-supplied names/phones must literally appear in the current turn."""
+    """Parent-supplied names/phones/grades must literally match what the parent stated."""
     if field_name in _GROUNDED_TEXT_FIELDS:
         msg = _norm(message)
         return all(tok in msg for tok in _norm(value).split())
     if field_name == "emergency_contact_phone":
         return re.sub(r"\D", "", value)[-10:] in re.sub(r"\D", "", message)
+    if field_name == "grade_applying_for":
+        if grade_input_issue_from_message(message):
+            return True
+        canonical = normalize_grade_value(value)
+        if canonical is None:
+            return True
+        return canonical in extract_grade_mentions(message)
     return True
 
 
@@ -356,8 +366,9 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
 
     @tool("advance_topic", args_schema=NoArgs)
     def advance_topic() -> dict:
-        """Move to the next topic. Refuses (returns blocked + missing) unless every
-        field of the current topic is filled or declined. Code decides, not you."""
+        """Call advance_topic only when TOPIC COMPLETE is shown. Move to the next topic.
+        Refuses (returns blocked + missing) unless every field of the current topic is
+        filled or declined. Code decides, not you."""
         try:
             svc = _svc()
             try:

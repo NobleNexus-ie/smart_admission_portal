@@ -84,6 +84,7 @@ _SAFE_CODES = frozenset({
     "invalid_value", "contextual_validation_failed",
     "parent_name_not_student_name", "ambiguous_student_name",
     "ambiguous_student_referent", "ambiguous_referent",
+    "required_field_cannot_be_declined",
 })
 _SAFE_OPERATIONS = frozenset({
     "chatbot_session_flush", "chatbot_session_commit", "db_commit",
@@ -135,7 +136,7 @@ _FALLBACK_REASONS = frozenset({
     "google_failed_try_rule_based_fallback", "all_ai_providers_failed",
 })
 _FAILURE_CATEGORIES = frozenset({
-    "configuration", "model_not_found", "timeout", "authentication", "rate_limit", "network",
+    "configuration", "dependency_missing", "model_not_found", "timeout", "authentication", "rate_limit", "network",
     "malformed_response", "unexpected",
 })
 

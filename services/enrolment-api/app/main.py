@@ -52,6 +52,25 @@ security = HTTPBearer(auto_error=False)
 _LANGSMITH_FLUSH_TIMEOUT_SECONDS = 5.0
 
 
+def _check_agent_imports() -> bool:
+    """Verify agent dependencies can be imported at startup when AGENT_MODE != off."""
+    from app.services.chatbot_observability import normalized_agent_mode
+
+    if normalized_agent_mode() == "off":
+        return True
+    try:
+        import app.agent.agent  # noqa: F401
+        import app.agent.model  # noqa: F401
+        import app.agent.tools  # noqa: F401
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Agent imports unavailable (%s); falling back to legacy pipeline",
+            type(exc).__name__,
+        )
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Create tables if they do not exist
@@ -71,6 +90,8 @@ async def lifespan(_app: FastAPI):
         logger.info("LLM providers warmed up: %s", ", ".join(warmed) if warmed else "none")
     except Exception as exc:
         logger.warning("LLM warmup skipped: %s", exc)
+
+    _check_agent_imports()
 
     yield
     try:
