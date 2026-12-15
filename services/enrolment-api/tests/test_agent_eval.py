@@ -261,3 +261,108 @@ def test_real_agent_eval_offline_report_buckets_budget_and_policy_pending(monkey
     assert [c["case_id"] for c in pp_data["beat_legacy"]] == ["AT009"]
     assert [c["case_id"] for c in pp_data["policy_pending_informational"]] == ["AT003"]
     assert pp_data["confirmed_safe_cases_run"] == 1
+
+
+def test_real_agent_eval_local_report_records_reply_and_rejections_without_trace_leaks(monkeypatch, tmp_path):
+    import uuid
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from app.agent import agent as agent_mod
+    from app.agent import model as model_mod
+    from app.config import get_settings
+    from tests.test_chatbot_observability import _install_offline_langsmith_client
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-synthetic-eval")
+    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "dev")
+
+    canary_reply_valid = "CANARY_REPLY_SAVED_ARJUN_KUMAR What is your child's date of birth?"
+    canary_reply_rejected = "CANARY_REPLY_INVALID_DOB_31_FEB_2015"
+
+    class _LocalReportFakeModel(BaseChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            last_human = next((str(m.content) for m in reversed(messages) if isinstance(m, HumanMessage)), "")
+            last_tool = getattr(messages[-1], "type", "") == "tool"
+            meta = {"model_name": "gpt-4o-mini"}
+            usage = {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}
+
+            if last_tool:
+                reply = canary_reply_rejected if "31 February 2015" in last_human else canary_reply_valid
+                msg = AIMessage(content=reply, response_metadata=meta, usage_metadata=usage)
+            elif "Arjun Kumar" in last_human:
+                msg = AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "propose_fields",
+                        "args": {"fields": {"student_full_name": "Arjun Kumar"}, "evidence": "Arjun Kumar"},
+                        "id": uuid.uuid4().hex[:12],
+                    }],
+                    response_metadata=meta,
+                    usage_metadata=usage,
+                )
+            elif "31 February 2015" in last_human:
+                msg = AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "propose_fields",
+                        "args": {"fields": {"date_of_birth": "31 February 2015"}, "evidence": "31 February 2015"},
+                        "id": uuid.uuid4().hex[:12],
+                    }],
+                    response_metadata=meta,
+                    usage_metadata=usage,
+                )
+            else:
+                msg = AIMessage(content="Please clarify.", response_metadata=meta, usage_metadata=usage)
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        @property
+        def _llm_type(self) -> str:
+            return "local-report-fake-model"
+
+    fake = _LocalReportFakeModel()
+    monkeypatch.setattr(model_mod, "build_model", lambda *_a, **_kw: fake)
+    monkeypatch.setattr(model_mod, "fallback_middleware", lambda *_a, **_kw: [])
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: fake)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+
+    report_path = tmp_path / "real_report_with_reply_and_rejections.json"
+    rc = ae.main([
+        "--agent-model", "real",
+        "--confirm-live",
+        "--upload",
+        "--case-ids", "PC001,PC043",
+        "--report", str(report_path),
+    ])
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    runs_by_id = {r["case_id"]: r for r in report["runs"]}
+
+    assert runs_by_id["PC001"]["reply"]
+    assert canary_reply_valid in runs_by_id["PC001"]["reply"]
+    assert runs_by_id["PC001"]["rejections"] == {}
+
+    assert runs_by_id["PC043"]["reply"]
+    assert canary_reply_rejected in runs_by_id["PC043"]["reply"]
+    assert runs_by_id["PC043"]["rejections"] == {"date_of_birth": "invalid_calendar_date"}
+
+    # Traces must never contain raw parent/student values or assistant reply text.
+    assert captured_runs
+    captured_text = repr(captured_runs)
+    for sensitive in (
+        "Arjun Kumar",
+        "31 February 2015",
+        "2015-03-15",
+        canary_reply_valid,
+        canary_reply_rejected,
+    ):
+        assert sensitive not in captured_text

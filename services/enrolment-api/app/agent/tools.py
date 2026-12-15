@@ -52,6 +52,7 @@ class AgentContext:
     rejected_attempts: dict[str, str] = field(default_factory=dict)  # this turn: field -> raw value
     pending_rejections: dict[str, dict[str, str]] = field(default_factory=dict)  # prior unresolved
     allow_bare_name: bool = True
+    awaiting_field: str | None = None
     selected_school_ids: list[str] = field(default_factory=list)  # staged school IDs
     already_submitted_school_ids: set[str] = field(default_factory=set)
     query_schools: Callable[[dict[str, str]], Any] | None = None
@@ -135,6 +136,14 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
     missing_optional = [f for f in sorted(svc.OPTIONAL_FIELDS) if not filled.get(f)]
     topic_fields = svc.TOPIC_FIELDS.get(ctx.topic, [])
     missing_in_topic = [f for f in topic_fields if not filled.get(f)]
+    next_field = missing_in_topic[0] if missing_in_topic else None
+    if (
+        next_field is None
+        and ctx.topic == "welcome"
+        and ctx.awaiting_field
+        and not filled.get(ctx.awaiting_field)
+    ):
+        next_field = ctx.awaiting_field
     snap: dict[str, Any] = {
         "topic": ctx.topic,
         "fields": filled,
@@ -142,7 +151,7 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         "missing_optional": missing_optional,
         "missing_in_topic": missing_in_topic,
         "topic_complete": ctx.topic in svc.TOPIC_FIELDS and not missing_in_topic,
-        "next_field": missing_in_topic[0] if missing_in_topic else None,
+        "next_field": next_field,
         "rejected_this_turn": dict(ctx.rejections),
         "pending_rejections": {
             k: dict(v) for k, v in ctx.pending_rejections.items() if isinstance(v, dict)
@@ -270,7 +279,11 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         (for example "6th" or "6") while grade_applying_for in `fields` uses the canonical form.
         Code validates every value; rejected values are never stored and keep the
         previous valid value. Returns accepted, rejected{field: reason}, and the
-        updated application state snapshot."""
+        updated application state snapshot.
+        Always call this when the parent states a concrete value or correction for any
+        field (even outside the current topic or if it looks invalid), with an exact
+        quote in evidence; never infer or complete vague phrases like an approximate age
+        or relative class."""
         try:
             ev_norm = _norm(evidence)
             msg_norm = _norm(ctx.user_message)

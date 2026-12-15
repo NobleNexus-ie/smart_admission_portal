@@ -155,7 +155,8 @@ def _resolve_awaiting_field(
         return _get_awaiting_field(app_data)
     if not has_prior_assistant_turn:
         return None
-    return _next_missing_field_for_topic(topic, app_data or {})
+    derived_topic = "student_details" if topic == "welcome" else topic
+    return _next_missing_field_for_topic(derived_topic, app_data or {})
 
 
 def _format_saved_acknowledgement(
@@ -2105,6 +2106,7 @@ class ChatbotService:
         mode: str,
         *,
         allow_bare_name: bool | None = None,
+        awaiting_field: str | None = None,
         failed_providers: dict[str, str] | None = None,
     ) -> dict | None:
         """AGENT_MODE hook. Returns a response, or None to run the legacy turn.
@@ -2131,18 +2133,17 @@ class ChatbotService:
             cached_submitted = set(str(x) for x in (app_data.get("_already_submitted_school_ids") or []))
 
             ctx: AgentContext
-            if allow_bare_name is None:
+            if awaiting_field is None:
                 has_prior_assistant = any(
                     entry.get("role") == "assistant" for entry in history
                 )
-                allow_bare_name = (
-                    _resolve_awaiting_field(
-                        session.current_topic,
-                        session.application_data,
-                        has_prior_assistant_turn=has_prior_assistant,
-                    )
-                    == "student_full_name"
+                awaiting_field = _resolve_awaiting_field(
+                    session.current_topic,
+                    session.application_data,
+                    has_prior_assistant_turn=has_prior_assistant,
                 )
+            if allow_bare_name is None:
+                allow_bare_name = awaiting_field == "student_full_name"
 
             async def _after_agent_commit(reply_text: str) -> None:
                 nonlocal committed_response
@@ -2163,6 +2164,7 @@ class ChatbotService:
                 user_message=message,
                 topic=session.current_topic,
                 allow_bare_name=allow_bare_name,
+                awaiting_field=awaiting_field,
                 pending_rejections=pending_rc,
                 selected_school_ids=list(before_schools),
                 already_submitted_school_ids=cached_submitted,
@@ -2962,6 +2964,7 @@ class ChatbotService:
                 message,
                 agent_mode,
                 allow_bare_name=allow_bare_student_name,
+                awaiting_field=awaiting_field,
                 failed_providers=turn_failed_providers,
             )
             if agent_response is not None:

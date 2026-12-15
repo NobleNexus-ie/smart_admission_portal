@@ -69,13 +69,37 @@ def _state_prompt(ctx: AgentContext):
                 f"Rule: A short or bare reply answers {next_field}; never assign it to a different field."
             )
             parts.append(
-                "Do not call advance_topic yet; call advance_topic only when the topic complete banner is shown "
-                "(all fields in this topic, including optional ones, must be answered or declined first)."
+                "Exception: If the parent explicitly names or states a concrete value for another field "
+                "(even in another topic, e.g. grade_applying_for or previous_school_name), "
+                "call propose_fields for that field with an exact quote as evidence."
             )
+            if snap["topic"] != "welcome":
+                parts.append(
+                    "Do not call advance_topic yet; call advance_topic only when the topic complete banner is shown "
+                    "(all fields in this topic, including optional ones, must be answered or declined first)."
+                )
         elif snap.get("topic_complete"):
             parts.append(
                 "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
             )
+        if snap["topic"] == "welcome":
+            if not snap["fields"].get("student_full_name"):
+                parts.append(
+                    "Welcome: If the parent gives a child's name to apply for (e.g. 'apply for Krish'), "
+                    "record it as student_full_name via propose_fields with an exact quote as evidence, "
+                    "then call advance_topic to move to student_details."
+                )
+            else:
+                parts.append(
+                    "Welcome: student_full_name is recorded; call advance_topic now to move to student_details."
+                )
+        parts.append(
+            "Corrections & validation: Whenever the parent states a concrete value or correction for any field "
+            "(including an already-saved field), always call propose_fields with that stated value and exact quote "
+            "as evidence even if it looks invalid so code validates it, preserves the prior value, and records the "
+            "rejection. Never infer, guess, or complete a value when the parent only gives an approximate age or "
+            "vague/relative phrase."
+        )
         return "\n".join(parts)
 
     _prompt.trace_policy = TRACE_POLICY

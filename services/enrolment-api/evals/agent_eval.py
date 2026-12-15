@@ -154,6 +154,7 @@ class AgentCaseRunResult(CaseRunResult):
     total_tokens: int = 0
     models_used: list[str] = field(default_factory=list)
     proposed_values: dict[str, Any] = field(default_factory=dict)
+    agent_rejections: dict[str, str] = field(default_factory=dict)
     agent_failed: bool = False
 
 
@@ -193,6 +194,7 @@ def _build_agent_case_result(
             if m and m not in models_used:
                 models_used.append(m)
     proposed_values = dict(final.get("proposed_values", {})) if final else {}
+    agent_rejections = dict(final.get("rejections", {})) if final else {}
 
     extras = dict(
         tool_names=list(final["tools"]) if final else [],
@@ -212,6 +214,7 @@ def _build_agent_case_result(
         total_tokens=total_tok,
         models_used=models_used,
         proposed_values=proposed_values,
+        agent_rejections=agent_rejections,
         agent_failed=bool(final and final.get("agent_failed")),
     )
     return AgentCaseRunResult(**{f.name: getattr(base, f.name) for f in dataclasses.fields(CaseRunResult)}, **extras)
@@ -248,7 +251,7 @@ class AgentEvalRunner(ChatbotEvalRunner):
                 "confirm": bool(chatbot_service._CONFIRM_RE.match(ctx.user_message)),
                 "limit_hit": False, "leak": False, "tools": [],
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "models_used": [], "proposed_values": {}, "agent_failed": False,
+                "models_used": [], "proposed_values": {}, "rejections": {}, "agent_failed": False,
             }
             turns.append(rec)
             fields0, topic0 = copy.deepcopy(ctx.fields), ctx.topic
@@ -267,6 +270,7 @@ class AgentEvalRunner(ChatbotEvalRunner):
             finally:
                 rec["tools"] = list(model.emitted)
             rec["limit_hit"] = res.limit_hit
+            rec["rejections"] = dict(res.rejections)
             rec["leak"] = res.limit_hit and (
                 ctx.fields != fields0 or ctx.topic != topic0 or list(ctx.selected_school_ids) != schools0
             )
@@ -321,7 +325,7 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
                 "confirm": bool(chatbot_service._CONFIRM_RE.match(ctx.user_message)),
                 "limit_hit": False, "leak": False, "tools": [],
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "models_used": [], "proposed_values": {}, "agent_failed": False,
+                "models_used": [], "proposed_values": {}, "rejections": {}, "agent_failed": False,
                 "failed_providers": {},
             }
             turns.append(rec)
@@ -345,6 +349,7 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
                 raise
             rec["tools"] = list(res.tool_names)
             rec["limit_hit"] = res.limit_hit
+            rec["rejections"] = dict(res.rejections)
             rec["leak"] = res.limit_hit and (
                 ctx.fields != fields0 or ctx.topic != topic0 or list(ctx.selected_school_ids) != schools0
             )
@@ -353,6 +358,7 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
             rec["total_tokens"] = res.total_tokens
             rec["models_used"] = list(res.models_used)
             rec["proposed_values"] = dict(res.proposed_values)
+            rec["rejections"] = dict(res.rejections)
             rec["failed_providers"] = dict(ctx.failed_providers)
             return res
 
@@ -883,6 +889,11 @@ def run_real_agent_eval(
                     "failure_reasons": scored["failure_reasons"],
                     "field_names": scored["field_names"],
                     "proposed_values": dict(agent_res.proposed_values),
+                    "rejections": {
+                        **dict(agent_res.agent_rejections),
+                        **dict(agent_res.validation_reasons),
+                    },
+                    "reply": agent_res.response_text,
                     "tool_names": list(agent_res.tool_names),
                     "models_used": case_models,
                     "tokens": {

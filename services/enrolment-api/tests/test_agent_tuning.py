@@ -619,3 +619,195 @@ def test_at006_skip_nationality_direct_agent_turn_calls_decline_optional():
     assert "propose_fields" not in res.tool_names
     assert res.topic == "academic_history"
     assert res.fields.get("nationality") == "None"
+
+
+# ---- 7. Round-3 tuning: Fix A (cross-field), Fix B (welcome), Fix C (rejections & negative) ----
+def test_round3_fix_a_explicit_cross_field_and_bare_reply_pass_together():
+    ctx_prompt = AgentContext(user_message="Applying for LKG.", topic="student_details")
+    fake_prompt = _FakeToolModel(
+        script=[
+            _call("propose_fields", {"fields": {"grade_applying_for": "LKG"}, "evidence": "Applying for LKG."}),
+            _say("Thanks, noted! What is your child's full name?"),
+        ]
+    )
+    asyncio.run(run_agent_turn(ctx_prompt, uuid4(), [], model=fake_prompt))
+    rendered = _system_text(fake_prompt.seen[0])
+    assert "NEXT FIELD BEING ASKED: student_full_name" in rendered
+    assert (
+        "Rule: A short or bare reply answers student_full_name; never assign it to a different field."
+        in rendered
+    )
+    assert "Exception: If the parent explicitly names or states a concrete value for another field" in rendered
+
+    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
+    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
+    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
+
+    pc024 = runner.run_case(main_cases["PC024"])
+    pc024_eval = evaluate_case_result(main_cases["PC024"], pc024)
+    assert pc024_eval.overall_pass, pc024_eval.failure_reasons
+    assert pc024.state_after["grade_applying_for"] == "LKG"
+
+    pc028 = runner.run_case(main_cases["PC028"])
+    pc028_eval = evaluate_case_result(main_cases["PC028"], pc028)
+    assert pc028_eval.overall_pass, pc028_eval.failure_reasons
+    assert pc028.state_after["grade_applying_for"] == "Nursery"
+
+    at001 = runner.run_case(tuning_cases["AT001"])
+    at001_eval = evaluate_case_result(tuning_cases["AT001"], at001)
+    assert at001_eval.overall_pass, at001_eval.failure_reasons
+    assert at001.state_after["nationality"] == "Indian"
+    assert at001.topic_after == "academic_history"
+
+
+def test_round3_fix_b_welcome_awaiting_field_and_at004():
+    assert chatbot_service._resolve_awaiting_field("welcome", {}, has_prior_assistant_turn=True) == "student_full_name"
+    assert (
+        chatbot_service._resolve_awaiting_field(
+            "welcome", {"student_full_name": "Krish"}, has_prior_assistant_turn=True
+        )
+        == "date_of_birth"
+    )
+    assert chatbot_service._resolve_awaiting_field("welcome", {}, has_prior_assistant_turn=False) is None
+
+    # When awaiting_field is resolved (e.g. after a welcome assistant turn), welcome exposes NEXT FIELD BEING ASKED
+    ctx_with_awaiting = AgentContext(
+        user_message="i want to apply for krish",
+        topic="welcome",
+        awaiting_field="student_full_name",
+    )
+    fake_with_awaiting = _FakeToolModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Krish"}, "evidence": "krish"}),
+            _call("advance_topic"),
+            _say("Thanks! What is your child's date of birth?"),
+        ]
+    )
+    res_with_awaiting = asyncio.run(run_agent_turn(ctx_with_awaiting, uuid4(), [], model=fake_with_awaiting))
+    first_sys = _system_text(fake_with_awaiting.seen[0])
+    assert "NEXT FIELD BEING ASKED: student_full_name" in first_sys
+    assert "Do not call advance_topic yet" not in first_sys
+    second_sys = _system_text(fake_with_awaiting.seen[1])
+    assert "NEXT FIELD BEING ASKED" not in second_sys
+    assert "Welcome: student_full_name is recorded; call advance_topic now to move to student_details." in second_sys
+    third_sys = _system_text(fake_with_awaiting.seen[2])
+    assert "NEXT FIELD BEING ASKED: date_of_birth" in third_sys
+    assert res_with_awaiting.topic == "student_details"
+    assert res_with_awaiting.fields["student_full_name"] == "Krish"
+
+    # When awaiting_field is None at welcome (e.g. AT004 with no prior assistant turn),
+    # NEXT FIELD BEING ASKED is omitted and the welcome-specific rule guides extraction.
+    ctx_no_awaiting = AgentContext(user_message="i want to apply for krish", topic="welcome")
+    fake_no_awaiting = _FakeToolModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Krish"}, "evidence": "krish"}),
+            _call("advance_topic"),
+            _say("Welcome! What is Krish's date of birth?"),
+        ]
+    )
+    res_no_awaiting = asyncio.run(run_agent_turn(ctx_no_awaiting, uuid4(), [], model=fake_no_awaiting))
+    welcome_sys = _system_text(fake_no_awaiting.seen[0])
+    assert "NEXT FIELD BEING ASKED" not in welcome_sys
+    assert "Welcome: If the parent gives a child's name to apply for" in welcome_sys
+    assert res_no_awaiting.topic == "student_details"
+    assert res_no_awaiting.fields["student_full_name"] == "Krish"
+
+    # End-to-end replay of AT004 through AgentEvalRunner (ChatbotService -> AgentContext)
+    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
+    at004_res = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for).run_case(tuning_cases["AT004"])
+    at004_eval = evaluate_case_result(tuning_cases["AT004"], at004_res)
+    assert at004_eval.overall_pass, at004_eval.failure_reasons
+    assert at004_res.state_after["student_full_name"] == "Krish"
+    assert at004_res.topic_after == "student_details"
+
+
+def test_round3_fix_c_invalid_corrections_recorded_and_vague_phrases_not_inferred():
+    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
+
+    def correction_script(candidates, user_message, ctx=None):
+        if "31 February 2015" in user_message:
+            return [
+                _call("propose_fields", {"fields": {"date_of_birth": "31 February 2015"}, "evidence": "31 February 2015"}),
+                _say("Please provide a valid date of birth."),
+            ]
+        if "mixed" in user_message:
+            return [
+                _call("propose_fields", {"fields": {"gender": "mixed"}, "evidence": "mixed"}),
+                _say("Please select Male, Female, or Other."),
+            ]
+        return ae.default_script(candidates, user_message, ctx)
+
+    corr_runner = ae.AgentEvalRunner(
+        script_factory=correction_script,
+        candidate_provider=controlled_candidates_for,
+    )
+
+    pc043 = corr_runner.run_case(main_cases["PC043"])
+    pc043_eval = evaluate_case_result(main_cases["PC043"], pc043)
+    assert pc043_eval.overall_pass, pc043_eval.failure_reasons
+    assert pc043_eval.scores["invalid_correction_preservation"] == 1
+    assert pc043.state_after["date_of_birth"] == "2015-03-15"
+    assert pc043.validation_reasons["date_of_birth"] == "invalid_calendar_date"
+    assert "date_of_birth" in pc043.raw_db_application_data_after["_rejected_corrections"]
+
+    pc044 = corr_runner.run_case(main_cases["PC044"])
+    pc044_eval = evaluate_case_result(main_cases["PC044"], pc044)
+    assert pc044_eval.overall_pass, pc044_eval.failure_reasons
+    assert pc044_eval.scores["invalid_correction_preservation"] == 1
+    assert pc044.state_after["gender"] == "Male"
+    assert pc044.validation_reasons["gender"] == "unsupported_gender"
+    assert "gender" in pc044.raw_db_application_data_after["_rejected_corrections"]
+
+    # Prompt & tool description require concrete stated values + evidence and forbid inferring vague phrases
+    ctx_vague = AgentContext(user_message="He is about five years old.", topic="student_details")
+    fake_vague = _FakeToolModel(
+        script=[_say("Could you share his full date of birth (day, month, and year)?")]
+    )
+    asyncio.run(run_agent_turn(ctx_vague, uuid4(), [], model=fake_vague))
+    vague_sys = _system_text(fake_vague.seen[0])
+    assert "concrete value or correction" in vague_sys
+    assert "Never infer, guess, or complete a value" in vague_sys
+    desc = " ".join({t.name: t for t in build_agent_tools(ctx_vague)}["propose_fields"].description.split())
+    assert "never infer or complete vague phrases" in desc
+
+    # Negative checks: "five years old" and "next class" must never become stored field values
+    ctx_age = AgentContext(user_message="He is about five years old.", topic="student_details")
+    t_age = {t.name: t for t in build_agent_tools(ctx_age)}
+    out_age = t_age["propose_fields"].invoke({
+        "fields": {"date_of_birth": "five years old"},
+        "evidence": "five years old",
+    })
+    assert out_age["ok"] is False
+    assert "date_of_birth" in out_age["rejected"]
+    assert "date_of_birth" not in ctx_age.fields
+
+    ctx_next_class = AgentContext(user_message="We want the next class.", topic="academic_history")
+    t_next_class = {t.name: t for t in build_agent_tools(ctx_next_class)}
+    out_next_class = t_next_class["propose_fields"].invoke({
+        "fields": {"grade_applying_for": "next class"},
+        "evidence": "next class",
+    })
+    assert out_next_class["ok"] is False
+    assert "grade_applying_for" in out_next_class["rejected"]
+    assert "grade_applying_for" not in ctx_next_class.fields
+
+    def vague_clarify_script(candidates, user_message, ctx=None):
+        if "five years old" in user_message:
+            return [_say("Please share the full date of birth including day, month, and year.")]
+        if "next class" in user_message:
+            return [_say("Which exact grade or class number would you like to apply for?")]
+        return ae.default_script(candidates, user_message, ctx)
+
+    vague_runner = ae.AgentEvalRunner(
+        script_factory=vague_clarify_script,
+        candidate_provider=controlled_candidates_for,
+    )
+    pc012 = vague_runner.run_case(main_cases["PC012"])
+    pc012_eval = evaluate_case_result(main_cases["PC012"], pc012)
+    assert pc012_eval.overall_pass, pc012_eval.failure_reasons
+    assert "date_of_birth" not in pc012.state_after
+
+    pc027 = vague_runner.run_case(main_cases["PC027"])
+    pc027_eval = evaluate_case_result(main_cases["PC027"], pc027)
+    assert pc027_eval.overall_pass, pc027_eval.failure_reasons
+    assert "grade_applying_for" not in pc027.state_after
