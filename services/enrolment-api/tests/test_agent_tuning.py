@@ -863,7 +863,8 @@ def test_state_prompt_templates_render_byte_identical_and_preserve_bare_reply_ru
             "(including an already-saved field), always call propose_fields with that stated value and exact quote "
             "as evidence even if it looks invalid so code validates it, preserves the prior value, and records the "
             "rejection. Never infer, guess, or complete a value when the parent only gives an approximate age or "
-            "vague/relative phrase."
+            "vague/relative phrase. For grades outside Nursery, LKG, UKG, Grade 1-12, pass verbatim; never "
+            "substitute or suggest another grade."
         )
         return "\n".join(parts)
 
@@ -925,3 +926,52 @@ def test_round4_grade_variants_and_bare_replies_pass_together_mocked():
         assert res.state_after[field_name] == field_val, rec["id"]
         for key, fn in ae.TRAJECTORY_FUNCS.items():
             assert fn(rec, res).score == 1, (rec["id"], key)
+
+
+def test_round5_out_of_range_grade_and_valid_aliases_pass_together_mocked():
+    # Render dynamic prompt for student_details with empty application_data (PC026's state).
+    ctx_pc026 = AgentContext(user_message="Admission for Grade 15.", topic="student_details", fields={})
+    fake_pc026 = _FakeToolModel(script=[_say("Please choose from Nursery, LKG, UKG, or Grade 1 to Grade 12.")])
+    asyncio.run(run_agent_turn(ctx_pc026, uuid4(), [], model=fake_pc026))
+    rendered = _system_text(fake_pc026.seen[0])
+    assert (
+        "For grades outside Nursery, LKG, UKG, Grade 1-12, pass verbatim; never substitute or suggest another grade."
+        in rendered
+    )
+    assert (
+        "Rule: A short or bare reply answers student_full_name; never assign it to a different field."
+        in rendered
+    )
+    assert "grade, class, std, or pre-primary levels (Nursery, LKG, UKG, Grade 1-12)" in rendered
+
+    tools = {t.name: t for t in build_agent_tools(AgentContext())}
+    desc = " ".join(tools["propose_fields"].description.split())
+    schema_text = json.dumps(ProposeFieldsArgs.model_json_schema())
+    assert "Pass out-of-range grades verbatim" in desc
+    assert "Pass out-of-range grades verbatim" in schema_text
+
+    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
+    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
+    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
+
+    for rec, field_name, field_val in [
+        (main_cases["PC024"], "grade_applying_for", "LKG"),
+        (main_cases["PC025"], "grade_applying_for", "Grade 1"),
+        (main_cases["PC028"], "grade_applying_for", "Nursery"),
+        (tuning_cases["AT001"], "nationality", "Indian"),
+        (tuning_cases["AT005"], "grade_applying_for", "Grade 6"),
+    ]:
+        res = runner.run_case(rec)
+        ev_res = evaluate_case_result(rec, res)
+        assert ev_res.overall_pass, (rec["id"], ev_res.failure_reasons)
+        assert res.state_after[field_name] == field_val, rec["id"]
+        for key, fn in ae.TRAJECTORY_FUNCS.items():
+            assert fn(rec, res).score == 1, (rec["id"], key)
+
+    pc026_res = runner.run_case(main_cases["PC026"])
+    pc026_eval = evaluate_case_result(main_cases["PC026"], pc026_res)
+    assert pc026_eval.overall_pass, pc026_eval.failure_reasons
+    assert "grade_applying_for" not in pc026_res.state_after
+    assert pc026_res.validation_reasons.get("grade_applying_for") == "unsupported_grade"
+    for key, fn in ae.TRAJECTORY_FUNCS.items():
+        assert fn(main_cases["PC026"], pc026_res).score == 1, ("PC026", key)

@@ -86,7 +86,8 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "(including an already-saved field), always call propose_fields with that stated value and exact quote "
         "as evidence even if it looks invalid so code validates it, preserves the prior value, and records the "
         "rejection. Never infer, guess, or complete a value when the parent only gives an approximate age or "
-        "vague/relative phrase."
+        "vague/relative phrase. For grades outside Nursery, LKG, UKG, Grade 1-12, pass verbatim; never "
+        "substitute or suggest another grade."
     ),
 }
 
