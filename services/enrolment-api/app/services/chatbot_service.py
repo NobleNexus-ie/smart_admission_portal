@@ -570,6 +570,9 @@ def _build_system_prompt(session: ChatbotSession) -> str:
     )
 
 
+_START_CONVERSATION_USER_PROMPT = "(The parent has just opened the chat.)"
+
+
 def _build_messages(
     session: ChatbotSession, user_message: str | None = None
 ) -> list[dict[str, str]]:
@@ -581,6 +584,9 @@ def _build_messages(
 
     if user_message:
         messages.append({"role": "user", "content": user_message})
+
+    if not any(m["role"] != "system" for m in messages):
+        messages.append({"role": "user", "content": _START_CONVERSATION_USER_PROMPT})
 
     return messages
 
