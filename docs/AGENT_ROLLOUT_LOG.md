@@ -114,3 +114,13 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
   - `services/enrolment-api/app/agent/agent.py`: Added optional `callbacks` parameter on `run_agent_turn` and non-breaking telemetry fields (`input_tokens`, `output_tokens`, `total_tokens`, `models_used`, `proposed_values`) on `AgentTurnResult`.
   - `services/enrolment-api/evals/agent_eval.py`: Added `RealAgentEvalRunner` and `--agent-model real` (default `mocked`), requiring `--confirm-live` and API keys in env; added `--case-ids`, `--limit`, `--repeats`, `--max-cost-usd` (default `0.25` with pre-run estimate + early stop), `--include-policy-pending` (informational only), `--tuning-dataset`, `--text-report`, legacy comparison buckets (`matched_legacy`, `beat_legacy`, `real_failures`), local-only `proposed_values`, model/token/tool/prompt-hash totals, and no upload unless `--upload`.
   - `services/enrolment-api/tests/test_agent_eval.py`: Added offline patched-model tests for `--confirm-live`/API key checks, JSON + text report buckets, budget stop, `--repeats`, and `--include-policy-pending`.
+
+## 2026-12-15: Rounds 4 and 5, stability run, legacy baseline
+- Commits: a9e2da5 (round 4), ca937b3 (round 5). Prompt hash b5ba14c2580c4758. Model gpt-4o-mini.
+- Agent, real model, full 46 cases x 5 repeats: all hard gates 230/230; every pass/fail metric 230/230; cost $0.09.
+  reply_wording_expected (informational) 200/230.
+- Legacy, real_provider, 39 PC cases x 1: 33/39 passed; hard gates 39/39.
+  Failed: PC002, PC019, PC020, PC025, PC028, PC051 (agent passes all of them).
+- Gates met: hard gates, accuracy at 5 repeats, agent at least equal to legacy.
+- Open: policy knowledge base, persistent checkpointer, live chat re-checks, shadow replay, failure rate and p95 latency at scale.
+- Verdict: NO-GO for AGENT_MODE=on.
