@@ -124,3 +124,11 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Gates met: hard gates, accuracy at 5 repeats, agent at least equal to legacy.
 - Open: policy knowledge base, persistent checkpointer, live chat re-checks, shadow replay, failure rate and p95 latency at scale.
 - Verdict: NO-GO for AGENT_MODE=on.
+
+## 2026-12-16: Shadow replay, form-filling flow (synthetic data)
+- AGENT_MODE=shadow, gpt-4o-mini, prompt hash b5ba14c2580c4758. No provider or agent failures in logs.
+- 3 conversations (19, 17 and 6+ turns). hi, 6th, class 7 and class-change, ambiguous date then clear date, two fields in one message, and submit all behaved correctly.
+- Turn 4 of chat 1 had shadow_fields_match=false (legacy saved date_of_birth, agent proposed once, nothing accepted). Trace values are redacted. Not reproduced in 20 live repro trials or in 2 repeat chats. Logged as one unreproduced observation. No code change.
+- Gap: eval cases are all single-turn. Multi-turn cases (clarification after an ambiguous date) are the next evaluation work.
+- Pending: header after Start Another Application, bare new name with saved child.
+- Verdict: NO-GO for AGENT_MODE=on (policy knowledge base and persistent memory missing).
