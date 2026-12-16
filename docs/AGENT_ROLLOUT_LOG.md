@@ -132,3 +132,10 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Gap: eval cases are all single-turn. Multi-turn cases (clarification after an ambiguous date) are the next evaluation work.
 - Pending: header after Start Another Application, bare new name with saved child.
 - Verdict: NO-GO for AGENT_MODE=on (policy knowledge base and persistent memory missing).
+
+## 2026-12-16: Multi-turn evaluation, round 1
+- New: evals/agent_multiturn_dataset.jsonl (7 cases, a-f, case a in two thread variants), evals/multiturn_eval.py, tests/test_agent_multiturn_eval.py. Commit d56703c. Suite 450 tests, existing baseline unchanged at 39/39.
+- Real model gpt-4o-mini, prompt hash b5ba14c2580c4758, 7 cases x 5 repeats: 35/35 passed, final_state_match 35/35, all hard gates and per-turn metrics 70/70, cost $0.036.
+- Tool calls per case checked: no value turn passed without a call; "hi" correctly made none.
+- Turn 4 shadow mismatch not reproduced, including the variant without legacy's reply.
+- Open: only 7 multi-turn cases; Gemini path untested.
