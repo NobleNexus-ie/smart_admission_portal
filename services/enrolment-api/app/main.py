@@ -93,7 +93,23 @@ async def lifespan(_app: FastAPI):
 
     _check_agent_imports()
 
+    try:
+        from app.agent.memory import init_checkpointer
+
+        await init_checkpointer()
+    except Exception as exc:
+        logger.warning(
+            "Persistent checkpointer init skipped (%s); using InMemorySaver",
+            type(exc).__name__,
+        )
+
     yield
+    try:
+        from app.agent.memory import close_checkpointer
+
+        await close_checkpointer()
+    except Exception as exc:
+        logger.warning("Persistent checkpointer close failed (%s)", type(exc).__name__)
     try:
         from app.services.chatbot_observability import _langsmith_client
 

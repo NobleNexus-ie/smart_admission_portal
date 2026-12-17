@@ -2117,6 +2117,26 @@ class ChatbotService:
         on a copy with writes disabled and always returns None.
         """
         committed_response: dict | None = None
+        ctx: AgentContext | None = None
+
+        def _record_agent_success() -> None:
+            failures = (
+                [{"provider": p, "category": c} for p, c in ctx.failed_providers.items()]
+                if ctx is not None
+                else []
+            )
+            provider = (
+                "google"
+                if (ctx is not None and "openai" in ctx.failed_providers and settings.GOOGLE_API_KEY)
+                else _provider_name()
+            )
+            record_chatbot_execution(
+                final_provider=provider,
+                execution_status="success",
+                provider_failures=failures,
+                fallback_depth=len(failures),
+            )
+
         try:
             from app.agent.agent import run_agent_turn
             from app.agent.tools import AgentContext
@@ -2132,7 +2152,6 @@ class ChatbotService:
             before_schools = list(app_data.get("_selected_school_ids") or [])
             cached_submitted = set(str(x) for x in (app_data.get("_already_submitted_school_ids") or []))
 
-            ctx: AgentContext
             if awaiting_field is None:
                 has_prior_assistant = any(
                     entry.get("role") == "assistant" for entry in history
@@ -2181,6 +2200,13 @@ class ChatbotService:
                 agent_mode=mode,
             )
         except Exception as exc:  # noqa: BLE001 - any agent failure => legacy turn
+            if committed_response is not None:
+                logger.warning(
+                    "agent turn failed post-commit (%s); returning committed response",
+                    type(exc).__name__,
+                )
+                _record_agent_success()
+                return committed_response
             category = _provider_failure_category(exc)
             record_agent_fallback(failure_category=category, mode=mode)
             logger.warning("agent turn failed (%s); using legacy pipeline", category, exc_info=True)
@@ -2203,21 +2229,7 @@ class ChatbotService:
             )
             return None
 
-        agent_failures = [
-            {"provider": p, "category": c}
-            for p, c in ctx.failed_providers.items()
-        ]
-        agent_provider = (
-            "google"
-            if ("openai" in ctx.failed_providers and settings.GOOGLE_API_KEY)
-            else _provider_name()
-        )
-        record_chatbot_execution(
-            final_provider=agent_provider,
-            execution_status="success",
-            provider_failures=agent_failures,
-            fallback_depth=len(agent_failures),
-        )
+        _record_agent_success()
         if result.limit_hit:
             if "_awaiting_field" not in app_data:
                 _set_awaiting_field(

@@ -10,8 +10,10 @@ from app.agent.guardrails import (
     redact_trace_payload,
 )
 from app.agent.memory import (
+    close_checkpointer,
     get_checkpointer,
     history_to_messages,
+    init_checkpointer,
     reset_checkpointer,
     thread_config,
     thread_is_empty,
@@ -46,9 +48,11 @@ __all__ = [
     "build_model_with_fallbacks",
     "build_models",
     "build_openai_model",
+    "close_checkpointer",
     "fallback_middleware",
     "get_checkpointer",
     "history_to_messages",
+    "init_checkpointer",
     "persistence_gate",
     "redact_metadata",
     "redact_text",

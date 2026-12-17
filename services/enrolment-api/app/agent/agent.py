@@ -188,6 +188,7 @@ def build_agent(
     checkpointer=None,
     retriever: PolicyRetriever | None = None,
     extra_middleware: list[Any] | None = None,
+    shadow: bool = False,
 ):
     settings = get_settings()
     fallbacks = extra_middleware if extra_middleware is not None else (
@@ -204,7 +205,11 @@ def build_agent(
             *fallbacks,
             _RecordProviderFailureMiddleware(ctx),
         ],
-        checkpointer=checkpointer if checkpointer is not None else memory.get_checkpointer(),
+        checkpointer=(
+            checkpointer
+            if checkpointer is not None
+            else memory.get_checkpointer(shadow=shadow)
+        ),
         name="parent_admissions_agent",
     )
 
@@ -293,14 +298,16 @@ async def run_agent_turn(
     """Run one parent turn. ``ctx.user_message`` is the current parent message and
     ``prior_history`` the stored history WITHOUT it (used only to seed a new thread)."""
     settings = get_settings()
+    effective_mode = agent_mode or ("shadow" if thread_prefix == "shadow:" else normalized_agent_mode())
+    is_shadow = effective_mode == "shadow" or thread_prefix.startswith("shadow:")
     agent = build_agent(
         ctx,
         model=model,
         checkpointer=checkpointer,
         retriever=retriever,
         extra_middleware=extra_middleware,
+        shadow=is_shadow,
     )
-    effective_mode = agent_mode or ("shadow" if thread_prefix == "shadow:" else normalized_agent_mode())
     model_name = resolve_model_name(model=model, settings=settings)
     config = memory.thread_config(session_id, prefix=thread_prefix)
     config["recursion_limit"] = 50

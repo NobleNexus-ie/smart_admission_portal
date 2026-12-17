@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     AGENT_MODE: str = "off"
     AGENT_MAX_TOOL_CALLS: int = 8
     AGENT_MAX_TOKENS: int = 400
+    AGENT_PERSISTENT_CHECKPOINTER: bool = False
+    AGENT_CHECKPOINT_POOL_MIN: int = 1
+    AGENT_CHECKPOINT_POOL_MAX: int = 5
+    AGENT_CHECKPOINT_CONNECT_TIMEOUT: float = 5.0
+    AGENT_CHECKPOINT_RETENTION_DAYS: int = 30
     APP_ENV: str = "dev"
     LANGSMITH_TRACING: bool = False
     LANGSMITH_API_KEY: str = ""
