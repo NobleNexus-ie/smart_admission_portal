@@ -145,3 +145,6 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Suite 463 passed, 1 skipped; mocked baseline 39/39. Integration test against dev Postgres passed.
 - Open: docker image check, alembic current, enabling the flag in dev, PII-at-rest review before production, scheduling the cleanup script.
 - The review-summary change (chatbot_service.py helpers, 3 other files) was NOT part of this commit and is still uncommitted; its test fails.
+
+## 2026-12-16: Phase 3 deployed to dev (flag off)
+- Image has psycopg, psycopg-pool and langgraph-checkpoint-postgres; alembic head 20261216_0001; AGENT_MODE=shadow, AGENT_PERSISTENT_CHECKPOINTER=False; no errors in logs.
