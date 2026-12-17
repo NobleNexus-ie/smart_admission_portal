@@ -595,7 +595,7 @@ def _turn_classification_tags(final_provider: Any, fallback_depth: Any) -> list[
         provider_tag = "provider:none"
 
     if provider_tag == "provider:none":
-        return [provider_tag, "turn:deterministic"]
+        return [provider_tag, "turn:deterministic", "fallback:none"]
 
     fallback_tag = (
         "fallback:used"

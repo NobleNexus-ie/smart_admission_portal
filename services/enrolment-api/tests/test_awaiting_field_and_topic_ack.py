@@ -877,3 +877,55 @@ def test_every_bot_question_path_sets_or_derives_awaiting_field(monkeypatch):
         assert s_lim.application_data.get("_awaiting_field") == "date_of_birth"
     finally:
         memory.reset_checkpointer()
+
+
+def test_review_summary_order_and_labels_with_controlled_state(monkeypatch):
+    session = ChatSession({
+        "input": {
+            "current_topic": "additional_info",
+            "application_data": {
+                # Deliberately scrambled dict insertion order
+                "previous_board": "None",
+                "emergency_contact_phone": "+919876543210",
+                "medical_conditions": "None",
+                "gender": "Male",
+                "nationality": None,
+                "grade_applying_for": "Grade 4",
+                "student_full_name": "Aarav Sharma",
+                "previous_school_name": None,
+                "emergency_contact_name": "Priya Sharma",
+                "date_of_birth": "2016-05-14",
+                "_awaiting_field": "special_needs",
+            },
+            "conversation_history": [
+                {"role": "assistant", "content": chatbot_service._FIELD_PROMPTS["special_needs"]},
+            ],
+        }
+    })
+    client, _ = make_api(ChatDB(session), monkeypatch, extracted_fields={})
+    resp = client.post(
+        "/api/v1/chatbot/respond",
+        json={"session_id": str(session.id), "message": "no"},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["current_topic"] == "review"
+
+    msg = payload["message"]
+    summary_body = msg.split("All details collected! Here's a summary:\n", 1)[1].split(
+        "\n\nPlease review and click 'Select Schools' to continue.", 1
+    )[0]
+    assert summary_body.splitlines() == [
+        "  Full Name: Aarav Sharma",
+        "  Date of Birth: 2016-05-14",
+        "  Gender: Male",
+        "  Grade Applying For: Grade 4",
+        "  Emergency Contact: Priya Sharma",
+        "  Emergency Phone: +919876543210",
+        "  Nationality (Optional): Not provided",
+        "  Previous School (Optional): Not provided",
+        "  Previous Board (Optional): Not provided",
+        "  Previous Marks (Optional): Not provided",
+        "  Medical Conditions (Optional): None",
+        "  Special Needs (Optional): None",
+    ]

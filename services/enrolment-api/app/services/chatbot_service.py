@@ -116,6 +116,47 @@ _INTERNAL_KEYS = {
 _ORDERED_ALL_FIELDS: tuple[str, ...] = tuple(
     field for fields in TOPIC_FIELDS.values() for field in fields
 )
+_NONE_ANSWER_FIELDS = {"medical_conditions", "special_needs"}
+_REVIEW_FIELD_LABELS: dict[str, str] = {
+    "student_full_name": "Full Name",
+    "date_of_birth": "Date of Birth",
+    "previous_school_name": "Previous School",
+    "emergency_contact_name": "Emergency Contact",
+    "emergency_contact_phone": "Emergency Phone",
+}
+
+
+def _ordered_review_fields() -> tuple[str, ...]:
+    """Return fields in form order: required fields first, then optionals, each in TOPIC_FIELDS order."""
+    return tuple(
+        [f for f in _ORDERED_ALL_FIELDS if f in REQUIRED_FIELDS]
+        + [f for f in _ORDERED_ALL_FIELDS if f in OPTIONAL_FIELDS]
+    )
+
+
+def _format_review_summary_lines(
+    fields: dict[str, Any],
+    *,
+    prefix: str = "  ",
+    include_optional_tag: bool = True,
+) -> list[str]:
+    """Format review summary lines matching the review card order, labels, and empty/None semantics."""
+    lines: list[str] = []
+    for f in _ordered_review_fields():
+        label = _REVIEW_FIELD_LABELS.get(f) or f.replace("_", " ").title()
+        is_optional = f in OPTIONAL_FIELDS
+        raw_val = fields.get(f)
+        is_empty = not raw_val
+        is_none_val = raw_val in {"None", "No"}
+        if is_optional and (is_empty or (is_none_val and f not in _NONE_ANSWER_FIELDS)):
+            display_val = "Not provided"
+        elif is_optional and is_none_val and f in _NONE_ANSWER_FIELDS:
+            display_val = "None"
+        else:
+            display_val = str(raw_val) if raw_val else "—"
+        opt = " (Optional)" if (include_optional_tag and is_optional) else ""
+        lines.append(f"{prefix}{label}{opt}: {display_val}")
+    return lines
 
 
 def _set_awaiting_field(
@@ -2441,14 +2482,7 @@ class ChatbotService:
             app_data = dict(session.application_data or {})
             _set_awaiting_field(app_data, None)
             fields = _app_fields(app_data)
-            field_list = []
-            for f in ALL_FIELDS:
-                label = f.replace("_", " ").title()
-                val = fields.get(f)
-                if val:
-                    field_list.append(f"• {label}: {val}")
-                else:
-                    field_list.append(f"• {label}: (not provided)")
+            field_list = _format_review_summary_lines(fields, prefix="• ", include_optional_tag=False)
             session.status = "active"
             session.current_topic = "review"
             session.application_data = app_data
@@ -2923,12 +2957,7 @@ class ChatbotService:
                     if session.current_topic == "review":
                         missing_m, _ = _get_missing_fields(validated_after)
                         if not missing_m:
-                            summary_lines = []
-                            for f in ALL_FIELDS:
-                                label = f.replace("_", " ").title()
-                                val = validated_after.get(f, "—")
-                                opt = " (Optional)" if f in OPTIONAL_FIELDS else ""
-                                summary_lines.append(f"  {label}{opt}: {val}")
+                            summary_lines = _format_review_summary_lines(validated_after)
                             history.append({
                                 "role": "assistant",
                                 "content": f"{ack}All details collected! Here's a summary:\n" + "\n".join(summary_lines) + "\n\nPlease review and click 'Select Schools' to continue.",

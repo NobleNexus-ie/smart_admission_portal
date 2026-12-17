@@ -1610,7 +1610,7 @@ def test_fallback_tags_reflect_final_provider_and_survive_filter(monkeypatch):
         {"env:dev", "agent_mode:off", "provider:openai", "turn:llm", "fallback:none"},
         {"env:dev", "agent_mode:off", "provider:google", "turn:llm", "fallback:used"},
         {"env:dev", "agent_mode:off", "provider:rule_based", "turn:llm", "fallback:used"},
-        {"env:dev", "agent_mode:off", "provider:none", "turn:deterministic"},
+        {"env:dev", "agent_mode:off", "provider:none", "turn:deterministic", "fallback:none"},
     ]
     assert [
         (r["outputs"]["turn_type"], r["outputs"]["final_provider"])
@@ -1840,6 +1840,104 @@ def test_progress_tags_cover_saved_advanced_none_and_command_turns(monkeypatch):
         "tags": ["progress:saved", "progress:advanced", "progress:none", "progress:bogus"],
     }])
     assert filtered[0]["tags"] == ["progress:saved", "progress:advanced", "progress:none"]
+
+
+def test_deterministic_and_llm_turns_report_final_provider_and_fallback_none(monkeypatch):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from app.services import chatbot_observability, chatbot_service
+
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("AGENT_MODE", "off")
+    monkeypatch.setattr(
+        chatbot_service,
+        "settings",
+        SimpleNamespace(
+            OPENAI_API_KEY="synthetic-openai-key",
+            GOOGLE_API_KEY="",
+            LLM_MODEL="gpt-4o-mini",
+            LLM_FALLBACK_MODEL="gemini-2.5-flash",
+            LLM_TIMEOUT=5,
+            LLM_MAX_RETRIES=0,
+            AGENT_MODE="off",
+            CHATBOT_MAX_MESSAGES_PER_SESSION=100,
+        ),
+    )
+
+    class _FakeSession:
+        def __init__(self, topic: str = "student_details", app_data: dict | None = None):
+            self.id = uuid4()
+            self.parent_id = uuid4()
+            self.child_id = None
+            self.status = "active"
+            self.current_topic = topic
+            self.application_data = dict(app_data or {})
+            self.conversation_history = []
+            self.created_at = datetime.now(timezone.utc)
+            self.updated_at = datetime.now(timezone.utc)
+
+    class _FakeDB:
+        def __init__(self, session):
+            self.session = session
+
+        async def scalar(self, _stmt):
+            return self.session
+
+        async def flush(self):
+            return None
+
+    async def fake_call_langchain(messages, provider=None):
+        return {
+            "message": "What is your child's date of birth?",
+            "extracted_fields": {"student_full_name": "Canary Student"},
+            "topic_complete": False,
+        }
+
+    monkeypatch.setattr(chatbot_service, "_call_langchain", fake_call_langchain)
+
+    det_session = _FakeSession(
+        topic="student_details",
+        app_data={
+            "student_full_name": "Canary Student",
+            "date_of_birth": "2016-05-14",
+            "gender": "Female",
+        },
+    )
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(det_session)).process_response(
+            det_session.id, det_session.parent_id, "skip"
+        )
+    )
+
+    llm_session = _FakeSession(topic="student_details")
+    asyncio.run(
+        chatbot_service.ChatbotService(_FakeDB(llm_session)).process_response(
+            llm_session.id, llm_session.parent_id, "My child is Canary Student"
+        )
+    )
+
+    client = chatbot_observability._langsmith_client()
+    if client is not None:
+        client.flush()
+
+    completed_roots = [
+        r for r in captured_runs
+        if r.get("name") == "parent_chatbot_request" and r.get("end_time") is not None
+    ]
+    assert len(completed_roots) == 2
+
+    det_root, llm_root = completed_roots
+    assert det_root["outputs"]["final_provider"] == "none"
+    assert det_root["outputs"]["turn_type"] == "deterministic"
+    assert {"provider:none", "turn:deterministic", "fallback:none"}.issubset(set(det_root.get("tags") or []))
+
+    assert llm_root["outputs"]["final_provider"] == "openai"
+    assert llm_root["outputs"]["turn_type"] == "llm"
+    assert {"provider:openai", "turn:llm", "fallback:none"}.issubset(set(llm_root.get("tags") or []))
 
 
 
