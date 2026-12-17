@@ -25,6 +25,7 @@ from app.services.chatbot_validation import (
     grade_input_issue_from_message,
     has_conflicting_date_mentions,
     has_negated_gender_mention,
+    is_greeting_or_chitchat_only,
     merge_validated_fields,
     required_fields_complete,
     validate_application_form,
@@ -111,6 +112,7 @@ _INTERNAL_KEYS = {
     "_age_grade_warning",
     "_rejected_corrections",
     "_awaiting_field",
+    "_pending_confirmation",
 }
 
 _ORDERED_ALL_FIELDS: tuple[str, ...] = tuple(
@@ -1621,6 +1623,9 @@ def _app_fields(app_data: dict) -> dict:
 
 
 _AGENT_TOPICS = {"welcome", "student_details", "academic_history", "additional_info", "review"}
+_AGENT_NATIVE_REJECTION_CODES = frozenset({
+    "incomplete_year", "not_a_date", "relative_date", "greeting_only", "single_word_name",
+})
 _CONFIRM_RE = re.compile(
     r"(?i)^\s*(yes|yeah|yep|yup|y|sure|ok|okay|correct|confirm(ed)?|"
     r"yes,? (please|save|confirm)(?: it)?|save it|go ahead|looks good)[.!\s]*$"
@@ -1777,6 +1782,7 @@ class ChatbotService:
     async def _select_child(self, session_id: UUID, parent_id: UUID, child_id: str) -> dict:
         session = await self._get_session(session_id, parent_id)
         app_data = dict(session.application_data or {})
+        app_data.pop("_pending_confirmation", None)
         children = app_data.get("_children") or []
 
         child = next((c for c in children if c["id"] == child_id), None)
@@ -2205,6 +2211,25 @@ class ChatbotService:
             if allow_bare_name is None:
                 allow_bare_name = awaiting_field == "student_full_name"
 
+            runtime_settings = get_settings()
+            confirm_single_word_name = bool(
+                getattr(runtime_settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False)
+            )
+            existing_pending = (
+                dict(app_data["_pending_confirmation"])
+                if isinstance(app_data.get("_pending_confirmation"), dict)
+                else None
+            )
+            last_assistant_message = next(
+                (
+                    str(entry.get("content") or "").strip()
+                    for entry in reversed(history[:-1])
+                    if entry.get("role") == "assistant" and str(entry.get("content") or "").strip()
+                ),
+                "",
+            )
+            turn_signal = "greeting_only" if is_greeting_or_chitchat_only(message) else None
+
             async def _after_agent_commit(reply_text: str) -> None:
                 nonlocal committed_response
                 if committed_response is None:
@@ -2232,6 +2257,10 @@ class ChatbotService:
                 get_submitted_school_ids=lambda: self._get_already_submitted_school_ids(session),
                 commit_gate=_after_agent_commit if mode == "on" else None,
                 failed_providers=failed_providers if failed_providers is not None else {},
+                confirm_single_word_name=confirm_single_word_name,
+                pending_confirmation=existing_pending,
+                last_assistant_message=last_assistant_message,
+                turn_signal=turn_signal,
             )
             result = await run_agent_turn(
                 ctx,
@@ -2319,19 +2348,27 @@ class ChatbotService:
         rejected_attempts = {
             k: ctx.rejected_attempts.get(k, "") for k in rejected_reasons
         }
+        trackable_attempts = {
+            k: v for k, v in rejected_attempts.items()
+            if rejected_reasons.get(k) != "greeting_only"
+        }
         reply = reply_text
         age_message, _warned, _blocked = _apply_age_grade_check(
-            app_data, before, rejected_attempts, rejected_reasons
+            app_data, before, trackable_attempts, rejected_reasons
         )
 
         newly_rejected_corrections = _record_rejected_corrections(
-            app_data, before, rejected_attempts, rejected_reasons
+            app_data, before, trackable_attempts, rejected_reasons
         )
-        _clear_resolved_rejected_corrections(app_data, user_message, rejected_attempts)
+        _clear_resolved_rejected_corrections(app_data, user_message, trackable_attempts)
 
-        if rejected_attempts:
+        legacy_suffix_attempts = {
+            k: v for k, v in trackable_attempts.items()
+            if rejected_reasons.get(k) not in _AGENT_NATIVE_REJECTION_CODES
+        }
+        if legacy_suffix_attempts:
             rejection_parts = []
-            for k, v in rejected_attempts.items():
+            for k, v in legacy_suffix_attempts.items():
                 base_msg = age_message if (_blocked == k and age_message) else None
                 if k in newly_rejected_corrections:
                     rejection_parts.append(
@@ -2386,15 +2423,29 @@ class ChatbotService:
                         app_data[key] = value
                 app_data["_draft_confirmed"] = True
 
-        if len(rejected_attempts) == 1:
-            only_rejected = next(iter(rejected_attempts))
+        pending_conf = getattr(ctx, "pending_confirmation", None)
+        if (
+            isinstance(pending_conf, dict)
+            and pending_conf.get("field") == "student_full_name"
+            and pending_conf.get("value")
+            and session.current_topic in {"welcome", "student_details"}
+            and not app_data.get("student_full_name")
+        ):
+            app_data["_pending_confirmation"] = dict(pending_conf)
+        else:
+            app_data.pop("_pending_confirmation", None)
+
+        if isinstance(app_data.get("_pending_confirmation"), dict):
+            _set_awaiting_field(app_data, "student_full_name")
+        elif len(trackable_attempts) == 1:
+            only_rejected = next(iter(trackable_attempts))
             if only_rejected not in newly_rejected_corrections:
                 _set_awaiting_field(app_data, only_rejected)
             else:
                 _set_awaiting_field(
                     app_data, _next_missing_field_for_topic(session.current_topic, app_data)
                 )
-        elif rejected_attempts or age_message:
+        elif trackable_attempts or age_message:
             _set_awaiting_field(app_data, None, topic=session.current_topic)
         else:
             _set_awaiting_field(
@@ -2469,6 +2520,7 @@ class ChatbotService:
         if message == "__new_child__":
             app_data = dict(session.application_data or {})
             app_data["_skip_child_match"] = True
+            app_data.pop("_pending_confirmation", None)
             _set_awaiting_field(app_data, "student_full_name")
             session.application_data = app_data
             session.current_topic = "student_details"
@@ -2772,6 +2824,8 @@ class ChatbotService:
                 old_val = _app_fields(app_data).get(target_field)
                 if old_val:
                     app_data.pop(target_field, None)
+                    if target_field == "student_full_name":
+                        app_data.pop("_pending_confirmation", None)
                     tracked_rc = app_data.get("_rejected_corrections")
                     if isinstance(tracked_rc, dict) and target_field in tracked_rc:
                         tracked_rc = dict(tracked_rc)
@@ -2851,7 +2905,8 @@ class ChatbotService:
         }
         msg_lower_stripped = message.strip().lower().rstrip(".!")
         pending_age_warning = _has_pending_age_grade_warning(session.application_data)
-        if not pending_age_warning and msg_lower_stripped in affirmative_replies and session.current_topic in TOPIC_FIELDS:
+        has_pending_confirmation = bool((session.application_data or {}).get("_pending_confirmation"))
+        if not pending_age_warning and not has_pending_confirmation and msg_lower_stripped in affirmative_replies and session.current_topic in TOPIC_FIELDS:
             app_data = dict(session.application_data or {})
             validated_fields = _app_fields(app_data)
             required_here = [f for f in TOPIC_FIELDS[session.current_topic] if f in REQUIRED_FIELDS]
@@ -2884,7 +2939,7 @@ class ChatbotService:
                     await trace_persistence(self.db, "chatbot_session_flush")
                     return self._session_to_response(session)
 
-        if not pending_age_warning and msg_lower_stripped in ack_only_replies and session.current_topic in TOPIC_FIELDS:
+        if not pending_age_warning and not has_pending_confirmation and msg_lower_stripped in ack_only_replies and session.current_topic in TOPIC_FIELDS:
             app_data = dict(session.application_data or {})
             validated_fields = _app_fields(app_data)
             first_missing = next(

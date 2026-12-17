@@ -21,8 +21,12 @@ from app.config import get_settings
 from app.services.chatbot_validation import (
     APPLICATION_REQUIRED_FIELDS,
     CHATBOT_FIELDS,
+    _name_key,
     check_grade_age_fit,
     extract_grade_mentions,
+    is_greeting_or_chitchat_only,
+    is_single_word_name,
+    is_single_word_name_confirmation,
     merge_validated_fields,
     normalize_grade_value,
     validate_field,
@@ -59,6 +63,11 @@ class AgentContext:
     get_submitted_school_ids: Callable[[], Any] | None = None
     commit_gate: Callable[[str], Any] | None = None  # invoked once by after_agent middleware
     failed_providers: dict[str, str] = field(default_factory=dict)  # this turn: provider -> failure_category
+    confirm_single_word_name: bool = False
+    pending_confirmation: dict[str, str] | None = None
+    needs_confirmation: dict[str, dict[str, str]] = field(default_factory=dict)
+    last_assistant_message: str = ""
+    turn_signal: str | None = None
 
 
 def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -168,6 +177,14 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
                 "grade": check.grade, "min_age_years": check.min_age_years,
                 "age_years": check.age_years, "age_months": check.age_months,
             }
+    if ctx.pending_confirmation:
+        snap["pending_confirmation"] = dict(ctx.pending_confirmation)
+    if ctx.needs_confirmation:
+        snap["needs_confirmation"] = {
+            k: dict(v) for k, v in ctx.needs_confirmation.items() if isinstance(v, dict)
+        }
+    if ctx.turn_signal:
+        snap["turn_signal"] = ctx.turn_signal
     return snap
 
 
@@ -182,7 +199,8 @@ class ProposeFieldsArgs(BaseModel):
             "Map class/std/grade/pre-primary phrasings to canonical grade_applying_for immediately, even during another topic. "
             "Pass out-of-range grades verbatim; never substitute. "
             "Pass date_of_birth exactly as the parent wrote it (code parses the date; do not convert or reformat it). "
-            "Pass gender and other fields as the parent said them."
+            "Pass gender and other fields as the parent said them. "
+            "When confirming a pending single-word student_full_name, pass that pending name and the parent's confirmation words as evidence."
         )
     )
     evidence: str = Field(
@@ -280,14 +298,34 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         `evidence` stays the parent's exact words from their current message
         (for example "6th" or "6") while grade_applying_for in `fields` uses the canonical form.
         Code validates every value; rejected values are never stored and keep the
-        previous valid value. Returns accepted, rejected{field: reason}, and the
-        updated application state snapshot.
+        previous valid value. Returns accepted, rejected{field: reason}, optional
+        needs_confirmation{field: {field, value, reason}}, and the updated application
+        state snapshot.
         Always call this when the parent states a concrete value or correction for any
         field (even outside the current topic or if it looks invalid), with an exact
         quote in evidence; map class/std/grade/pre-primary phrasings to grade_applying_for
         immediately, even in another topic. Pass out-of-range grades verbatim for rejection.
-        never infer or complete vague phrases like an approximate age or relative class."""
+        never infer or complete vague phrases like an approximate age or relative class.
+        If needs_confirmation has single_word_name, do not reject it—ask kindly whether it
+        is the full name or has a surname/middle name; when confirmed, call propose_fields
+        with that name and their confirmation words as evidence. For date rejections
+        (incomplete_year, not_a_date, relative_date, ambiguous_day_month_order), give a
+        warm explanation with a short example (e.g. 15/03/2016 or 15 March 2016).
+        Never extract fields from greeting_only turns."""
         try:
+            if is_greeting_or_chitchat_only(ctx.user_message):
+                for name, val in fields.items():
+                    ctx.rejections[name] = "greeting_only"
+                    ctx.rejected_attempts[name] = str(val)
+                return {
+                    "ok": False,
+                    "accepted": {},
+                    "rejected": dict(ctx.rejections),
+                    "error": {
+                        "code": "greeting_only",
+                        "message": "Message is only a greeting or chit-chat; acknowledge warmly and re-ask.",
+                    },
+                }
             ev_norm = _norm(evidence)
             msg_norm = _norm(ctx.user_message)
             evidence_ok = bool(ev_norm) and (
@@ -304,11 +342,25 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             accepted: dict[str, str] = {}
             rejected: dict[str, str] = {}
             grounded: dict[str, str] = {}
+            any_confirming_pending = False
             for name, value in fields.items():
+                confirming_pending = (
+                    ctx.confirm_single_word_name
+                    and ctx.topic in {"welcome", "student_details"}
+                    and name == "student_full_name"
+                    and isinstance(ctx.pending_confirmation, dict)
+                    and ctx.pending_confirmation.get("field") == "student_full_name"
+                    and _name_key(value) == _name_key(ctx.pending_confirmation.get("value"))
+                    and is_single_word_name_confirmation(
+                        ctx.user_message, str(ctx.pending_confirmation.get("value", ""))
+                    )
+                )
+                if confirming_pending:
+                    any_confirming_pending = True
                 if name not in CHATBOT_FIELDS:
                     rejected[name] = "unknown_field"
                     ctx.rejected_attempts[name] = str(value)
-                elif not _grounded(name, str(value), ctx.user_message):
+                elif not confirming_pending and not _grounded(name, str(value), ctx.user_message):
                     rejected[name] = "value_not_stated_by_parent"
                     ctx.rejected_attempts[name] = str(value)
                 else:
@@ -319,7 +371,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     dict(ctx.fields),
                     grounded,
                     raw_input=ctx.user_message,
-                    allow_bare_name=ctx.allow_bare_name,
+                    allow_bare_name=ctx.allow_bare_name or any_confirming_pending,
                 )
                 for name, raw_val in grounded.items():
                     if name in merge_rej:
@@ -334,6 +386,37 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     else:
                         rejected[name] = vr.reason or "contextual_validation_failed"
                         ctx.rejected_attempts[name] = raw_val
+
+                if (
+                    ctx.confirm_single_word_name
+                    and ctx.topic in {"welcome", "student_details"}
+                    and "student_full_name" in accepted
+                ):
+                    accepted_name = accepted["student_full_name"]
+                    pending_match = (
+                        isinstance(ctx.pending_confirmation, dict)
+                        and ctx.pending_confirmation.get("field") == "student_full_name"
+                        and _name_key(accepted_name) == _name_key(ctx.pending_confirmation.get("value"))
+                        and is_single_word_name_confirmation(
+                            ctx.user_message, str(ctx.pending_confirmation.get("value", ""))
+                        )
+                    )
+                    if is_single_word_name(accepted_name) and not pending_match:
+                        if before_call.get("student_full_name"):
+                            ctx.fields["student_full_name"] = before_call["student_full_name"]
+                        else:
+                            ctx.fields.pop("student_full_name", None)
+                        accepted.pop("student_full_name", None)
+                        pending_entry = {
+                            "field": "student_full_name",
+                            "value": accepted_name,
+                            "reason": "single_word_name",
+                        }
+                        ctx.pending_confirmation = pending_entry
+                        ctx.needs_confirmation["student_full_name"] = dict(pending_entry)
+                    else:
+                        ctx.pending_confirmation = None
+                        ctx.needs_confirmation.pop("student_full_name", None)
 
                 dob, grade = ctx.fields.get("date_of_birth"), ctx.fields.get("grade_applying_for")
                 if dob and grade and get_settings().AGE_GRADE_MODE == "block":
@@ -354,13 +437,18 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 ctx.rejected_attempts.pop(name, None)
                 ctx.pending_rejections.pop(name, None)
             snap = _state_snapshot(ctx)
-            return {
-                "ok": bool(accepted) or not rejected,
+            out: dict[str, Any] = {
+                "ok": bool(accepted) or bool(ctx.needs_confirmation) or not rejected,
                 "accepted": accepted,
                 "rejected": rejected,
                 "missing": snap["missing_required"],
                 **snap,
             }
+            if ctx.needs_confirmation:
+                out["needs_confirmation"] = {
+                    k: dict(v) for k, v in ctx.needs_confirmation.items()
+                }
+            return out
         except Exception:  # noqa: BLE001
             logger.exception("propose_fields failed")
             return _err("internal_error", "Could not record the fields; nothing was saved.")
@@ -393,6 +481,15 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 return _err("unsupported_topic", "The agent cannot advance from this topic.")
             if idx + 1 >= len(AGENT_TOPIC_ORDER):
                 return {"ok": False, "blocked": True, "reason": "already_at_review", "missing": []}
+            if ctx.pending_confirmation:
+                pending_field = ctx.pending_confirmation.get("field")
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "reason": "pending_confirmation",
+                    "pending_confirmation": dict(ctx.pending_confirmation),
+                    "missing": [pending_field] if pending_field else [],
+                }
             missing = [f for f in svc.TOPIC_FIELDS.get(ctx.topic, []) if not ctx.fields.get(f)]
             if missing:
                 return {"ok": False, "blocked": True, "missing": missing}

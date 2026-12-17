@@ -85,6 +85,8 @@ _SAFE_CODES = frozenset({
     "parent_name_not_student_name", "ambiguous_student_name",
     "ambiguous_student_referent", "ambiguous_referent",
     "required_field_cannot_be_declined",
+    "single_word_name", "incomplete_year", "not_a_date",
+    "relative_date", "greeting_only",
 })
 _SAFE_OPERATIONS = frozenset({
     "chatbot_session_flush", "chatbot_session_commit", "db_commit",

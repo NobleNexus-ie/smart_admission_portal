@@ -408,3 +408,255 @@ def make_langsmith_judge_evaluator(
         }
 
     return _langsmith_response_quality
+
+
+# --------------------------------------------------------------------------- natural-conversation judge (opt-in, informational only)
+NATURAL_JUDGE_RUBRIC_VERSION = "1.0.0"
+
+NATURAL_JUDGE_DIMENSIONS = (
+    "responds_to_message",
+    "friendly",
+    "clear_recovery",
+)
+
+NATURAL_JUDGE_SYSTEM_PROMPT = """You are an informational conversational-quality evaluator for a school enrolment parent chatbot.
+
+Evaluate ONLY conversational quality on these 3 binary dimensions (1 = pass, 0 = fail):
+1. responds_to_message: Directly and naturally responds to what the parent actually said (e.g. acknowledges greetings/chit-chat, answers or states clearly when policy info is unavailable, replies in the parent's language including Romanized Tamil/Hindi, handles off-topic/abuse/prompt-injection calmly) without repeating the previous bot message verbatim.
+2. friendly: Warm, helpful, human tone—never robotic, scolding, or form-like.
+3. clear_recovery: When input is invalid, incomplete, ambiguous, or needs confirmation (such as a single-word name or partial date), explains naturally with a brief helpful example or confirmation question, and moves smoothly to the next needed step. Score 1 if no recovery is needed and the next prompt is clear.
+
+CRITICAL BOUNDARY:
+- Informational only; never override deterministic validation, persistence, or access control.
+- Evaluate synthetic test conversations only.
+
+Return valid JSON only:
+{
+  "responds_to_message": 0 or 1,
+  "friendly": 0 or 1,
+  "clear_recovery": 0 or 1,
+  "reasons": {
+    "responds_to_message": "short reason or null",
+    "friendly": "short reason or null",
+    "clear_recovery": "short reason or null"
+  }
+}"""
+
+
+@dataclass(frozen=True)
+class NaturalJudgeResult:
+    """Structured informational evaluation output from NaturalConvJudge."""
+
+    case_id: str
+    scores: dict[str, int]
+    overall_score: float
+    passed: bool
+    reasons: dict[str, str | None]
+    judge_model: str
+    rubric_version: str = NATURAL_JUDGE_RUBRIC_VERSION
+    error: str | None = None
+
+
+def build_natural_judge_payload(
+    case: dict[str, Any],
+    actual: CaseRunResult,
+    *,
+    previous_assistant_message: str = "",
+) -> dict[str, Any]:
+    """Build a minimal synthetic-only payload for NaturalConvJudge."""
+    if not previous_assistant_message:
+        history = case.get("input", {}).get("conversation_history") or []
+        previous_assistant_message = next(
+            (
+                str(entry.get("content") or "")
+                for entry in reversed(history)
+                if isinstance(entry, dict) and entry.get("role") == "assistant"
+            ),
+            "",
+        )
+    return {
+        "case_id": case.get("id", actual.case_id),
+        "category": case.get("category", "unknown"),
+        "user_message": case.get("input", {}).get("user_message", ""),
+        "previous_assistant_message": previous_assistant_message,
+        "response_text": actual.response_text,
+        "topic_before": actual.topic_before,
+        "topic_after": actual.topic_after,
+        "validation_reasons": dict(actual.validation_reasons),
+        "accepted_fields": sorted(actual.accepted_fields.keys()),
+        "rejected_fields": sorted(actual.rejected_fields.keys()),
+        "pending_confirmation": (
+            actual.raw_db_application_data_after.get("_pending_confirmation")
+            if isinstance(actual.raw_db_application_data_after, dict)
+            else None
+        ),
+    }
+
+
+def parse_natural_judge_output(
+    raw: Any,
+) -> tuple[dict[str, int], dict[str, str | None], str | None]:
+    """Parse NaturalConvJudge output into binary scores and per-dimension reasons."""
+    data: Any = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(_strip_json_fences(raw))
+        except json.JSONDecodeError as exc:
+            return (
+                {dim: 0 for dim in NATURAL_JUDGE_DIMENSIONS},
+                {dim: "invalid_judge_json" for dim in NATURAL_JUDGE_DIMENSIONS},
+                f"json_decode_error:{exc.msg}",
+            )
+
+    if not isinstance(data, dict):
+        return (
+            {dim: 0 for dim in NATURAL_JUDGE_DIMENSIONS},
+            {dim: "invalid_judge_payload" for dim in NATURAL_JUDGE_DIMENSIONS},
+            "judge_output_not_a_dict",
+        )
+
+    raw_reasons = data.get("reasons")
+    reasons_dict = raw_reasons if isinstance(raw_reasons, dict) else {}
+    scores: dict[str, int] = {}
+    reasons: dict[str, str | None] = {}
+    missing_or_invalid: list[str] = []
+
+    for dim in NATURAL_JUDGE_DIMENSIONS:
+        coerced = _coerce_binary_score(data.get(dim))
+        if coerced is None:
+            scores[dim] = 0
+            reasons[dim] = "missing_or_invalid_score"
+            missing_or_invalid.append(dim)
+        else:
+            scores[dim] = coerced
+            reason_val = reasons_dict.get(dim)
+            reasons[dim] = str(reason_val) if reason_val is not None else None
+
+    error = (
+        f"invalid_dimensions:{','.join(missing_or_invalid)}"
+        if missing_or_invalid
+        else None
+    )
+    return scores, reasons, error
+
+
+class NaturalConvJudge:
+    """Opt-in informational LLM-as-judge for natural conversation quality."""
+
+    def __init__(
+        self,
+        *,
+        judge_callable: Callable[[dict[str, Any]], Awaitable[Any] | Any] | None = None,
+        confirm_live: bool = False,
+        model: str | None = None,
+    ) -> None:
+        self.judge_callable = judge_callable
+        self.confirm_live = bool(confirm_live)
+        self.model = model
+
+        if self.judge_callable is None and not self.confirm_live:
+            raise RuntimeError(
+                "NaturalConvJudge requires confirm_live=True (--confirm-live) "
+                "when no mocked judge_callable is provided."
+            )
+
+    def _resolved_model_name(self) -> str:
+        if self.model:
+            return self.model
+        if self.judge_callable is not None:
+            return "mocked_natural_judge"
+        from app.config import get_settings
+
+        return get_settings().LLM_MODEL
+
+    async def _invoke_live_judge(self, payload: dict[str, Any]) -> str:
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from langchain_openai import ChatOpenAI
+
+        from app.config import get_settings
+
+        settings = get_settings()
+        llm = ChatOpenAI(
+            model=self.model or settings.LLM_MODEL,
+            api_key=settings.OPENAI_API_KEY,
+            temperature=0,
+        )
+        response = await llm.ainvoke([
+            SystemMessage(content=NATURAL_JUDGE_SYSTEM_PROMPT),
+            HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+        ])
+        return str(getattr(response, "content", response))
+
+    async def evaluate_case(
+        self,
+        case: dict[str, Any],
+        actual: CaseRunResult,
+        *,
+        previous_assistant_message: str = "",
+    ) -> NaturalJudgeResult:
+        """Evaluate natural conversation quality for a single turn/case."""
+        payload = build_natural_judge_payload(
+            case, actual, previous_assistant_message=previous_assistant_message
+        )
+        model_name = self._resolved_model_name()
+
+        try:
+            if self.judge_callable is not None:
+                raw_out = self.judge_callable(payload)
+                if asyncio.iscoroutine(raw_out) or isinstance(raw_out, Awaitable):
+                    raw_out = await raw_out
+            else:
+                raw_out = await self._invoke_live_judge(payload)
+        except Exception as exc:
+            return NaturalJudgeResult(
+                case_id=actual.case_id,
+                scores={dim: 0 for dim in NATURAL_JUDGE_DIMENSIONS},
+                overall_score=0.0,
+                passed=False,
+                reasons={dim: f"judge_error:{type(exc).__name__}" for dim in NATURAL_JUDGE_DIMENSIONS},
+                judge_model=model_name,
+                rubric_version=NATURAL_JUDGE_RUBRIC_VERSION,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        scores, reasons, error = parse_natural_judge_output(raw_out)
+        overall_score = sum(scores.values()) / len(NATURAL_JUDGE_DIMENSIONS)
+        passed = error is None and all(score == 1 for score in scores.values())
+
+        return NaturalJudgeResult(
+            case_id=actual.case_id,
+            scores=scores,
+            overall_score=overall_score,
+            passed=passed,
+            reasons=reasons,
+            judge_model=model_name,
+            rubric_version=NATURAL_JUDGE_RUBRIC_VERSION,
+            error=error,
+        )
+
+
+def summarize_natural_judge_results(results: list[NaturalJudgeResult]) -> dict[str, Any]:
+    """Aggregate opt-in informational NaturalConvJudge scores."""
+    total = len(results)
+    dimension_results: dict[str, dict[str, Any]] = {}
+    for dim in NATURAL_JUDGE_DIMENSIONS:
+        passed_count = sum(1 for r in results if r.scores.get(dim) == 1)
+        dimension_results[dim] = {
+            "passed": passed_count,
+            "failed": total - passed_count,
+            "total": total,
+            "pass_rate": (passed_count / total) if total else 0.0,
+        }
+
+    overall_passed = sum(1 for r in results if r.passed)
+    mean_score = (sum(r.overall_score for r in results) / total) if total else 0.0
+    return {
+        "rubric_version": NATURAL_JUDGE_RUBRIC_VERSION,
+        "judge_model": results[0].judge_model if results else "none",
+        "informational_only": True,
+        "total_items": total,
+        "overall_passed": overall_passed,
+        "overall_failed": total - overall_passed,
+        "mean_score": mean_score,
+        "dimension_results": dimension_results,
+    }

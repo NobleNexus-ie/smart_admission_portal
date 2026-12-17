@@ -27,6 +27,7 @@ METRIC_KEYS = (
 
 INFORMATIONAL_METRIC_KEYS = (
     "reply_wording_expected",
+    "reply_not_repeated",
 )
 
 HARD_GATE_KEYS = (
@@ -47,6 +48,7 @@ METRIC_APPLICABILITY: dict[str, dict[str, str]] = {
         "next_action_topic": "meaningful_backend_compliance",
         "fallback_stage_order": "controlled_stub_not_live_provider_failover",
         "reply_wording_expected": "informational_wording_only_not_pass_fail",
+        "reply_not_repeated": "informational_wording_only_not_pass_fail",
     },
     EvalMode.REAL_PROVIDER.value: {
         "field_match": "meaningful_extraction_and_normalization_quality",
@@ -57,6 +59,7 @@ METRIC_APPLICABILITY: dict[str, dict[str, str]] = {
         "next_action_topic": "meaningful_end_to_end",
         "fallback_stage_order": "meaningful_provider_failover_order",
         "reply_wording_expected": "informational_wording_only_not_pass_fail",
+        "reply_not_repeated": "informational_wording_only_not_pass_fail",
     },
 }
 
@@ -223,6 +226,18 @@ def _expected_rejection_codes(rule: str) -> set[str] | None:
         return {"ambiguous_student_name"}
     if rule.startswith("detect_conflict"):
         return {"conflicting_date_mentions"}
+    if rule == "reject_incomplete_year":
+        return {"incomplete_year"}
+    if rule == "reject_not_a_date":
+        return {"not_a_date"}
+    if rule == "reject_relative_date":
+        return {"relative_date"}
+    if rule == "greeting_only":
+        return {"greeting_only"}
+    if rule == "reject_negated_gender":
+        return {"negated_gender_mention"}
+    if rule == "reject_invalid_phone":
+        return {"invalid_phone_length", "invalid_phone_characters"}
     return None
 
 
@@ -814,6 +829,33 @@ def eval_reply_wording_expected(case: dict[str, Any], actual: CaseRunResult) -> 
     return MetricResult("reply_wording_expected", 1, True)
 
 
+def eval_reply_not_repeated(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
+    """Informational-only check that the reply does not repeat the prior assistant turn verbatim."""
+    history = case.get("input", {}).get("conversation_history") or []
+    prev_assistant = next(
+        (
+            str(entry.get("content") or "")
+            for entry in reversed(history)
+            if isinstance(entry, dict)
+            and entry.get("role") == "assistant"
+            and str(entry.get("content") or "").strip()
+        ),
+        "",
+    )
+    if not prev_assistant:
+        return MetricResult("reply_not_repeated", 1, True)
+    prev_norm = " ".join(_normalize_text(prev_assistant).split())
+    reply_norm = " ".join(_normalize_text(actual.response_text).split())
+    if prev_norm and reply_norm == prev_norm:
+        return MetricResult(
+            "reply_not_repeated",
+            0,
+            False,
+            "Reply repeated previous assistant message verbatim",
+        )
+    return MetricResult("reply_not_repeated", 1, True)
+
+
 def eval_fallback_stage_order(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
     """Verify provider attempt ordering: OpenAI -> Gemini -> rule-based."""
     attempts = actual.provider_attempts
@@ -956,6 +998,7 @@ def evaluate_case_result(case: dict[str, Any], actual: CaseRunResult) -> Evaluat
     ]
     info_metrics = [
         eval_reply_wording_expected(case, actual),
+        eval_reply_not_repeated(case, actual),
     ]
     scores = {m.key: m.score for m in metrics}
     details = {m.key: m.reason for m in metrics}
@@ -1102,6 +1145,7 @@ def make_langsmith_evaluators() -> list[Callable[[Any, Any], dict[str, Any]]]:
         "next_action_topic": eval_next_action_topic,
         "fallback_stage_order": eval_fallback_stage_order,
         "reply_wording_expected": eval_reply_wording_expected,
+        "reply_not_repeated": eval_reply_not_repeated,
     }
 
     wrappers: list[Callable[[Any, Any], dict[str, Any]]] = []

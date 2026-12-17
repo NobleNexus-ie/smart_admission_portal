@@ -579,16 +579,38 @@ def score_multiturn_case(case: dict[str, Any], run_result: MultiTurnCaseRunResul
             f"turn_count_mismatch: expected {len(turns_spec)}, got {len(run_result.turn_results)}"
         )
 
+    init_history = case.get("input", {}).get("conversation_history") or []
+    prev_assistant_msg = next(
+        (
+            str(entry.get("content") or "")
+            for entry in reversed(init_history)
+            if isinstance(entry, dict)
+            and entry.get("role") == "assistant"
+            and str(entry.get("content") or "").strip()
+        ),
+        "",
+    )
+
     for idx, (turn_spec, turn_res) in enumerate(zip(turns_spec, run_result.turn_results)):
+        turn_history = (
+            [{"role": "assistant", "content": prev_assistant_msg}]
+            if prev_assistant_msg
+            else []
+        )
         turn_case = {
             "id": f"{case['id']}#t{idx + 1}",
             "category": case.get("category", "unknown"),
             "priority": case.get("priority", "normal"),
             "rule_status": case.get("rule_status", "confirmed_or_safe_default"),
-            "input": {"user_message": turn_spec.get("user_message", "")},
+            "input": {
+                "user_message": turn_spec.get("user_message", ""),
+                "conversation_history": turn_history,
+            },
             "expected": turn_spec.get("expected", {}),
         }
         ev_res = evaluate_case_result(turn_case, turn_res)
+        if turn_res.response_text.strip():
+            prev_assistant_msg = turn_res.response_text
         scores = dict(ev_res.scores)
         details = dict(ev_res.details)
         reasons = list(ev_res.failure_reasons)
@@ -713,6 +735,15 @@ def format_multiturn_text_report(report: dict[str, Any]) -> str:
         lines.append("Informational turn metrics (not part of pass/fail):")
         for key, count in sorted(info_counts.items()):
             lines.append(f"  {key}: {count}/{total_turns}")
+    nat_judge = report.get("natural_judge_summary")
+    if isinstance(nat_judge, dict) and nat_judge.get("total_items"):
+        lines.append(
+            f"Natural judge (informational only, model={nat_judge.get('judge_model')}): "
+            f"overall_passed={nat_judge.get('overall_passed')}/{nat_judge.get('total_items')} "
+            f"mean={nat_judge.get('mean_score', 0.0):.3f}"
+        )
+        for dim, d_info in sorted((nat_judge.get("dimension_results") or {}).items()):
+            lines.append(f"  {dim}: {d_info.get('passed', 0)}/{d_info.get('total', 0)}")
 
     failures = report.get("failures", [])
     lines.append(f"Failures ({len(failures)}):")
@@ -733,6 +764,9 @@ def run_multiturn_eval(
     repeats: int = 1,
     max_cost_usd: float = 0.25,
     upload: bool = False,
+    natural_judge: bool = False,
+    confirm_single_word_name: bool = False,
+    natural_judge_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Run multi-turn agent evaluation in mocked or real-LLM mode (never writes baselines)."""
     from app.config import get_settings
@@ -747,6 +781,12 @@ def run_multiturn_eval(
         raise RuntimeError(
             "--agent-model real requires --confirm-live to prevent accidental live LLM API calls."
         )
+
+    judge_inst = natural_judge_instance
+    if natural_judge and judge_inst is None:
+        from evals.judge import NaturalConvJudge
+
+        judge_inst = NaturalConvJudge(confirm_live=confirm_live)
 
     settings = get_settings()
     has_openai = bool(str(getattr(settings, "OPENAI_API_KEY", "") or "").strip())
@@ -793,6 +833,7 @@ def run_multiturn_eval(
         failures: list[dict[str, Any]] = []
         per_turn_totals: dict[str, int] = {}
         info_turn_totals: dict[str, int] = {}
+        natural_judge_results: list[Any] = []
         turns_completed = 0
         final_state_passed = 0
         runs_passed = 0
@@ -839,6 +880,39 @@ def run_multiturn_eval(
                         if imk in INFORMATIONAL_METRIC_KEYS:
                             info_turn_totals[imk] = info_turn_totals.get(imk, 0) + imv
 
+                if judge_inst is not None:
+                    turns_spec = case.get("input", {}).get("turns") or []
+                    init_hist = case.get("input", {}).get("conversation_history") or []
+                    prev_msg = next(
+                        (
+                            str(e.get("content") or "")
+                            for e in reversed(init_hist)
+                            if isinstance(e, dict) and e.get("role") == "assistant" and str(e.get("content") or "").strip()
+                        ),
+                        "",
+                    )
+                    for t_idx, (t_spec, t_res, t_score) in enumerate(
+                        zip(turns_spec, run_res.turn_results, scored["turns"])
+                    ):
+                        t_case = {
+                            "id": f"{cid}#t{t_idx + 1}",
+                            "category": case.get("category", "unknown"),
+                            "input": {"user_message": t_spec.get("user_message", "")},
+                        }
+                        nj_res = await judge_inst.evaluate_case(
+                            t_case, t_res, previous_assistant_message=prev_msg
+                        )
+                        natural_judge_results.append(nj_res)
+                        t_score["natural_judge"] = {
+                            "scores": dict(nj_res.scores),
+                            "overall_score": nj_res.overall_score,
+                            "passed": nj_res.passed,
+                            "reasons": dict(nj_res.reasons),
+                            "error": nj_res.error,
+                        }
+                        if t_res.response_text.strip():
+                            prev_msg = t_res.response_text
+
                 run_rec = {
                     "case_id": cid,
                     "repeat": rep,
@@ -869,6 +943,8 @@ def run_multiturn_eval(
                         "final_awaiting_field": run_res.final_awaiting_field,
                     })
 
+        from evals.judge import summarize_natural_judge_results
+
         return {
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "agent_model_mode": agent_model,
@@ -879,6 +955,7 @@ def run_multiturn_eval(
                 else None
             ),
             "uploaded_to_langsmith": bool(upload),
+            "confirm_single_word_name": bool(confirm_single_word_name),
             "repeats": repeats,
             "max_cost_usd": max_cost_usd,
             "stopped_early": stopped_early,
@@ -891,6 +968,11 @@ def run_multiturn_eval(
             "final_state_match_passed": final_state_passed,
             "per_turn_metric_pass_counts": dict(sorted(per_turn_totals.items())),
             "informational_turn_metric_pass_counts": dict(sorted(info_turn_totals.items())),
+            "natural_judge_summary": (
+                summarize_natural_judge_results(natural_judge_results)
+                if natural_judge_results
+                else None
+            ),
             "failures": failures,
             "models": {
                 "configured_primary": primary_model,
@@ -914,7 +996,13 @@ def run_multiturn_eval(
             "runs": runs,
         }
 
-    return asyncio.run(_execute())
+    prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    if confirm_single_word_name:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    try:
+        return asyncio.run(_execute())
+    finally:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -927,6 +1015,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cost-usd", type=float, default=0.25, help="Budget cap in USD for real mode (default: 0.25).")
     p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls for real mode.")
     p.add_argument("--upload", action="store_true", help="Allow LangSmith tracing during real runs (default: off).")
+    p.add_argument("--natural-judge", action="store_true", help="Opt in to informational NaturalConvJudge (requires --confirm-live).")
+    p.add_argument("--confirm-single-word-name", action="store_true", help="Enable AGENT_CONFIRM_SINGLE_WORD_NAME=True for this run.")
     p.add_argument("--report", type=Path, help="Write JSON report here (e.g. evals/out/...).")
     p.add_argument("--text-report", type=Path, help="Write short text report here (e.g. evals/out/...).")
     return p
@@ -934,6 +1024,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.natural_judge and not args.confirm_live:
+        print("ERROR: --natural-judge requires --confirm-live to prevent accidental live LLM API calls.", file=sys.stderr)
+        return 2
     try:
         report = run_multiturn_eval(
             dataset_path=args.dataset,
@@ -944,6 +1037,8 @@ def main(argv: list[str] | None = None) -> int:
             repeats=args.repeats,
             max_cost_usd=args.max_cost_usd,
             upload=args.upload,
+            natural_judge=args.natural_judge,
+            confirm_single_word_name=args.confirm_single_word_name,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

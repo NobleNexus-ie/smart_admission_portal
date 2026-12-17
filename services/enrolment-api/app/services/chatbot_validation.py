@@ -175,6 +175,10 @@ BOARD_ALIASES = {
 }
 
 
+_RELATIVE_DATE_RE = re.compile(
+    r"(?i)\b(?:yesterday|tomorrow|last\s+(?:year|month|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+    r"|next\s+(?:year|month|week)|(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:days?|weeks?|months?)\s+ago)\b"
+)
 _MONTH_NAMES = frozenset({
     "january", "jan", "february", "feb", "march", "mar", "april", "apr",
     "may", "june", "jun", "july", "jul", "august", "aug",
@@ -273,6 +277,106 @@ def _name_key(value: object) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
 
 
+_GREETING_ONLY_PHRASES = frozenset({
+    "hi", "hii", "hiii", "hai", "hello", "hey",
+    "hi there", "hello there", "hey there",
+    "good morning", "good afternoon", "good evening",
+    "thanks", "thank you", "thank u", "thx", "ty",
+    "thanks a lot", "ok thanks", "okay thanks",
+    "how are you", "nice to meet you",
+    "vanakkam", "vanakam", "nandri", "nanri",
+    "namaste", "namaskar", "namaskaram",
+    "dhanyawad", "dhanyavaad", "shukriya", "shukriyaa",
+})
+
+_CONFIRM_SINGLE_NAME_PHRASES = frozenset({
+    "yes", "yeah", "yep", "yup", "correct", "right",
+    "that's it", "thats it", "that's all", "thats all",
+    "yes that's the full name", "yes thats the full name",
+    "yes it is", "yes full name", "full name",
+    "no surname", "no last name", "no middle name", "single name",
+    "only first name", "just first name",
+    "ama", "aama", "aamam", "ama thaan",
+    "haan", "ha", "ji", "haan ji", "sahi", "bas", "sirf",
+})
+
+_CONFIRM_NEGATION_OR_NEW_NAME_RE = re.compile(
+    r"(?i)\b(?:surname\s+is|last\s+name\s+is|middle\s+name\s+is|actually|add\s+|his\s+full\s+name\s+is|her\s+full\s+name\s+is)\b"
+)
+
+
+def is_single_word_name(value: object) -> bool:
+    """Return True when value is a single alphabetic word/name token."""
+    if value is None:
+        return False
+    cleaned = str(value).strip().rstrip(".!?").strip()
+    tokens = [tok for tok in re.split(r"\s+", cleaned) if tok]
+    return len(tokens) == 1 and bool(re.search(r"[A-Za-z]", tokens[0]))
+
+
+def is_greeting_or_chitchat_only(raw_input: object) -> bool:
+    """Return True when raw_input is solely a greeting or chit-chat phrase."""
+    if raw_input is None:
+        return False
+    cleaned = re.sub(r"[.!?,~]+", " ", str(raw_input))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+    return cleaned in _GREETING_ONLY_PHRASES
+
+
+def is_single_word_name_confirmation(raw_input: object, pending_value: str) -> bool:
+    """Return True when raw_input confirms a pending single-word student_full_name."""
+    if raw_input is None or not pending_value:
+        return False
+    raw_str = str(raw_input).strip()
+    if not raw_str or _CONFIRM_NEGATION_OR_NEW_NAME_RE.search(raw_str):
+        return False
+    pending_key = _name_key(pending_value.rstrip(".!?"))
+    cleaned = re.sub(r"[.!?,~]+", " ", raw_str)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+    if not cleaned:
+        return False
+    if cleaned == pending_key:
+        return True
+    if cleaned in _CONFIRM_SINGLE_NAME_PHRASES:
+        return True
+    if cleaned in {
+        f"only {pending_key}",
+        f"just {pending_key}",
+        f"yes {pending_key}",
+        f"yes, {pending_key}",
+        f"yes just {pending_key}",
+        f"yes only {pending_key}",
+        f"{pending_key} only",
+        f"{pending_key} is the full name",
+        f"{pending_key} is full name",
+        f"sirf {pending_key}",
+        f"{pending_key} thaan",
+    }:
+        return True
+    tokens = cleaned.split()
+    if tokens and tokens[0] in {"yes", "yeah", "yep", "yup", "haan", "ama", "aama", "ji", "correct", "right"}:
+        # Allow short natural confirmations like "yes that's his full name" or "yes no surname"
+        if any(
+            kw in cleaned
+            for kw in (
+                "full name",
+                "only",
+                "just",
+                "no surname",
+                "no last name",
+                "no middle name",
+                "single name",
+                "that's it",
+                "thats it",
+                "that's all",
+                "thats all",
+                pending_key,
+            )
+        ):
+            return True
+    return False
+
+
 def _parse_date(value: str) -> tuple[date | None, str | None]:
     """Parse unambiguous date forms; apply Layer 1 sanity checks."""
     raw = re.sub(r"(?i)(\d)(st|nd|rd|th)\b", r"\1", value.strip())
@@ -325,6 +429,27 @@ def _parse_date(value: str) -> tuple[date | None, str | None]:
                 month_token = (four_digit_spelled.group(1) or four_digit_spelled.group(2) or "").casefold()
                 if month_token in _MONTH_NAMES:
                     return None, "invalid_calendar_date"
+            if (
+                re.fullmatch(r"\d{1,2}[/.-]\d{1,2}[/.-](?:\d{1}|\d{3})", raw)
+                or re.fullmatch(r"\d{1,2}[/.-]\d{1,2}", raw)
+            ):
+                return None, "incomplete_year"
+            day_month_spelled = re.fullmatch(
+                r"(?i)(?:\d{1,2}\s+([a-z]+)|([a-z]+)\s+\d{1,2})",
+                normalized,
+            )
+            if day_month_spelled:
+                month_token = (day_month_spelled.group(1) or day_month_spelled.group(2) or "").casefold()
+                if month_token in _MONTH_NAMES:
+                    return None, "incomplete_year"
+            if _RELATIVE_DATE_RE.search(raw):
+                return None, "relative_date"
+            if raw.isdigit():
+                return None, ("incomplete_or_unrecognized_date" if len(raw) == 4 else "not_a_date")
+            if not re.search(r"\d[/.-]\d", raw):
+                words = {w.casefold() for w in re.findall(r"[a-zA-Z]+", normalized)}
+                if not (words & _MONTH_NAMES):
+                    return None, "not_a_date"
             return None, "incomplete_or_unrecognized_date"
     today = today_in_app_tz()
     if parsed > today:
@@ -385,6 +510,8 @@ def date_of_birth_issue_from_message(raw_input: str) -> str | None:
         return "two_digit_year"
     if not has_explicit_date and any(re.search(pattern, raw_input) for pattern in age_patterns):
         return "approximate_age_is_not_a_date"
+    if not has_explicit_date and _RELATIVE_DATE_RE.search(raw_input):
+        return "relative_date"
     return None
 
 

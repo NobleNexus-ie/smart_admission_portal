@@ -129,8 +129,11 @@ class _PersistenceGateMiddleware(AgentMiddleware):
                     list(snap[2]),
                     copy.deepcopy(snap[3]),
                 )
+                if len(snap) >= 5:
+                    self._ctx.pending_confirmation = copy.deepcopy(snap[4])
             self._ctx.rejections.clear()
             self._ctx.rejected_attempts.clear()
+            self._ctx.needs_confirmation.clear()
             setattr(self._ctx, "_limit_hit", True)
             return None
         final = next(

@@ -761,6 +761,15 @@ def format_real_eval_text_report(report: dict[str, Any]) -> str:
         lines.append("Informational metrics (not part of pass/fail):")
         for key, count in sorted(info_counts.items()):
             lines.append(f"  {key}: {count}/{total_runs}")
+    nat_judge = report.get("natural_judge_summary")
+    if isinstance(nat_judge, dict) and nat_judge.get("total_items"):
+        lines.append(
+            f"Natural judge (informational only, model={nat_judge.get('judge_model')}): "
+            f"overall_passed={nat_judge.get('overall_passed')}/{nat_judge.get('total_items')} "
+            f"mean={nat_judge.get('mean_score', 0.0):.3f}"
+        )
+        for dim, d_info in sorted((nat_judge.get("dimension_results") or {}).items()):
+            lines.append(f"  {dim}: {d_info.get('passed', 0)}/{d_info.get('total', 0)}")
 
     matched = report.get("matched_legacy", [])
     beat = report.get("beat_legacy", [])
@@ -797,6 +806,9 @@ def run_real_agent_eval(
     max_cost_usd: float = 0.25,
     include_policy_pending: bool = False,
     upload: bool = False,
+    natural_judge: bool = False,
+    confirm_single_word_name: bool = False,
+    natural_judge_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Run real-model agent eval with budget cap and legacy comparison."""
     from app.config import get_settings
@@ -815,6 +827,12 @@ def run_real_agent_eval(
         raise RuntimeError(
             "No LLM API key configured (OPENAI_API_KEY or GOOGLE_API_KEY must be set in the environment)."
         )
+
+    judge_inst = natural_judge_instance
+    if natural_judge and judge_inst is None:
+        from evals.judge import NaturalConvJudge
+
+        judge_inst = NaturalConvJudge(confirm_live=confirm_live)
 
     confirmed_all, pending_all = load_real_eval_datasets(dataset_path, tuning_dataset_path)
     if case_ids and include_policy_pending:
@@ -880,6 +898,7 @@ def run_real_agent_eval(
         real_failures: list[dict[str, Any]] = []
         metric_totals: dict[str, int] = {}
         informational_metric_totals: dict[str, int] = {}
+        natural_judge_results: list[Any] = []
 
         for case in selected_confirmed:
             if stopped_early:
@@ -943,6 +962,16 @@ def run_real_agent_eval(
                     },
                     "estimated_cost_usd": round(case_cost, 6),
                 }
+                if judge_inst is not None:
+                    nj_res = await judge_inst.evaluate_case(case, agent_res)
+                    natural_judge_results.append(nj_res)
+                    repeat_rec["natural_judge"] = {
+                        "scores": dict(nj_res.scores),
+                        "overall_score": nj_res.overall_score,
+                        "passed": nj_res.passed,
+                        "reasons": dict(nj_res.reasons),
+                        "error": nj_res.error,
+                    }
                 repeat_records.append(repeat_rec)
                 per_case_runs.append(repeat_rec)
 
@@ -1010,10 +1039,13 @@ def run_real_agent_eval(
                 "estimated_cost_usd": round(case_cost, 6),
             })
 
+        from evals.judge import summarize_natural_judge_results
+
         return {
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "agent_model_mode": "real",
             "uploaded_to_langsmith": bool(upload),
+            "confirm_single_word_name": bool(confirm_single_word_name),
             "repeats": repeats,
             "max_cost_usd": max_cost_usd,
             "stopped_early": stopped_early,
@@ -1023,6 +1055,11 @@ def run_real_agent_eval(
             "confirmed_safe_runs_completed": len(per_case_runs),
             "per_metric_pass_counts": dict(sorted(metric_totals.items())),
             "informational_metric_pass_counts": dict(sorted(informational_metric_totals.items())),
+            "natural_judge_summary": (
+                summarize_natural_judge_results(natural_judge_results)
+                if natural_judge_results
+                else None
+            ),
             "matched_legacy": matched_legacy,
             "beat_legacy": beat_legacy,
             "real_failures": real_failures,
@@ -1051,7 +1088,13 @@ def run_real_agent_eval(
             "runs": per_case_runs,
         }
 
-    return asyncio.run(_execute())
+    prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    if confirm_single_word_name:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    try:
+        return asyncio.run(_execute())
+    finally:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1067,6 +1110,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--include-policy-pending", action="store_true", help="Also run policy-pending cases as informational.")
     p.add_argument("--upload", action="store_true", help="Upload experiments to LangSmith (default: local only).")
     p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls (real agent or LLM judge).")
+    p.add_argument("--natural-judge", action="store_true", help="Opt in to informational NaturalConvJudge (requires --confirm-live).")
+    p.add_argument("--confirm-single-word-name", action="store_true", help="Enable AGENT_CONFIRM_SINGLE_WORD_NAME=True for this run.")
     p.add_argument("--report", type=Path, help="Write JSON report here.")
     p.add_argument("--text-report", type=Path, help="Write short text report here.")
     p.add_argument("--check-baseline", type=Path, help="Fail if pass counts regress vs this JSON.")
@@ -1076,6 +1121,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.natural_judge and not args.confirm_live:
+        print("ERROR: --natural-judge requires --confirm-live to prevent accidental live LLM API calls.", file=sys.stderr)
+        return 2
     if args.agent_model == "real":
         tuning_path = Path(args.tuning_dataset) if str(args.tuning_dataset or "").strip() else None
         try:
@@ -1089,6 +1137,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_cost_usd=args.max_cost_usd,
                 include_policy_pending=args.include_policy_pending,
                 upload=args.upload,
+                natural_judge=args.natural_judge,
+                confirm_single_word_name=args.confirm_single_word_name,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
