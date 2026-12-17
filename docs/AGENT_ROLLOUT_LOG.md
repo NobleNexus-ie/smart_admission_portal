@@ -139,3 +139,9 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Tool calls per case checked: no value turn passed without a call; "hi" correctly made none.
 - Turn 4 shadow mismatch not reproduced, including the variant without legacy's reply.
 - Open: only 7 multi-turn cases; Gemini path untested.
+
+## 2026-12-16: Phase 3, optional Postgres checkpointer
+- Flag AGENT_PERSISTENT_CHECKPOINTER (default off). Shadow threads stay in memory. Migration creates only the 4 LangGraph tables. Pins: langgraph-checkpoint-postgres 3.3.0, psycopg[binary] 3.3.10, psycopg-pool 3.3.4; no change to existing pins.
+- Suite 463 passed, 1 skipped; mocked baseline 39/39. Integration test against dev Postgres passed.
+- Open: docker image check, alembic current, enabling the flag in dev, PII-at-rest review before production, scheduling the cleanup script.
+- The review-summary change (chatbot_service.py helpers, 3 other files) was NOT part of this commit and is still uncommitted; its test fails.
