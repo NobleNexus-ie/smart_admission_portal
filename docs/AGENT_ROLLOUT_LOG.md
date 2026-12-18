@@ -148,3 +148,8 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 
 ## 2026-12-16: Phase 3 deployed to dev (flag off)
 - Image has psycopg, psycopg-pool and langgraph-checkpoint-postgres; alembic head 20261216_0001; AGENT_MODE=shadow, AGENT_PERSISTENT_CHECKPOINTER=False; no errors in logs.
+
+## 2026-12-16: Phase N1, natural-conversation fixes (commit a41c28e)
+- Fixes: misspelled-month date reason, single-word-name pending-confirmation safety net, deterministic topic advance, eval reason backfill. Suite 483 passed, 1 skipped; baseline 39/39.
+- Real model gpt-4o-mini, prompt hash 49e225857329e856, 5 repeats: NC016, NC003 10/10; NCM002, NCM003, NCM006 15/15; hard gates 100 percent; cost $0.028.
+- Next: Phase N2 full regression.
