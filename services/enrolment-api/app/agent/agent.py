@@ -112,6 +112,12 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "call propose_fields with {field}='{value}' and their confirmation words as evidence; if they provide a fuller name, "
         "call propose_fields with the fuller name; otherwise ask kindly whether '{value}' is the full name or has a surname/middle name."
     ),
+    "single_word_name_hint": (
+        "Single-word name: Always call propose_fields even for a one-word child name so code stages confirmation before you reply."
+    ),
+    "advance_after_update_hint": (
+        "Topic just completed after your update (including correction+completion): call advance_topic now before replying."
+    ),
 }
 
 
@@ -166,6 +172,22 @@ def _state_prompt(ctx: AgentContext):
                     value=ctx.pending_confirmation.get("value", ""),
                 )
             )
+        if (
+            ctx.confirm_single_word_name
+            and snap["topic"] in {"welcome", "student_details"}
+            and not snap["fields"].get("student_full_name")
+            and not ctx.pending_confirmation
+        ):
+            parts.append(STATE_PROMPT_TEMPLATES["single_word_name_hint"])
+        if (
+            ctx.fields_updated_this_turn
+            and not ctx.pending_confirmation
+            and (
+                snap.get("topic_complete")
+                or (snap["topic"] == "welcome" and bool(snap["fields"].get("student_full_name")))
+            )
+        ):
+            parts.append(STATE_PROMPT_TEMPLATES["advance_after_update_hint"])
         return "\n".join(parts)
 
     _prompt.trace_policy = TRACE_POLICY
@@ -373,6 +395,7 @@ async def run_agent_turn(
         list(ctx.selected_school_ids),
         copy.deepcopy(ctx.pending_rejections),
         copy.deepcopy(ctx.pending_confirmation),
+        ctx.fields_updated_this_turn,
     )
     setattr(ctx, "_turn_snapshot", snapshot)
     setattr(ctx, "_limit_hit", False)
@@ -411,6 +434,7 @@ async def run_agent_turn(
         ctx.selected_school_ids = list(snapshot[2])
         ctx.pending_rejections = copy.deepcopy(snapshot[3])
         ctx.pending_confirmation = copy.deepcopy(snapshot[4])
+        ctx.fields_updated_this_turn = bool(snapshot[5])
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()

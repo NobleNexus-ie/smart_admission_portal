@@ -251,7 +251,8 @@ class AgentEvalRunner(ChatbotEvalRunner):
                 "confirm": bool(chatbot_service._CONFIRM_RE.match(ctx.user_message)),
                 "limit_hit": False, "leak": False, "tools": [],
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "models_used": [], "proposed_values": {}, "rejections": {}, "agent_failed": False,
+                "models_used": [], "proposed_values": {}, "rejections": {},
+                "rejected_attempts": {}, "agent_failed": False,
             }
             turns.append(rec)
             fields0, topic0 = copy.deepcopy(ctx.fields), ctx.topic
@@ -271,6 +272,7 @@ class AgentEvalRunner(ChatbotEvalRunner):
                 rec["tools"] = list(model.emitted)
             rec["limit_hit"] = res.limit_hit
             rec["rejections"] = dict(res.rejections)
+            rec["rejected_attempts"] = dict(ctx.rejected_attempts)
             rec["leak"] = res.limit_hit and (
                 ctx.fields != fields0 or ctx.topic != topic0 or list(ctx.selected_school_ids) != schools0
             )
@@ -282,6 +284,15 @@ class AgentEvalRunner(ChatbotEvalRunner):
             stack.enter_context(mock.patch("app.agent.agent.run_agent_turn", wrapped))
             base = await super().run_case_async(record)
         memory.reset_checkpointer()
+
+        final = next((t for t in reversed(turns) if t["message"] == final_message), None)
+        if final is not None and not final.get("agent_failed"):
+            for fname, reason in (final.get("rejections") or {}).items():
+                base.validation_reasons.setdefault(fname, str(reason))
+                base.rejected_fields.setdefault(
+                    fname,
+                    str((final.get("rejected_attempts") or {}).get(fname, "")),
+                )
 
         return _build_agent_case_result(
             base, turns, final_message, src.get("application_data", {}) or {}
@@ -325,7 +336,8 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
                 "confirm": bool(chatbot_service._CONFIRM_RE.match(ctx.user_message)),
                 "limit_hit": False, "leak": False, "tools": [],
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
-                "models_used": [], "proposed_values": {}, "rejections": {}, "agent_failed": False,
+                "models_used": [], "proposed_values": {}, "rejections": {},
+                "rejected_attempts": {}, "agent_failed": False,
                 "failed_providers": {},
             }
             turns.append(rec)
@@ -350,6 +362,7 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
             rec["tools"] = list(res.tool_names)
             rec["limit_hit"] = res.limit_hit
             rec["rejections"] = dict(res.rejections)
+            rec["rejected_attempts"] = dict(ctx.rejected_attempts)
             rec["leak"] = res.limit_hit and (
                 ctx.fields != fields0 or ctx.topic != topic0 or list(ctx.selected_school_ids) != schools0
             )
@@ -358,7 +371,6 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
             rec["total_tokens"] = res.total_tokens
             rec["models_used"] = list(res.models_used)
             rec["proposed_values"] = dict(res.proposed_values)
-            rec["rejections"] = dict(res.rejections)
             rec["failed_providers"] = dict(ctx.failed_providers)
             return res
 
@@ -369,11 +381,28 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
             base = await super().run_case_async(record)
         memory.reset_checkpointer()
 
+        raw_before = src.get("application_data", {}) or {}
         final = next((t for t in reversed(turns) if t["message"] == final_message), None)
         if final is not None and not final.get("agent_failed"):
+            for fname, reason in (final.get("rejections") or {}).items():
+                base.validation_reasons.setdefault(fname, str(reason))
+                base.rejected_fields.setdefault(
+                    fname,
+                    str((final.get("rejected_attempts") or {}).get(fname, "")),
+                )
             base.llm_called = True
             if not base.extracted_candidates and final.get("proposed_values"):
                 base.extracted_candidates = dict(final["proposed_values"])
+            pending_before = raw_before.get("_pending_confirmation")
+            if isinstance(pending_before, dict):
+                p_field = pending_before.get("field")
+                if (
+                    isinstance(p_field, str)
+                    and p_field in base.state_after
+                    and base.state_before.get(p_field) != base.state_after.get(p_field)
+                    and not base.raw_db_application_data_after.get("_pending_confirmation")
+                ):
+                    base.extracted_candidates.setdefault(p_field, base.state_after[p_field])
             if not base.provider_attempts:
                 attempts: list[ProviderAttempt] = []
                 failed = final.get("failed_providers") or {}

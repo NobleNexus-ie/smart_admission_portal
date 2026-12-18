@@ -68,6 +68,7 @@ class AgentContext:
     needs_confirmation: dict[str, dict[str, str]] = field(default_factory=dict)
     last_assistant_message: str = ""
     turn_signal: str | None = None
+    fields_updated_this_turn: bool = False
 
 
 def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -311,7 +312,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         with that name and their confirmation words as evidence. For date rejections
         (incomplete_year, not_a_date, relative_date, ambiguous_day_month_order), give a
         warm explanation with a short example (e.g. 15/03/2016 or 15 March 2016).
-        Never extract fields from greeting_only turns."""
+        Never extract fields from greeting_only turns. Call propose_fields even for a single-word child name."""
         try:
             if is_greeting_or_chitchat_only(ctx.user_message):
                 for name, val in fields.items():
@@ -326,12 +327,24 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         "message": "Message is only a greeting or chit-chat; acknowledge warmly and re-ask.",
                     },
                 }
+            pending_conf_only = (
+                ctx.confirm_single_word_name
+                and ctx.topic in {"welcome", "student_details"}
+                and len(fields) == 1
+                and "student_full_name" in fields
+                and isinstance(ctx.pending_confirmation, dict)
+                and ctx.pending_confirmation.get("field") == "student_full_name"
+                and _name_key(fields["student_full_name"]) == _name_key(ctx.pending_confirmation.get("value"))
+                and is_single_word_name_confirmation(
+                    ctx.user_message, str(ctx.pending_confirmation.get("value", ""))
+                )
+            )
             ev_norm = _norm(evidence)
             msg_norm = _norm(ctx.user_message)
             evidence_ok = bool(ev_norm) and (
                 ev_norm == msg_norm if len(ev_norm) < 2 else ev_norm in msg_norm
             )
-            if not evidence_ok:
+            if not pending_conf_only and not evidence_ok:
                 for name, val in fields.items():
                     ctx.rejections[name] = "evidence_not_in_message"
                     ctx.rejected_attempts[name] = str(val)
@@ -431,6 +444,8 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         rejected[bad] = "age_grade_mismatch"
                         ctx.rejected_attempts[bad] = grounded.get(bad, str(fields.get(bad, "")))
 
+            if accepted:
+                ctx.fields_updated_this_turn = True
             ctx.rejections.update(rejected)
             for name in accepted:
                 ctx.rejections.pop(name, None)
@@ -462,6 +477,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 return _err("not_optional", f"'{field}' is not an optional field.")
             if not ctx.fields.get(field):
                 ctx.fields[field] = _DECLINED
+                ctx.fields_updated_this_turn = True
             return {"ok": True, "declined": field, **{k: v for k, v in _state_snapshot(ctx).items()
                                                        if k in ("missing_optional", "missing_in_topic")}}
         except Exception:  # noqa: BLE001
@@ -472,7 +488,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
     def advance_topic() -> dict:
         """Call advance_topic only when TOPIC COMPLETE is shown. Move to the next topic.
         Refuses (returns blocked + missing) unless every field of the current topic is
-        filled or declined. Code decides, not you."""
+        filled or declined. Code decides, not you. Call right after a topic completes, including correction+completion turns."""
         try:
             svc = _svc()
             try:
@@ -499,6 +515,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 if missing_req:
                     return {"ok": False, "blocked": True, "missing": missing_req}
             ctx.topic = nxt
+            ctx.fields_updated_this_turn = False
             return {"ok": True, "moved_to": nxt}
         except Exception:  # noqa: BLE001
             logger.exception("advance_topic failed")

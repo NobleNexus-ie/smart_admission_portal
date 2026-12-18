@@ -444,6 +444,11 @@ def _parse_date(value: str) -> tuple[date | None, str | None]:
                     return None, "incomplete_year"
             if _RELATIVE_DATE_RE.search(raw):
                 return None, "relative_date"
+            if re.fullmatch(
+                r"(?i)(?:\d{1,2}\s+[a-z]{3,}\s+\d{2,4}|[a-z]{3,}\s+\d{1,2}\s+\d{2,4})",
+                normalized,
+            ):
+                return None, "incomplete_or_unrecognized_date"
             if raw.isdigit():
                 return None, ("incomplete_or_unrecognized_date" if len(raw) == 4 else "not_a_date")
             if not re.search(r"\d[/.-]\d", raw):

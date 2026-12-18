@@ -358,6 +358,16 @@ class _BaseMultiTurnRunner:
                                 )
                             if not capture.extracted_candidates and turn_rec.get("proposed_values"):
                                 capture.extracted_candidates = dict(turn_rec["proposed_values"])
+                        pending_before = raw_before.get("_pending_confirmation")
+                        if isinstance(pending_before, dict):
+                            p_field = pending_before.get("field")
+                            if (
+                                isinstance(p_field, str)
+                                and p_field in state_after
+                                and state_before.get(p_field) != state_after.get(p_field)
+                                and not raw_after.get("_pending_confirmation")
+                            ):
+                                capture.extracted_candidates.setdefault(p_field, state_after[p_field])
 
                         accepted_fields: dict[str, Any] = {}
                         for field_name, val in state_after.items():

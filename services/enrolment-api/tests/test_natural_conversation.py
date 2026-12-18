@@ -473,3 +473,263 @@ def test_natural_conv_datasets_mocked_replay(monkeypatch):
         run_res = mt_runner.run_case(rec)
         scored = me.score_multiturn_case(rec, run_res)
         assert scored["overall_pass"] is True, (rec["id"], scored["failure_reasons"])
+
+
+# ---- 6. Phase N1 regression tests (mocked/validator plumbing only) ----
+def test_misspelled_month_date_reason_and_real_runner_rejection_backfill(monkeypatch):
+    from app.agent import model as model_mod
+    from app.services import chatbot_observability
+
+    for raw in ("15 Mrahc 2015", "Mrahc 15, 2015", "15th Mrahc 15", "15 Mrahc 201"):
+        res = validate_field("date_of_birth", raw)
+        assert not res.valid and res.reason == "incomplete_or_unrecognized_date", raw
+    for raw in ("562", "12", "banana"):
+        res = validate_field("date_of_birth", raw)
+        assert not res.valid and res.reason == "not_a_date", raw
+    assert validate_field("date_of_birth", "31 Feb 2015").reason == "invalid_calendar_date"
+    assert validate_field("date_of_birth", "15 March 15").reason == "two_digit_year"
+    assert validate_field("date_of_birth", "5 June").reason == "incomplete_year"
+
+    # RealAgentEvalRunner backfills suppressed native rejections (e.g. 5/6/2 -> incomplete_year)
+    # and NC016 (15 Mrahc 2015 -> incomplete_or_unrecognized_date) passes evaluate_case_result.
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-synthetic-eval")
+    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "")
+    monkeypatch.setattr(chatbot_observability, "_langsmith_client", lambda: None)
+
+    class _DobFakeModel(BaseChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            last_human = next((str(m.content) for m in reversed(messages) if m.type == "human"), "")
+            last_tool = getattr(messages[-1], "type", "") == "tool"
+            meta = {"model_name": "gpt-4o-mini"}
+            usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+            if last_tool:
+                msg = AIMessage(
+                    content="I couldn't recognize that date. Please use e.g. 15/03/2016 or 15 March 2016.",
+                    response_metadata=meta,
+                    usage_metadata=usage,
+                )
+            else:
+                msg = AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "propose_fields",
+                        "args": {"fields": {"date_of_birth": last_human}, "evidence": last_human},
+                        "id": uuid4().hex[:12],
+                    }],
+                    response_metadata=meta,
+                    usage_metadata=usage,
+                )
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        @property
+        def _llm_type(self) -> str:
+            return "dob-backfill-fake"
+
+    fake = _DobFakeModel()
+    monkeypatch.setattr(model_mod, "build_model", lambda *_a, **_kw: fake)
+    monkeypatch.setattr(model_mod, "fallback_middleware", lambda *_a, **_kw: [])
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: fake)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    single_by_id = {r["id"]: r for r in partition_dataset(NATURAL_SINGLE_DATASET).confirmed_safe}
+    runner = ae.RealAgentEvalRunner(confirm_live=True)
+    for cid, expected_reason in (("NC010", "incomplete_year"), ("NC016", "incomplete_or_unrecognized_date")):
+        rec = single_by_id[cid]
+        res = asyncio.run(runner.run_case_async(rec))
+        assert res.validation_reasons.get("date_of_birth") == expected_reason
+        assert res.rejected_fields.get("date_of_birth")
+        ev_res = evaluate_case_result(rec, res)
+        assert ev_res.overall_pass, (cid, ev_res.failure_reasons)
+
+
+def test_single_word_name_safety_net_zero_tool_calls_and_propose_without_quote(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    # A) Two-turn prose-only (zero tool calls) flow: "sam" -> "yes, that's his full name"
+    fake_prose = _FakeModel(script=[
+        _say("Is Sam your child's full name, or is there a surname or middle name?"),
+        _say("Thank you! What is Sam's date of birth?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_prose, "on")
+    s = _Session(topic="student_details", data={"_awaiting_field": "student_full_name"})
+
+    r1 = _respond(s, "sam")
+    assert "student_full_name" not in r1["application_data"]
+    assert s.application_data.get("_pending_confirmation") == {
+        "field": "student_full_name",
+        "value": "Sam",
+        "reason": "single_word_name",
+    }
+    assert s.application_data.get("_awaiting_field") == "student_full_name"
+
+    r2 = _respond(s, "yes, that's his full name")
+    assert r2["application_data"]["student_full_name"] == "Sam"
+    assert "_pending_confirmation" not in s.application_data
+    assert s.application_data.get("_awaiting_field") == "date_of_birth"
+
+    # B) Model calls propose_fields with pending name & evidence="Sam" (not in "yes, that's his full name")
+    memory.reset_checkpointer()
+    fake_unquoted = _FakeModel(script=[
+        _say("Is Sam the full name?"),
+        _call("propose_fields", {"fields": {"student_full_name": "Sam"}, "evidence": "Sam"}),
+        _say("Got it! When was Sam born?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_unquoted, "on")
+    s2 = _Session(topic="student_details", data={"_awaiting_field": "student_full_name"})
+    _respond(s2, "sam")
+    r2_b = _respond(s2, "yes, that's his full name")
+    assert r2_b["application_data"]["student_full_name"] == "Sam"
+    assert "_pending_confirmation" not in s2.application_data
+
+    # C) Guards: greetings, decline markers, and flag=False do NOT stage pending_confirmation
+    for non_name in ("hi", "vanakkam", "skip", "none", "yes"):
+        memory.reset_checkpointer()
+        _use_fake_agent(monkeypatch, _FakeModel(script=[_say("What is your child's full name?")]), "on")
+        s_guard = _Session(topic="student_details", data={"_awaiting_field": "student_full_name"})
+        _respond(s_guard, non_name)
+        assert "_pending_confirmation" not in s_guard.application_data, non_name
+
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", False)
+    memory.reset_checkpointer()
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say("What is your child's full name?")]), "on")
+    s_off = _Session(topic="student_details", data={"_awaiting_field": "student_full_name"})
+    _respond(s_off, "sam")
+    assert "_pending_confirmation" not in s_off.application_data
+
+
+def test_deterministic_topic_advance_welcome_and_correction_completion(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    # 1) Welcome topic accepted without advance_topic advances to student_details, awaiting date_of_birth
+    fake_welcome = _FakeModel(script=[
+        _call("propose_fields", {"fields": {"student_full_name": "Sam Kumar"}, "evidence": "Sam Kumar"}),
+        _say("Nice to meet Sam Kumar! What is his date of birth?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_welcome, "on")
+    s_welcome = _Session(
+        topic="welcome",
+        history=[{"role": "assistant", "content": "Welcome! What is your child's name?"}],
+    )
+    r_w = _respond(s_welcome, "Sam Kumar")
+    assert r_w["application_data"]["student_full_name"] == "Sam Kumar"
+    assert r_w["current_topic"] == "student_details"
+    assert s_welcome.application_data.get("_awaiting_field") == "date_of_birth"
+
+    # 1b) Welcome single-word name two-turn zero-tool confirmation advances to student_details
+    memory.reset_checkpointer()
+    fake_w_single = _FakeModel(script=[
+        _say("Is Sam your child's full name, or is there a surname?"),
+        _say("Thanks! What is Sam's date of birth?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_w_single, "on")
+    s_ws = _Session(
+        topic="welcome",
+        history=[{"role": "assistant", "content": "Welcome! What is your child's name?"}],
+    )
+    _respond(s_ws, "sam")
+    assert s_ws.current_topic == "welcome"
+    r_ws2 = _respond(s_ws, "yes, that's his full name")
+    assert r_ws2["application_data"]["student_full_name"] == "Sam"
+    assert r_ws2["current_topic"] == "student_details"
+    assert s_ws.application_data.get("_awaiting_field") == "date_of_birth"
+
+    # 2) student_details correction + completion without advance_topic advances to academic_history
+    memory.reset_checkpointer()
+    fake_corr = _FakeModel(script=[
+        _call(
+            "propose_fields",
+            {
+                "fields": {"date_of_birth": "12 April 2016", "nationality": "Indian"},
+                "evidence": "date of birth is 12 April 2016, and nationality is Indian",
+            },
+        ),
+        _say("Updated DOB and noted Indian! Which grade are you applying for?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_corr, "on")
+    s_sd = _Session(
+        topic="student_details",
+        data={
+            "student_full_name": "Ananya Iyer",
+            "date_of_birth": "2016-04-10",
+            "gender": "Female",
+            "_awaiting_field": "nationality",
+        },
+        history=[{"role": "assistant", "content": "What is your child's nationality?"}],
+    )
+    r_corr = _respond(s_sd, "sorry, date of birth is 12 April 2016, and nationality is Indian")
+    assert r_corr["application_data"] == {
+        "student_full_name": "Ananya Iyer",
+        "date_of_birth": "2016-04-12",
+        "gender": "Female",
+        "nationality": "Indian",
+    }
+    assert r_corr["current_topic"] == "academic_history"
+    assert s_sd.application_data.get("_awaiting_field") == "grade_applying_for"
+
+    # 3) Negative guard: when a turn has a rejection alongside a valid field, do NOT advance
+    memory.reset_checkpointer()
+    fake_rej = _FakeModel(script=[
+        _call(
+            "propose_fields",
+            {
+                "fields": {"nationality": "Indian", "date_of_birth": "31 Feb 2016"},
+                "evidence": "nationality is Indian and DOB 31 Feb 2016",
+            },
+        ),
+        _say("Noted Indian, but 31 Feb 2016 is invalid."),
+    ])
+    _use_fake_agent(monkeypatch, fake_rej, "on")
+    s_rej = _Session(
+        topic="student_details",
+        data={
+            "student_full_name": "Ananya Iyer",
+            "date_of_birth": "2016-04-10",
+            "gender": "Female",
+        },
+    )
+    r_rej = _respond(s_rej, "nationality is Indian and DOB 31 Feb 2016")
+    assert r_rej["current_topic"] == "student_details"
+
+
+def test_conditional_prompt_hints_and_system_prompt_invariance():
+    assert "single-word child name" not in SYSTEM_PROMPT.lower()
+    assert "correction+completion" not in SYSTEM_PROMPT.lower()
+
+    # Single-word-name hint appears only when confirm_single_word_name=True & name missing & not pending
+    ctx_on = AgentContext(user_message="sam", topic="student_details", confirm_single_word_name=True)
+    fake_on = _FakeModel(script=[_say("Is Sam the full name?")])
+    asyncio.run(run_agent_turn(ctx_on, uuid4(), [], model=fake_on))
+    sys_on = next(str(m.content) for m in fake_on.seen[0] if isinstance(m, SystemMessage))
+    assert "Single-word name: Always call propose_fields" in sys_on
+
+    ctx_off = AgentContext(user_message="sam", topic="student_details", confirm_single_word_name=False)
+    fake_off = _FakeModel(script=[_say("What is the full name?")])
+    asyncio.run(run_agent_turn(ctx_off, uuid4(), [], model=fake_off))
+    sys_off = next(str(m.content) for m in fake_off.seen[0] if isinstance(m, SystemMessage))
+    assert "Single-word name:" not in sys_off
+
+    # advance_after_update_hint appears after propose_fields completes student_details, not before
+    ctx_adv = AgentContext(
+        user_message="sorry, date of birth is 12 April 2016, and nationality is Indian",
+        topic="student_details",
+        fields={"student_full_name": "Ananya Iyer", "date_of_birth": "2016-04-10", "gender": "Female"},
+    )
+    fake_adv = _FakeModel(script=[
+        _call(
+            "propose_fields",
+            {
+                "fields": {"date_of_birth": "12 April 2016", "nationality": "Indian"},
+                "evidence": "date of birth is 12 April 2016, and nationality is Indian",
+            },
+        ),
+        _say("Which grade are you applying for?"),
+    ])
+    asyncio.run(run_agent_turn(ctx_adv, uuid4(), [], model=fake_adv))
+    before_sys = next(str(m.content) for m in fake_adv.seen[0] if isinstance(m, SystemMessage))
+    after_sys = next(str(m.content) for m in fake_adv.seen[1] if isinstance(m, SystemMessage))
+    assert "correction+completion" not in before_sys
+    assert "correction+completion" in after_sys

@@ -25,7 +25,10 @@ from app.services.chatbot_validation import (
     grade_input_issue_from_message,
     has_conflicting_date_mentions,
     has_negated_gender_mention,
+    is_decline_marker,
     is_greeting_or_chitchat_only,
+    is_single_word_name,
+    is_single_word_name_confirmation,
     merge_validated_fields,
     required_fields_complete,
     validate_application_form,
@@ -1626,6 +1629,30 @@ _AGENT_TOPICS = {"welcome", "student_details", "academic_history", "additional_i
 _AGENT_NATIVE_REJECTION_CODES = frozenset({
     "incomplete_year", "not_a_date", "relative_date", "greeting_only", "single_word_name",
 })
+_NON_NAME_SINGLE_WORDS = frozenset({
+    "yes", "no", "yeah", "yep", "yup", "nope", "nah", "na", "ok", "okay", "idk",
+})
+
+
+def _can_advance_agent_topic(topic: str, validated_fields: dict[str, str]) -> str | None:
+    """Return the next agent topic when ``topic`` is deterministically complete."""
+    if topic == "welcome":
+        if str(validated_fields.get("student_full_name", "")).strip():
+            return _next_topic("welcome")
+        return None
+    if topic not in TOPIC_FIELDS:
+        return None
+    required_here = {f for f in TOPIC_FIELDS[topic] if f in REQUIRED_FIELDS}
+    if not required_fields_complete(validated_fields, required_here):
+        return None
+    if not all(str(validated_fields.get(f, "")).strip() for f in TOPIC_FIELDS[topic]):
+        return None
+    nxt = _next_topic(topic)
+    if not nxt or nxt not in _AGENT_TOPICS:
+        return None
+    if nxt == "review" and not required_fields_complete(validated_fields, REQUIRED_FIELDS):
+        return None
+    return nxt
 _CONFIRM_RE = re.compile(
     r"(?i)^\s*(yes|yeah|yep|yup|y|sure|ok|okay|correct|confirm(ed)?|"
     r"yes,? (please|save|confirm)(?: it)?|save it|go ahead|looks good)[.!\s]*$"
@@ -2338,11 +2365,46 @@ class ChatbotService:
         user_message: str,
     ) -> dict:
         """Single persistence gate: re-validate the staged diff, write it, flush once."""
+        prior_pending = (
+            dict(app_data["_pending_confirmation"])
+            if isinstance(app_data.get("_pending_confirmation"), dict)
+            else None
+        )
+        topic_before_commit = session.current_topic
         diff = {k: v for k, v in ctx.fields.items() if before.get(k) != v}
         normalized, errors = validate_application_form(diff)
         for key, value in normalized.items():
             if key in diff and key not in errors and value is not None:
                 app_data[key] = value
+
+        if (
+            getattr(ctx, "confirm_single_word_name", False)
+            and isinstance(prior_pending, dict)
+            and prior_pending.get("field") == "student_full_name"
+            and prior_pending.get("value")
+            and session.current_topic in {"welcome", "student_details"}
+            and not app_data.get("student_full_name")
+            and is_single_word_name_confirmation(user_message, str(prior_pending["value"]))
+        ):
+            norm_pending, err_pending = validate_application_form(
+                {"student_full_name": prior_pending["value"]}
+            )
+            if (
+                "student_full_name" in norm_pending
+                and "student_full_name" not in err_pending
+                and norm_pending["student_full_name"] is not None
+            ):
+                accepted_pending = norm_pending["student_full_name"]
+                app_data["student_full_name"] = accepted_pending
+                ctx.fields["student_full_name"] = accepted_pending
+                ctx.pending_confirmation = None
+                ctx.needs_confirmation.pop("student_full_name", None)
+                if ctx.rejections.get("student_full_name") in {
+                    "evidence_not_in_message",
+                    "value_not_stated_by_parent",
+                }:
+                    ctx.rejections.pop("student_full_name", None)
+                    ctx.rejected_attempts.pop("student_full_name", None)
 
         rejected_reasons = dict(ctx.rejections)
         rejected_attempts = {
@@ -2407,6 +2469,70 @@ class ChatbotService:
             if ok:
                 trace_state_transition(session.current_topic, new_topic)
                 session.current_topic = new_topic
+
+        if (
+            getattr(ctx, "confirm_single_word_name", False)
+            and session.current_topic in {"welcome", "student_details"}
+            and ctx.topic in {"welcome", "student_details"}
+            and not app_data.get("student_full_name")
+            and prior_pending is None
+            and not isinstance(getattr(ctx, "pending_confirmation", None), dict)
+            and not rejected_reasons
+            and not errors
+            and not _blocked
+        ):
+            cleaned_single = user_message.strip().rstrip(".!?").strip()
+            if (
+                is_single_word_name(cleaned_single)
+                and not is_greeting_or_chitchat_only(user_message)
+                and not is_decline_marker(user_message)
+                and cleaned_single.casefold() not in _NON_NAME_SINGLE_WORDS
+            ):
+                vr = _deterministic_validate_field("student_full_name", cleaned_single)
+                if vr.valid and vr.value:
+                    staged = {
+                        "field": "student_full_name",
+                        "value": vr.value,
+                        "reason": "single_word_name",
+                    }
+                    ctx.pending_confirmation = dict(staged)
+                    ctx.needs_confirmation["student_full_name"] = dict(staged)
+
+        pending_conf = getattr(ctx, "pending_confirmation", None)
+        has_pending_conf = (
+            isinstance(pending_conf, dict)
+            and pending_conf.get("field") == "student_full_name"
+            and bool(pending_conf.get("value"))
+            and session.current_topic in {"welcome", "student_details"}
+            and not app_data.get("student_full_name")
+        )
+
+        after_fields = _app_fields(app_data)
+        saved_any_field = any(
+            after_fields.get(f) != before.get(f) and after_fields.get(f)
+            for f in ALL_FIELDS
+        )
+        topic_changed = session.current_topic != topic_before_commit
+        if (
+            saved_any_field
+            and not has_pending_conf
+            and not rejected_reasons
+            and not errors
+            and not _blocked
+            and not _warned
+            and not topic_changed
+        ):
+            target_topic = session.current_topic
+            while True:
+                nxt_topic = _can_advance_agent_topic(target_topic, after_fields)
+                if not nxt_topic or nxt_topic == target_topic:
+                    break
+                target_topic = nxt_topic
+            if target_topic != session.current_topic:
+                trace_state_transition(session.current_topic, target_topic)
+                session.current_topic = target_topic
+                ctx.topic = target_topic
+
         if (
             was_review
             and session.current_topic == "review"
@@ -2423,14 +2549,7 @@ class ChatbotService:
                         app_data[key] = value
                 app_data["_draft_confirmed"] = True
 
-        pending_conf = getattr(ctx, "pending_confirmation", None)
-        if (
-            isinstance(pending_conf, dict)
-            and pending_conf.get("field") == "student_full_name"
-            and pending_conf.get("value")
-            and session.current_topic in {"welcome", "student_details"}
-            and not app_data.get("student_full_name")
-        ):
+        if has_pending_conf and session.current_topic in {"welcome", "student_details"} and not app_data.get("student_full_name"):
             app_data["_pending_confirmation"] = dict(pending_conf)
         else:
             app_data.pop("_pending_confirmation", None)
