@@ -1629,6 +1629,53 @@ _AGENT_TOPICS = {"welcome", "student_details", "academic_history", "additional_i
 _AGENT_NATIVE_REJECTION_CODES = frozenset({
     "incomplete_year", "not_a_date", "relative_date", "greeting_only", "single_word_name",
 })
+_DOB_MENTION_RE = re.compile(
+    r"(?i)\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthday|born)\b"
+)
+_MONTH_TOKEN_PATTERN = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_DATE_LIKE_CANDIDATE_RE = re.compile(
+    rf"(?i)"
+    rf"(?<!\d)\d{{4}}[-/.]\d{{1,2}}[-/.]\d{{1,2}}(?!\d)"
+    rf"|(?<!\d)\d{{1,2}}[/.-]\d{{1,2}}[/.-]\d{{1,4}}(?!\d)"
+    rf"|(?<!\d)\d{{1,2}}[/.-]\d{{1,2}}(?!\d)"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_TOKEN_PATTERN}\s+\d{{2,4}}\b"
+    rf"|\b{_MONTH_TOKEN_PATTERN}\s+\d{{1,2}}(?:st|nd|rd|th)?[,]?\s+\d{{2,4}}\b"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_TOKEN_PATTERN}\b"
+    rf"|\b{_MONTH_TOKEN_PATTERN}\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?P<maybe_month>[a-z]{{3,12}})\s+\d{{4}}\b"
+)
+_NON_MONTH_MIDDLE_WORDS = frozenset({
+    "year", "years", "yrs", "yr", "month", "months", "day", "days",
+    "week", "weeks", "grade", "class", "std", "standard", "marks", "percent",
+})
+
+
+def _detect_unproposed_invalid_date(
+    user_message: str, *, awaiting_field: str | None
+) -> tuple[str, str] | None:
+    """Return ``(raw_candidate, reason)`` for an unproposed invalid date-like token, else ``None``."""
+    if (
+        not user_message
+        or is_greeting_or_chitchat_only(user_message)
+        or is_decline_marker(user_message)
+    ):
+        return None
+    if awaiting_field != "date_of_birth" and not _DOB_MENTION_RE.search(user_message):
+        return None
+    if has_conflicting_date_mentions(user_message):
+        return None
+    for match in _DATE_LIKE_CANDIDATE_RE.finditer(user_message):
+        maybe_month = match.group("maybe_month")
+        if maybe_month and maybe_month.casefold() in _NON_MONTH_MIDDLE_WORDS:
+            continue
+        candidate = match.group(0).strip()
+        vr = _deterministic_validate_field("date_of_birth", candidate, raw_input=user_message)
+        if not vr.valid and vr.reason:
+            return candidate, vr.reason
+    return None
 _NON_NAME_SINGLE_WORDS = frozenset({
     "yes", "no", "yeah", "yep", "yup", "nope", "nah", "na", "ok", "okay", "idk",
 })
@@ -2410,6 +2457,22 @@ class ChatbotService:
         rejected_attempts = {
             k: ctx.rejected_attempts.get(k, "") for k in rejected_reasons
         }
+        safety_net_fields: set[str] = set()
+        if (
+            not getattr(ctx, "propose_fields_called", False)
+            and "date_of_birth" not in diff
+            and "date_of_birth" not in rejected_reasons
+        ):
+            unproposed_date = _detect_unproposed_invalid_date(
+                user_message, awaiting_field=getattr(ctx, "awaiting_field", None)
+            )
+            if unproposed_date is not None:
+                raw_date_val, date_reason = unproposed_date
+                ctx.rejections["date_of_birth"] = date_reason
+                ctx.rejected_attempts["date_of_birth"] = raw_date_val
+                rejected_reasons["date_of_birth"] = date_reason
+                rejected_attempts["date_of_birth"] = raw_date_val
+                safety_net_fields.add("date_of_birth")
         trackable_attempts = {
             k: v for k, v in rejected_attempts.items()
             if rejected_reasons.get(k) != "greeting_only"
@@ -2426,7 +2489,8 @@ class ChatbotService:
 
         legacy_suffix_attempts = {
             k: v for k, v in trackable_attempts.items()
-            if rejected_reasons.get(k) not in _AGENT_NATIVE_REJECTION_CODES
+            if k not in safety_net_fields
+            and rejected_reasons.get(k) not in _AGENT_NATIVE_REJECTION_CODES
         }
         if legacy_suffix_attempts:
             rejection_parts = []

@@ -69,6 +69,7 @@ class AgentContext:
     last_assistant_message: str = ""
     turn_signal: str | None = None
     fields_updated_this_turn: bool = False
+    propose_fields_called: bool = False
 
 
 def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -314,6 +315,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         warm explanation with a short example (e.g. 15/03/2016 or 15 March 2016).
         Never extract fields from greeting_only turns. Call propose_fields even for a single-word child name."""
         try:
+            ctx.propose_fields_called = True
             if is_greeting_or_chitchat_only(ctx.user_message):
                 for name, val in fields.items():
                     ctx.rejections[name] = "greeting_only"

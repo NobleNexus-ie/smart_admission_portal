@@ -396,6 +396,7 @@ async def run_agent_turn(
         copy.deepcopy(ctx.pending_rejections),
         copy.deepcopy(ctx.pending_confirmation),
         ctx.fields_updated_this_turn,
+        ctx.propose_fields_called,
     )
     setattr(ctx, "_turn_snapshot", snapshot)
     setattr(ctx, "_limit_hit", False)
@@ -435,6 +436,7 @@ async def run_agent_turn(
         ctx.pending_rejections = copy.deepcopy(snapshot[3])
         ctx.pending_confirmation = copy.deepcopy(snapshot[4])
         ctx.fields_updated_this_turn = bool(snapshot[5])
+        ctx.propose_fields_called = bool(snapshot[6])
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()

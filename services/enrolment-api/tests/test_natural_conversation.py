@@ -733,3 +733,104 @@ def test_conditional_prompt_hints_and_system_prompt_invariance():
     after_sys = next(str(m.content) for m in fake_adv.seen[1] if isinstance(m, SystemMessage))
     assert "correction+completion" not in before_sys
     assert "correction+completion" in after_sys
+
+
+# ---- 7. Phase N2-fix regression tests: unproposed invalid date safety net ----
+def test_unproposed_invalid_date_correction_safety_net_pc043_and_mt006():
+    from evals.dataset_loader import DEFAULT_DATASET_PATH
+    from evals.runner import select_cases
+
+    pc043 = select_cases(partition_dataset(DEFAULT_DATASET_PATH).confirmed_safe, case_ids=["PC043"])[0]
+    pc043_reply = (
+        "February only has 28 days in 2015, so I cannot accept 31 February 2015. "
+        "I have kept 2015-03-15—please share a valid date of birth."
+    )
+
+    def pc043_no_tool_script(_candidates, _user_message, _ctx=None):
+        return [_say(pc043_reply)]
+
+    runner = ae.AgentEvalRunner(
+        script_factory=pc043_no_tool_script,
+        candidate_provider=controlled_candidates_for,
+    )
+    res = runner.run_case(pc043)
+    ev_res = evaluate_case_result(pc043, res)
+    assert res.tool_names == []
+    assert res.state_after["date_of_birth"] == "2015-03-15"
+    assert res.validation_reasons.get("date_of_birth") == "invalid_calendar_date"
+    assert "date_of_birth" in res.rejected_fields
+    assert "date_of_birth" in res.raw_db_application_data_after.get("_rejected_corrections", {})
+    assert res.response_text == pc043_reply
+    assert ev_res.scores["invalid_correction_preservation"] == 1
+    assert ev_res.overall_pass, ev_res.failure_reasons
+
+    mt_cases = partition_dataset(me.DEFAULT_MULTITURN_DATASET).confirmed_safe
+    mt006 = next(c for c in mt_cases if c["id"] == "MT006")
+    t1_reply = (
+        "31 Feb 2015 is not a valid calendar date, so I cannot update it and kept 2015-05-10. "
+        "Please share a valid date of birth."
+    )
+
+    def mt006_script(candidates, user_message, ctx=None):
+        if "31 Feb" in user_message:
+            return [_say(t1_reply)]
+        return ae.default_script(candidates, user_message, ctx)
+
+    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=mt006_script)
+    mt_res = mt_runner.run_case(mt006)
+    scored = me.score_multiturn_case(mt006, mt_res)
+    t1 = scored["turns"][0]
+    assert t1["tool_names"] == []
+    assert t1["rejections"].get("date_of_birth") == "invalid_calendar_date"
+    assert t1["reply"] == t1_reply
+    assert t1["scores"]["invalid_correction_preservation"] == 1
+    assert mt_res.turn_results[0].state_after["date_of_birth"] == "2015-05-10"
+    assert scored["overall_pass"] is True, scored["failure_reasons"]
+
+
+def test_unproposed_invalid_date_awaiting_field_and_negative_guards(monkeypatch):
+    # 1) Awaiting date_of_birth + bare invalid date with zero tool calls
+    for msg, expected_reason in (
+        ("31 Feb 2015", "invalid_calendar_date"),
+        ("5/6/2", "incomplete_year"),
+    ):
+        memory.reset_checkpointer()
+        agent_reply = f"Please share a valid date like 15/03/2016 instead of {msg}."
+        _use_fake_agent(monkeypatch, _FakeModel(script=[_say(agent_reply)]), "on")
+        s = _Session(
+            topic="student_details",
+            data={"student_full_name": "Aarav Test", "_awaiting_field": "date_of_birth"},
+            history=[{"role": "assistant", "content": "What is your child's date of birth?"}],
+        )
+        resp = _respond(s, msg)
+        assert "date_of_birth" not in resp["application_data"]
+        assert s.application_data.get("_awaiting_field") == "date_of_birth"
+        assert resp["message"] == agent_reply
+
+    # 2) Correction mentioning old valid date first, then invalid date
+    memory.reset_checkpointer()
+    corr_reply = "31 February 2015 is not a valid date; keeping 2015-03-15."
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say(corr_reply)]), "on")
+    s_corr = _Session(
+        topic="student_details",
+        data={"student_full_name": "Arjun", "date_of_birth": "2015-03-15"},
+    )
+    resp_corr = _respond(s_corr, "Change date of birth from 15 March 2015 to 31 February 2015")
+    assert resp_corr["application_data"]["date_of_birth"] == "2015-03-15"
+    assert s_corr.application_data["_rejected_corrections"]["date_of_birth"]["reason"] == "invalid_calendar_date"
+    assert resp_corr["message"] == corr_reply
+
+    # 3) Negative guards: valid date, vague age, incomplete month-only, and non-DOB name must NOT record rejections
+    for guard_msg, guard_data in (
+        ("Change DOB to 15 March 2015", {"student_full_name": "Arjun", "date_of_birth": "2015-03-10"}),
+        ("He is about five years old.", {"student_full_name": "Arjun", "_awaiting_field": "date_of_birth"}),
+        ("DOB is sometime in March 2015.", {"student_full_name": "Arjun", "_awaiting_field": "date_of_birth"}),
+        ("My child's name is May 12", {"_awaiting_field": "student_full_name"}),
+    ):
+        memory.reset_checkpointer()
+        _use_fake_agent(monkeypatch, _FakeModel(script=[_say("Please share a bit more detail.")]), "on")
+        s_guard = _Session(topic="student_details", data=dict(guard_data))
+        resp_guard = _respond(s_guard, guard_msg)
+        assert "_rejected_corrections" not in s_guard.application_data, guard_msg
+        assert resp_guard["message"] == "Please share a bit more detail."
+
