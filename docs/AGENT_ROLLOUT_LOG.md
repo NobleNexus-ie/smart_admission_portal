@@ -162,3 +162,10 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Watch: stated-but-unproposed values (PC018). If it recurs, build a general backend safety net.
 - Known cosmetic: legacy suffix can duplicate agent wording for misspelled-month dates (NC016).
 - Decision for product owner: AGENT_CONFIRM_SINGLE_WORD_NAME stays default off (PC016, PC042, AT004 expect an immediate save of a single-word name).
+
+## 2026-12-18: Phase V, V2, V3 (strict validation, awaiting-field safety net, fallback visibility)
+- Flag AGENT_STRICT_FIELD_VALIDATION (default off); phonenumbers 9.0.45; app/data/countries.json.
+- V3 fixed a live-only NameError (_RELATIVE_DATE_RE not imported) that crashed the agent and silently fell back to legacy, and an eval-wrapper skip_providers TypeError. Reports now show "Agent fallbacks to legacy: N" (gate: 0).
+- Suite 511 passed, 1 skipped; baseline 39/39. Prompt hash 70106a76eb74ab0c.
+- Live (gpt-4o-mini, 5 repeats): 46-case strict off 230/230, strict on 0 failures, natural single 0 failures, natural multi-turn 40/40; hard gates 100 percent and fallbacks 0 in all; total cost about $0.29.
+- Decision for product owner: enable strict validation by default only after school-owner approval of the nationality, phone and marks rules.
