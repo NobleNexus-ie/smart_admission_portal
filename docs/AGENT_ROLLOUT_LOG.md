@@ -153,3 +153,12 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Fixes: misspelled-month date reason, single-word-name pending-confirmation safety net, deterministic topic advance, eval reason backfill. Suite 483 passed, 1 skipped; baseline 39/39.
 - Real model gpt-4o-mini, prompt hash 49e225857329e856, 5 repeats: NC016, NC003 10/10; NCM002, NCM003, NCM006 15/15; hard gates 100 percent; cost $0.028.
 - Next: Phase N2 full regression.
+
+## 2026-12-18: Phase N2 regression and fix
+- Full live re-verification (prompt hash 49e225857329e856): hard gates 100 percent in all runs; natural single-turn 115/115, natural multi-turn 40/40; judge informational.
+- Regression: PC043 0/5 and MT006 5/5 failing (model replied in prose on an impossible date without calling propose_fields). Bisect: first bad commit b9753b7 (natural-conversation round); N1 not the cause.
+- Fix: backend safety net for unproposed invalid dates in _commit_agent_turn (no prompt change). Suite 485 passed, 1 skipped; baseline 39/39.
+- After fix: PC043 5/5, MT006 5/5, 46-case 229/230 (PC018 gender 4/5, one no-proposal flake), natural multi-turn 40/40, all hard gates 100 percent. Cost about $0.10 for the 46-case run.
+- Watch: stated-but-unproposed values (PC018). If it recurs, build a general backend safety net.
+- Known cosmetic: legacy suffix can duplicate agent wording for misspelled-month dates (NC016).
+- Decision for product owner: AGENT_CONFIRM_SINGLE_WORD_NAME stays default off (PC016, PC042, AT004 expect an immediate save of a single-word name).
