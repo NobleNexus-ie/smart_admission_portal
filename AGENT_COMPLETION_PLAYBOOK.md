@@ -51,7 +51,7 @@ Make the parent admissions chatbot fully agentic and production-real: the LLM de
 12. Read only the files you need. Print diffs and summaries, not whole files.
 
 ### Working method (every phase)
-1. `git status`, then the full suite and `python -m evals.agent_eval --check-baseline evals/baselines/agent_mocked_baseline.json`. Record numbers (expect 479 passed, 1 skipped, baseline 39/39 unless a later phase changed them).
+1. `git status`, then the full suite and `python -m evals.agent_eval --check-baseline evals/baselines/agent_mocked_baseline.json`. Record numbers (expect 483 passed, 1 skipped, baseline 39/39 unless a later phase changed them).
 2. Write a plan of at most 10 lines. Then CONTINUE without waiting, unless a STOP condition below applies.
 3. Tests first or alongside. Every behaviour change gets a regression test that can fail. Mocked tests prove plumbing only; say so, never claim they prove live LLM behaviour.
 4. Re-run the full suite and baseline check. Nothing that passed before may fail.
