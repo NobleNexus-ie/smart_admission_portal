@@ -2353,7 +2353,11 @@ class ChatbotService:
                 return committed_response
             category = _provider_failure_category(exc)
             record_agent_fallback(failure_category=category, mode=mode)
-            logger.warning("agent turn failed (%s); using legacy pipeline", category, exc_info=True)
+            logger.warning(
+                "agent turn failed (%s, %s); using legacy pipeline",
+                category,
+                type(exc).__name__,
+            )
             return None
 
         if mode == "shadow":

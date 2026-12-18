@@ -308,6 +308,215 @@ def test_checkpoint_failure_before_commit_gate_falls_back_to_legacy(monkeypatch)
     assert resp["message"]
 
 
+def test_checkpoint_failure_before_commit_falls_back_to_legacy_without_logging_dsn(
+    monkeypatch, caplog
+):
+    sentinel_dsn = (
+        "postgresql+asyncpg://sentinel_user_pre:sentinel_pw_pre@127.0.0.1:5433/sentinel_db_pre"
+    )
+
+    class _FailWithDsnOnReadCheckpointer(InMemorySaver):
+        async def aget_tuple(self, _config):
+            raise RuntimeError(f"could not connect to {sentinel_dsn}")
+
+    monkeypatch.setattr(memory, "_pg_checkpointer", _FailWithDsnOnReadCheckpointer())
+    monkeypatch.setattr(get_settings(), "AGENT_PERSISTENT_CHECKPOINTER", True)
+    monkeypatch.setattr(chatbot_service, "_agent_mode", lambda: "on")
+    monkeypatch.setattr(
+        agent_mod,
+        "build_model",
+        lambda *_: FakeToolModel(script=[say("unused")]),
+    )
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_: [])
+
+    legacy_calls = []
+
+    async def _legacy(_m):
+        legacy_calls.append(1)
+        return {"message": "legacy fallback", "extracted_fields": {}, "topic_complete": False}
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", _legacy)
+    caplog.set_level(logging.DEBUG)
+
+    session = _Session()
+    db = _DB(session)
+    resp = _run(
+        chatbot_service.ChatbotService(db)._process_response(
+            session.id, session.parent_id, "Her name is Asha Rao"
+        )
+    )
+
+    assert legacy_calls == [1]
+    assert db.flushes == 1
+    assert resp["message"]
+    assert "using legacy pipeline" in caplog.text
+    for secret_fragment in (
+        "sentinel_user_pre",
+        "sentinel_pw_pre",
+        "sentinel_db_pre",
+        "postgresql+asyncpg://",
+        "postgresql://",
+    ):
+        assert secret_fragment not in caplog.text
+
+
+def test_checkpoint_failure_after_commit_does_not_log_dsn(monkeypatch, caplog):
+    sentinel_dsn = (
+        "postgresql+asyncpg://sentinel_user_post:sentinel_pw_post@127.0.0.1:5433/sentinel_db_post"
+    )
+    commit_counter = {"commits": 0, "emails": 0, "legacy": 0}
+
+    class _FailWithDsnAfterCommitCheckpointer(InMemorySaver):
+        async def aput(self, config, checkpoint, metadata, new_versions):
+            if commit_counter["commits"] >= 1:
+                raise RuntimeError(f"write failed on {sentinel_dsn}")
+            return await super().aput(config, checkpoint, metadata, new_versions)
+
+    monkeypatch.setattr(memory, "_pg_checkpointer", _FailWithDsnAfterCommitCheckpointer())
+    monkeypatch.setattr(get_settings(), "AGENT_PERSISTENT_CHECKPOINTER", True)
+
+    fake = FakeToolModel(
+        script=[
+            call(
+                "propose_fields",
+                {"fields": {"student_full_name": "Asha Rao"}, "evidence": "Asha Rao"},
+            ),
+            say("Thanks! Recorded Asha Rao."),
+        ]
+    )
+    monkeypatch.setattr(chatbot_service, "_agent_mode", lambda: "on")
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_: fake)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_: [])
+
+    async def _no_legacy(_m):
+        commit_counter["legacy"] += 1
+        return {"message": "legacy", "extracted_fields": {}, "topic_complete": False}
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", _no_legacy)
+
+    async def _spy_email(*_args, **_kwargs):
+        commit_counter["emails"] += 1
+
+    monkeypatch.setattr(email_client.EmailClient, "send", _spy_email)
+
+    session = _Session()
+    db = _DB(session)
+    svc = chatbot_service.ChatbotService(db)
+    orig_commit = svc._commit_agent_turn
+
+    async def _spy_commit(*args, **kwargs):
+        commit_counter["commits"] += 1
+        return await orig_commit(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_commit_agent_turn", _spy_commit)
+    caplog.set_level(logging.DEBUG)
+
+    resp = _run(svc._process_response(session.id, session.parent_id, "Her name is Asha Rao"))
+
+    assert commit_counter["commits"] == 1
+    assert db.flushes == 1
+    assert commit_counter["legacy"] == 0
+    assert commit_counter["emails"] == 0
+    assert resp["message"] == "Thanks! Recorded Asha Rao."
+    for secret_fragment in (
+        "sentinel_user_post",
+        "sentinel_pw_post",
+        "sentinel_db_post",
+        "postgresql+asyncpg://",
+        "postgresql://",
+    ):
+        assert secret_fragment not in caplog.text
+
+
+def test_flag_on_unreachable_postgres_startup_serves_agent_turns_in_memory(
+    monkeypatch, caplog
+):
+    from fastapi import FastAPI
+    from app import main as main_mod
+
+    sentinel_dsn = (
+        "postgresql+asyncpg://sentinel_user_mem:sentinel_pw_mem@127.0.0.1:1/sentinel_db_mem"
+    )
+    settings = get_settings()
+    monkeypatch.setattr(settings, "AGENT_PERSISTENT_CHECKPOINTER", True)
+    monkeypatch.setattr(settings, "DATABASE_URL", sentinel_dsn)
+    monkeypatch.setattr(settings, "AGENT_CHECKPOINT_CONNECT_TIMEOUT", 0.2)
+
+    class _FailingPool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def open(self, wait=True, timeout=None):
+            raise ConnectionRefusedError(f"could not connect to {sentinel_dsn}")
+
+        async def close(self):
+            return None
+
+    import psycopg_pool
+
+    monkeypatch.setattr(psycopg_pool, "AsyncConnectionPool", _FailingPool)
+
+    class _FakeConn:
+        async def run_sync(self, _fn):
+            return None
+
+    class _FakeBegin:
+        async def __aenter__(self):
+            return _FakeConn()
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    class _FakeEngine:
+        def begin(self):
+            return _FakeBegin()
+
+        async def dispose(self):
+            return None
+
+    monkeypatch.setattr(main_mod, "engine", _FakeEngine())
+    monkeypatch.setattr(
+        main_mod,
+        "get_storage_client",
+        lambda: SimpleNamespace(ensure_bucket=lambda: None),
+    )
+    monkeypatch.setattr(chatbot_service, "warmup_llm_providers", lambda: [])
+
+    caplog.set_level(logging.DEBUG)
+    session_id = uuid4()
+    fake1 = FakeToolModel(script=[say("Hi! What is your child's name?")])
+    fake2 = FakeToolModel(script=[say("Got it, thanks!")])
+
+    async def _exercise_lifespan():
+        async with main_mod.lifespan(FastAPI()):
+            assert isinstance(memory.get_checkpointer(), InMemorySaver)
+            await agent_mod.run_agent_turn(
+                AgentContext(user_message="First synthetic turn", topic="welcome"),
+                session_id,
+                [],
+                model=fake1,
+            )
+            await agent_mod.run_agent_turn(
+                AgentContext(user_message="Second synthetic turn", topic="welcome"),
+                session_id,
+                [],
+                model=fake2,
+            )
+
+    _run(_exercise_lifespan())
+
+    human_msgs = [m.content for m in fake2.seen[-1] if isinstance(m, HumanMessage)]
+    assert human_msgs == ["First synthetic turn", "Second synthetic turn"]
+    for secret_fragment in (
+        "sentinel_user_mem",
+        "sentinel_pw_mem",
+        "sentinel_db_mem",
+        "postgresql+asyncpg://",
+        "postgresql://",
+    ):
+        assert secret_fragment not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Condition 4: cleanup script defaults to dry-run; --delete required for deletion
 # ---------------------------------------------------------------------------
