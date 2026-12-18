@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     AGENT_MAX_TOOL_CALLS: int = 8
     AGENT_MAX_TOKENS: int = 400
     AGENT_CONFIRM_SINGLE_WORD_NAME: bool = False
+    AGENT_STRICT_FIELD_VALIDATION: bool = False
     AGENT_PERSISTENT_CHECKPOINTER: bool = False
     AGENT_CHECKPOINT_POOL_MIN: int = 1
     AGENT_CHECKPOINT_POOL_MAX: int = 5

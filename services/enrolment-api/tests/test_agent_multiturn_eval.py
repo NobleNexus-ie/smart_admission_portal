@@ -205,3 +205,35 @@ def test_run_multiturn_eval_mocked_report_summary():
     assert report["runs_passed"] == 7
     assert report["final_state_match_passed"] == 7
     assert report["failures"] == []
+    assert report["agent_fallbacks_to_legacy"] == 0
+    assert report["agent_fallback_case_ids"] == []
+
+
+def test_multiturn_eval_reports_agent_fallbacks_mocked(monkeypatch):
+    from evals.multiturn_eval import format_multiturn_text_report
+    from app.agent import agent as agent_mod
+
+    clean_report = run_multiturn_eval(agent_model="mocked", case_ids=["MT001a"])
+    assert clean_report["agent_fallbacks_to_legacy"] == 0
+    assert clean_report["agent_fallback_case_ids"] == []
+    assert "Agent fallbacks to legacy: 0" in format_multiturn_text_report(clean_report)
+
+    orig_run_agent_turn = agent_mod.run_agent_turn
+
+    async def fail_turn_one(ctx, session_id, prior_history, **kw):
+        if ctx.user_message == "05-06-2015":
+            raise RuntimeError("simulated turn 1 crash")
+        return await orig_run_agent_turn(ctx, session_id, prior_history, **kw)
+
+    monkeypatch.setattr(agent_mod, "run_agent_turn", fail_turn_one)
+    fb_report = run_multiturn_eval(agent_model="mocked", case_ids=["MT001a"])
+    assert fb_report["agent_fallbacks_to_legacy"] == 1
+    assert fb_report["agent_fallback_case_ids"] == ["MT001a"]
+    assert fb_report["agent_fallback_counts_by_case"] == {"MT001a": 1}
+    assert fb_report["runs"][0]["agent_fallbacks_to_legacy"] == 1
+    assert fb_report["runs"][0]["agent_fallback_turns"] == [1]
+    assert fb_report["runs"][0]["turns"][0]["agent_failed"] is True
+    assert fb_report["runs"][0]["turns"][1]["agent_failed"] is False
+    txt = format_multiturn_text_report(fb_report)
+    assert "Agent fallbacks to legacy: 1 (cases=['MT001a'])" in txt
+

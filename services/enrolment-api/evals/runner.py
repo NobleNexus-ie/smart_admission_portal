@@ -309,9 +309,11 @@ class ChatbotEvalRunner:
         if self.disable_langsmith_tracing:
             chatbot_observability._langsmith_client = lambda: None
 
-        async def wrapped_call_llm(messages: list[dict[str, str]]) -> dict[str, Any]:
+        async def wrapped_call_llm(
+            messages: list[dict[str, str]], **kwargs: Any
+        ) -> dict[str, Any]:
             capture.llm_called = True
-            result = await originals["_call_llm"](messages)
+            result = await originals["_call_llm"](messages, **kwargs)
             if isinstance(result, dict):
                 capture.extracted_candidates = copy.deepcopy(
                     result.get("extracted_fields") or {}
@@ -437,7 +439,9 @@ class ChatbotEvalRunner:
                 fallback_reason=fallback_reason,
             )
 
-        async def controlled_call_llm(_messages: list[dict[str, str]]) -> dict[str, Any]:
+        async def controlled_call_llm(
+            _messages: list[dict[str, str]], **_kwargs: Any
+        ) -> dict[str, Any]:
             capture.llm_called = True
             capture.provider_attempts.append(
                 ProviderAttempt(

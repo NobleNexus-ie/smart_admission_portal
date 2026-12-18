@@ -118,6 +118,16 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
     "advance_after_update_hint": (
         "Topic just completed after your update (including correction+completion): call advance_topic now before replying."
     ),
+    "strict_validation_hint": (
+        "Strict validation: never suggest or substitute a nearby valid grade or country for invalid input; "
+        "pass verbatim to propose_fields and ask parent."
+    ),
+    "pending_confirmation_typo": (
+        "PENDING CONFIRMATION (possible_typo): {field}='{raw_value}' unsaved; candidates={candidates}. Confirm or re-ask."
+    ),
+    "pending_confirmation_phone_country": (
+        "PENDING CONFIRMATION (phone_country_differs_from_nationality): {field}='{value}' differs from '{nationality}'; mention once, confirm."
+    ),
 }
 
 
@@ -165,13 +175,33 @@ def _state_prompt(ctx: AgentContext):
                 )
             )
         if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("value"):
-            parts.append(
-                STATE_PROMPT_TEMPLATES["pending_confirmation"].format(
-                    reason=ctx.pending_confirmation.get("reason", "single_word_name"),
-                    field=ctx.pending_confirmation.get("field", "student_full_name"),
-                    value=ctx.pending_confirmation.get("value", ""),
+            p_reason = ctx.pending_confirmation.get("reason", "single_word_name")
+            if p_reason == "possible_typo":
+                parts.append(
+                    STATE_PROMPT_TEMPLATES["pending_confirmation_typo"].format(
+                        field=ctx.pending_confirmation.get("field", "nationality"),
+                        raw_value=ctx.pending_confirmation.get("raw_value", ""),
+                        candidates=ctx.pending_confirmation.get("candidates", []),
+                    )
                 )
-            )
+            elif p_reason == "phone_country_differs_from_nationality":
+                parts.append(
+                    STATE_PROMPT_TEMPLATES["pending_confirmation_phone_country"].format(
+                        field=ctx.pending_confirmation.get("field", "emergency_contact_phone"),
+                        value=ctx.pending_confirmation.get("value", ""),
+                        nationality=ctx.pending_confirmation.get("nationality", ""),
+                    )
+                )
+            else:
+                parts.append(
+                    STATE_PROMPT_TEMPLATES["pending_confirmation"].format(
+                        reason=p_reason,
+                        field=ctx.pending_confirmation.get("field", "student_full_name"),
+                        value=ctx.pending_confirmation.get("value", ""),
+                    )
+                )
+        if ctx.strict_field_validation:
+            parts.append(STATE_PROMPT_TEMPLATES["strict_validation_hint"])
         if (
             ctx.confirm_single_word_name
             and snap["topic"] in {"welcome", "student_details"}
@@ -440,6 +470,7 @@ async def run_agent_turn(
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()
+        ctx.safety_net_candidates.clear()
         logger.warning("agent call limit hit (requested_tools=%s)", requested)
         return AgentTurnResult(
             reply=LIMIT_REPLY,

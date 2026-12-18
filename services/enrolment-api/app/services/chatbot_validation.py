@@ -6,10 +6,19 @@ rules are applied to model output, regex extraction, and tests.
 
 from __future__ import annotations
 
+import difflib
+import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
+
+import phonenumbers
+from phonenumbers import NumberParseException
+from phonenumbers.phonemetadata import PhoneMetadata
 
 from app.config import get_settings
 
@@ -196,6 +205,7 @@ _TWO_DIGIT_DATE_PATTERNS = (
 class FieldValidation:
     value: str | None
     reason: str | None = None
+    details: dict[str, Any] | None = None
 
     @property
     def valid(self) -> bool:
@@ -626,6 +636,406 @@ def _message_targets_field(
     return bool(val_tokens and (val_tokens & msg_tokens))
 
 
+_COUNTRIES_DATA_PATH = Path(__file__).resolve().parents[1] / "data" / "countries.json"
+_NATIONALITY_STOPWORDS = frozenset({
+    "my", "child", "childs", "children", "son", "daughter", "nationality",
+    "citizenship", "citizen", "country", "from", "is", "are", "was", "the",
+    "a", "an", "in", "of", "and", "he", "she", "his", "her", "they", "their",
+    "actually", "change", "update", "set", "to", "yes", "no",
+})
+_AFFIRMATIVE_CONFIRM_WORDS = frozenset({
+    "yes", "yeah", "yep", "yup", "correct", "right", "confirm", "confirmed",
+    "ok", "okay", "sure", "haan", "ha", "ji", "ama", "aama", "aamam",
+})
+_AFFIRMATIVE_CONFIRM_PHRASES = frozenset({
+    *_AFFIRMATIVE_CONFIRM_WORDS,
+    "yes please", "yes it is", "that's right", "thats right",
+    "yes that's right", "yes thats right", "that's correct", "thats correct",
+    "yes that's correct", "yes thats correct", "that's it", "thats it",
+    "yes that's it", "yes thats it", "keep it", "yes keep it", "use it",
+    "yes use it", "haan ji", "ama thaan",
+})
+_DECLINE_CONFIRM_PHRASES = frozenset({
+    "no", "nope", "nah", "not really", "neither", "wrong", "incorrect",
+    "change it", "different", "no thanks", "no that's wrong", "no thats wrong",
+    "no it's not", "no its not", "nahi", "nahin", "illa", "illai",
+})
+
+
+def _strict_validation_enabled() -> bool:
+    """Return True when AGENT_STRICT_FIELD_VALIDATION is enabled in settings."""
+    return bool(getattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", False))
+
+
+def _norm_country_term(text: str) -> str:
+    cleaned = str(text or "").replace(".", "").replace("’", "'").replace("‘", "'")
+    return re.sub(r"\s+", " ", cleaned).strip().rstrip(",!?").strip().casefold()
+
+
+@lru_cache(maxsize=1)
+def _country_index() -> tuple[
+    dict[str, dict[str, str]],
+    dict[str, tuple[str, ...]],
+    list[tuple[str, str]],
+]:
+    """Load committed ISO 3166 country/demonym index from app/data/countries.json."""
+    rows = json.loads(_COUNTRIES_DATA_PATH.read_text(encoding="utf-8"))
+    exact_map: dict[str, dict[str, str]] = {}
+    terms_by_demonym: dict[str, list[str]] = {}
+    fuzzy_terms: list[tuple[str, str]] = []
+    seen_fuzzy: set[tuple[str, str]] = set()
+
+    for row in rows:
+        demonym = str(row["demonym"]).strip()
+        info = {
+            "alpha2": str(row["alpha2"]).strip().upper(),
+            "name": str(row["name"]).strip(),
+            "demonym": demonym,
+            "calling_code": str(row["calling_code"]).strip(),
+        }
+        raw_terms = [row["name"], row["demonym"], *(row.get("aliases") or [])]
+        bucket = terms_by_demonym.setdefault(demonym, [])
+        for raw_term in raw_terms:
+            norm = _norm_country_term(str(raw_term))
+            if not norm:
+                continue
+            exact_map.setdefault(norm, info)
+            if norm not in bucket:
+                bucket.append(norm)
+            if len(norm) >= 4 and (norm, demonym) not in seen_fuzzy:
+                seen_fuzzy.add((norm, demonym))
+                fuzzy_terms.append((norm, demonym))
+
+    return (
+        exact_map,
+        {k: tuple(v) for k, v in terms_by_demonym.items()},
+        fuzzy_terms,
+    )
+
+
+def _damerau_levenshtein(a: str, b: str) -> int:
+    """Compute optimal string alignment (Damerau-Levenshtein) edit distance."""
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    dp = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        dp[i][0] = i
+    for j in range(lb + 1):
+        dp[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            best = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                best = min(best, dp[i - 2][j - 2] + cost)
+            dp[i][j] = best
+    return dp[la][lb]
+
+
+def _fuzzy_nationality_candidates(term: str, *, limit: int = 3) -> list[str]:
+    """Return up to ``limit`` canonical demonyms closely matching a suspected typo."""
+    cleaned = _norm_country_term(term)
+    if len(cleaned) < 4 or not re.fullmatch(r"[a-z][a-z\s'\-]*", cleaned):
+        return []
+    _, _, fuzzy_terms = _country_index()
+    best_by_demonym: dict[str, tuple[int, float]] = {}
+    for ref_term, demonym in fuzzy_terms:
+        if abs(len(cleaned) - len(ref_term)) > 2:
+            continue
+        dist = _damerau_levenshtein(cleaned, ref_term)
+        ratio = difflib.SequenceMatcher(None, cleaned, ref_term).ratio()
+        if (
+            (dist <= 1 and len(cleaned) >= 4)
+            or (dist <= 2 and len(cleaned) >= 6 and ratio >= 0.75)
+            or (ratio >= 0.80 and dist <= 2)
+        ):
+            score = (dist, -ratio)
+            prev = best_by_demonym.get(demonym)
+            if prev is None or score < prev:
+                best_by_demonym[demonym] = score
+    ranked = sorted(best_by_demonym.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0]))
+    return [demonym for demonym, _ in ranked[:limit]]
+
+
+def _raw_input_mentions_country(raw_input: str, demonym: str) -> bool:
+    """Return True when raw_input explicitly contains a valid name/demonym/alias for demonym."""
+    _, terms_by_demonym, _ = _country_index()
+    norm_raw = _norm_country_term(raw_input)
+    for term in terms_by_demonym.get(demonym, ()):
+        if re.search(rf"(?<![a-z]){re.escape(term)}(?![a-z])", norm_raw):
+            return True
+    return False
+
+
+def _validate_strict_nationality(text: str, *, raw_input: str = "") -> FieldValidation:
+    """Strict nationality validation: real country/demonym, no silent typo auto-correction."""
+    if text.casefold() in {"none", "no"}:
+        return FieldValidation(text)
+    if re.search(r"\d", text):
+        return FieldValidation(None, "not_a_nationality")
+    cleaned = _norm_country_term(text)
+    if len(cleaned) < 2 or not re.search(r"[a-z]", cleaned):
+        return FieldValidation(None, "not_a_nationality")
+
+    exact_map, _, _ = _country_index()
+    matched = exact_map.get(cleaned)
+    if matched is not None:
+        demonym = matched["demonym"]
+        if not raw_input or _raw_input_mentions_country(raw_input, demonym):
+            return FieldValidation(demonym)
+        # LLM silently auto-corrected a typo (e.g. "amerca" -> "American").
+        # Re-evaluate tokens from raw_input to return typo candidates instead.
+        norm_raw = _norm_country_term(raw_input)
+        tokens = [
+            tok for tok in re.findall(r"[a-z][a-z'\-]*", norm_raw)
+            if tok not in _NATIONALITY_STOPWORDS and len(tok) >= 3
+        ]
+        probe_phrases = [" ".join(tokens[i:i + 2]) for i in range(max(0, len(tokens) - 1))] + tokens
+        for probe in probe_phrases:
+            cands = _fuzzy_nationality_candidates(probe, limit=3)
+            if cands:
+                return FieldValidation(None, "possible_typo", details={"candidates": cands})
+        return FieldValidation(None, "not_a_nationality")
+
+    candidates = _fuzzy_nationality_candidates(cleaned, limit=3)
+    if candidates:
+        return FieldValidation(None, "possible_typo", details={"candidates": candidates})
+    return FieldValidation(None, "not_a_nationality")
+
+
+def calling_code_for_nationality(nationality: str | None) -> str | None:
+    """Return calling code digits (e.g. '91', '1') for a country/demonym, or None."""
+    if not nationality:
+        return None
+    exact_map, _, _ = _country_index()
+    entry = exact_map.get(_norm_country_term(nationality))
+    return entry["calling_code"] if entry else None
+
+
+def _expected_lengths_for_country_code(country_code: int) -> list[int]:
+    """Return sorted possible NSN digit counts for a ITU calling code."""
+    if country_code == 91:
+        return [10]
+    lengths: set[int] = set()
+    for region in phonenumbers.region_codes_for_country_code(country_code):
+        meta = PhoneMetadata.metadata_for_region(region, None)
+        if meta is None:
+            continue
+        for length in meta.general_desc.possible_length:
+            if isinstance(length, int) and length > 0:
+                lengths.add(length)
+    return sorted(lengths)
+
+
+def _validate_strict_phone(text: str) -> FieldValidation:
+    """Strict phone validation using real numbering plans (preserving 10-digit/0+10/91+10)."""
+    cleaned = re.sub(r"[\s()\-]", "", text)
+    if not re.fullmatch(r"\+?\d+", cleaned):
+        return FieldValidation(None, "invalid_phone_characters")
+    digits = cleaned.lstrip("+")
+
+    if not cleaned.startswith("+"):
+        if len(digits) == 10:
+            return FieldValidation(digits)
+        if len(digits) == 12 and digits.startswith("91"):
+            return FieldValidation(f"+91{digits[2:]}")
+        if len(digits) == 11 and digits.startswith("0"):
+            return FieldValidation(digits[1:])
+        return FieldValidation(
+            None,
+            "wrong_digit_count",
+            details={"country_code": "+91", "expected_lengths": [10], "actual_length": len(digits)},
+        )
+
+    # Check explicit space/separator-delimited calling code first so "+21 8798172625"
+    # is rejected as invalid_country_code (+21) instead of merging into +218 (Libya).
+    sep_cc = re.match(r"^\+(\d{1,4})[\s\-()]+", text.strip())
+    if sep_cc:
+        explicit_cc = int(sep_cc.group(1))
+        if explicit_cc not in phonenumbers.COUNTRY_CODE_TO_REGION_CODE:
+            return FieldValidation(
+                None,
+                "invalid_country_code",
+                details={"country_code": f"+{sep_cc.group(1)}"},
+            )
+
+    try:
+        parsed = phonenumbers.parse(cleaned, None)
+    except NumberParseException as exc:
+        if exc.error_type == NumberParseException.INVALID_COUNTRY_CODE:
+            return FieldValidation(None, "invalid_country_code")
+        if exc.error_type in {
+            NumberParseException.TOO_SHORT_AFTER_IDD,
+            NumberParseException.TOO_SHORT_NSN,
+            NumberParseException.TOO_LONG,
+        }:
+            return FieldValidation(
+                None,
+                "wrong_digit_count",
+                details={"actual_length": len(digits)},
+            )
+        return FieldValidation(None, "invalid_phone_characters")
+
+    cc = parsed.country_code
+    if not cc or cc not in phonenumbers.COUNTRY_CODE_TO_REGION_CODE:
+        return FieldValidation(None, "invalid_country_code")
+
+    nsn = phonenumbers.national_significant_number(parsed)
+    expected_lengths = _expected_lengths_for_country_code(cc)
+    length_ok = phonenumbers.is_possible_number(parsed) and (
+        len(nsn) == 10 if cc == 91 else (not expected_lengths or len(nsn) in expected_lengths)
+    )
+    if not length_ok:
+        return FieldValidation(
+            None,
+            "wrong_digit_count",
+            details={
+                "country_code": f"+{cc}",
+                "expected_lengths": expected_lengths,
+                "actual_length": len(nsn),
+            },
+        )
+    return FieldValidation(f"+{digits}")
+
+
+def check_phone_nationality_country_mismatch(
+    normalized_phone: str | None, stored_nationality: str | None
+) -> dict[str, str] | None:
+    """Return mismatch details if phone calling code and nationality country differ, else None."""
+    if not normalized_phone or not stored_nationality:
+        return None
+    nat_cc = calling_code_for_nationality(stored_nationality)
+    if not nat_cc:
+        return None
+    phone_str = str(normalized_phone).strip()
+    if phone_str.startswith("+"):
+        try:
+            parsed = phonenumbers.parse(phone_str, None)
+            phone_cc = str(parsed.country_code) if parsed.country_code else None
+        except NumberParseException:
+            return None
+    elif len(re.sub(r"\D", "", phone_str)) == 10:
+        phone_cc = "91"
+    else:
+        return None
+    if not phone_cc or phone_cc == nat_cc:
+        return None
+    return {
+        "phone_country_code": f"+{phone_cc}",
+        "nationality_country_code": f"+{nat_cc}",
+        "nationality": stored_nationality,
+    }
+
+
+def _validate_strict_marks(text: str) -> FieldValidation:
+    """Strict previous_marks check: reject negative marks and >100%, allow CGPA/letter grades."""
+    if text.casefold() in {"none", "no"}:
+        return FieldValidation(text)
+    if re.search(r"(?<![A-Za-z0-9])-\s*\d+(?:\.\d+)?", text) or re.search(
+        r"(?i)\b(?:minus|negative)\s+\d+(?:\.\d+)?", text
+    ):
+        return FieldValidation(None, "negative_marks")
+    for match in re.finditer(
+        r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(?:%|percent\b|per\s+cent\b)",
+        text,
+        re.IGNORECASE,
+    ):
+        try:
+            if float(match.group(1)) > 100.0:
+                return FieldValidation(None, "marks_out_of_range")
+        except ValueError:
+            continue
+    return FieldValidation(text)
+
+
+def is_pending_confirmation_declined(raw_input: object, pending: dict[str, Any] | None) -> bool:
+    """Return True when the parent explicitly declines a pending confirmation prompt."""
+    if not isinstance(pending, dict) or raw_input is None:
+        return False
+    if pending.get("reason") == "single_word_name" and is_single_word_name_confirmation(
+        raw_input, str(pending.get("value", ""))
+    ):
+        return False
+    cleaned = re.sub(r"[.!?,~]+", " ", str(raw_input))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+    if not cleaned:
+        return False
+    if cleaned in _DECLINE_CONFIRM_PHRASES:
+        return True
+    first = cleaned.split()[0]
+    if first in {"no", "nope", "nah", "nahi", "nahin", "illa", "illai"}:
+        if pending.get("reason") == "single_word_name" and any(
+            kw in cleaned for kw in ("no surname", "no last name", "no middle name")
+        ):
+            return False
+        return True
+    return False
+
+
+def resolve_typo_confirmation(raw_input: object, pending: dict[str, Any] | None) -> str | None:
+    """Return the confirmed canonical demonym when raw_input confirms a pending possible_typo."""
+    if not isinstance(pending, dict) or pending.get("reason") != "possible_typo":
+        return None
+    if is_pending_confirmation_declined(raw_input, pending):
+        return None
+    candidates = [str(c) for c in (pending.get("candidates") or []) if c]
+    if not candidates and pending.get("value"):
+        candidates = [str(pending["value"])]
+    if not candidates:
+        return None
+    raw_str = str(raw_input or "").strip()
+    if not raw_str:
+        return None
+    matched = [c for c in candidates if _raw_input_mentions_country(raw_str, c)]
+    if len(matched) == 1:
+        return matched[0]
+    if len(candidates) == 1:
+        cleaned = re.sub(r"[.!?,~]+", " ", raw_str)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+        if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
+            return candidates[0]
+        tokens = cleaned.split()
+        if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+            exact_map, _, _ = _country_index()
+            other_countries = [
+                tok for tok in tokens[1:]
+                if tok in exact_map and exact_map[tok]["demonym"] != candidates[0]
+            ]
+            if not other_countries:
+                return candidates[0]
+    return None
+
+
+def is_phone_country_confirmation(raw_input: object, pending: dict[str, Any] | None) -> bool:
+    """Return True when raw_input confirms keeping a pending mismatched-country phone."""
+    if not isinstance(pending, dict) or pending.get("reason") != "phone_country_differs_from_nationality":
+        return False
+    if is_pending_confirmation_declined(raw_input, pending):
+        return False
+    raw_str = str(raw_input or "").strip()
+    if not raw_str:
+        return False
+    pending_digits = re.sub(r"\D", "", str(pending.get("value", "")))
+    msg_digits = re.sub(r"\D", "", raw_str)
+    if len(msg_digits) >= 7 and msg_digits != pending_digits and not pending_digits.endswith(msg_digits):
+        return False
+    cleaned = re.sub(r"[.!?,~]+", " ", raw_str)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+    if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
+        return True
+    tokens = cleaned.split()
+    if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+        return True
+    if pending_digits and msg_digits == pending_digits:
+        return True
+    return False
+
+
 def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldValidation:
     """Return a normalized value only when it passes deterministic checks."""
     if key not in CHATBOT_FIELDS:
@@ -665,6 +1075,8 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         return FieldValidation(None, "contact_name_missing")
 
     if key == "emergency_contact_phone":
+        if _strict_validation_enabled():
+            return _validate_strict_phone(text)
         cleaned = re.sub(r"[\s()\-]", "", text)
         if not re.fullmatch(r"\+?\d+", cleaned):
             return FieldValidation(None, "invalid_phone_characters")
@@ -687,10 +1099,14 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         board = text.casefold().removesuffix(" board").strip()
         return FieldValidation(BOARD_ALIASES.get(board, text))
     if key == "nationality":
+        if _strict_validation_enabled():
+            return _validate_strict_nationality(text, raw_input=raw_input)
         return FieldValidation(text.title())
     if key in {"student_full_name", "emergency_contact_name"}:
         return FieldValidation(_normalize_name(text))
     if key == "previous_marks":
+        if _strict_validation_enabled():
+            return _validate_strict_marks(text)
         return FieldValidation(text)
     # School names and sensitive free-text answers have no approved
     # character/range restrictions; reject only empty values.

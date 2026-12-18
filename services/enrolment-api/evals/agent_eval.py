@@ -114,11 +114,12 @@ def _reply_for(ctx: Any) -> str:
     """Deterministic reply: ask for the first missing required field (staged state)."""
     from app.services.chatbot_service import REQUIRED_FIELDS, TOPIC_FIELDS
 
+    prefix = "Please provide a valid value. " if getattr(ctx, "rejections", None) else "Thanks, noted. "
     here = [f for f in TOPIC_FIELDS.get(ctx.topic, []) if f in REQUIRED_FIELDS]
     for f in here + [f for f in REQUIRED_FIELDS if f not in here]:
         if not ctx.fields.get(f):
-            return "Thanks, noted. " + _ASK.get(f, f"Please share {f}.")
-    return "Thanks, noted."
+            return prefix + _ASK.get(f, f"Please share {f}.")
+    return prefix.strip()
 
 
 def default_script(candidates: dict[str, Any], user_message: str, ctx: Any = None) -> list[Any]:
@@ -179,6 +180,8 @@ def _build_agent_case_result(
     turns: list[dict[str, Any]],
     final_message: str,
     raw_before: dict[str, Any],
+    *,
+    fallback_recorded: bool = False,
 ) -> AgentCaseRunResult:
     final = next((t for t in reversed(turns) if t["message"] == final_message), None)
     raw_after = base.raw_db_application_data_after
@@ -215,7 +218,7 @@ def _build_agent_case_result(
         models_used=models_used,
         proposed_values=proposed_values,
         agent_rejections=agent_rejections,
-        agent_failed=bool(final and final.get("agent_failed")),
+        agent_failed=bool(final and final.get("agent_failed")) or bool(fallback_recorded),
     )
     return AgentCaseRunResult(**{f.name: getattr(base, f.name) for f in dataclasses.fields(CaseRunResult)}, **extras)
 
@@ -252,7 +255,7 @@ class AgentEvalRunner(ChatbotEvalRunner):
                 "limit_hit": False, "leak": False, "tools": [],
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
                 "models_used": [], "proposed_values": {}, "rejections": {},
-                "rejected_attempts": {}, "agent_failed": False,
+                "rejected_attempts": {}, "safety_net_candidates": {}, "agent_failed": False,
             }
             turns.append(rec)
             fields0, topic0 = copy.deepcopy(ctx.fields), ctx.topic
@@ -268,20 +271,35 @@ class AgentEvalRunner(ChatbotEvalRunner):
             kw.pop("model", None)
             try:
                 res = await real_run_agent_turn(ctx, session_id, prior_history, model=model, **kw)
+            except Exception:
+                rec["agent_failed"] = True
+                raise
             finally:
                 rec["tools"] = list(model.emitted)
             rec["limit_hit"] = res.limit_hit
             rec["rejections"] = dict(res.rejections)
             rec["rejected_attempts"] = dict(ctx.rejected_attempts)
+            rec["safety_net_candidates"] = dict(getattr(ctx, "safety_net_candidates", {}) or {})
             rec["leak"] = res.limit_hit and (
                 ctx.fields != fields0 or ctx.topic != topic0 or list(ctx.selected_school_ids) != schools0
             )
             return res
 
+        fallback_box = {"hit": False}
+        orig_record_fallback = chatbot_service.record_agent_fallback
+
+        def _wrapped_record_fallback(*, failure_category: str, mode: str) -> None:
+            if mode == "on":
+                fallback_box["hit"] = True
+            return orig_record_fallback(failure_category=failure_category, mode=mode)
+
         memory.reset_checkpointer()
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(chatbot_service, "_agent_mode", lambda: "on"))
             stack.enter_context(mock.patch("app.agent.agent.run_agent_turn", wrapped))
+            stack.enter_context(
+                mock.patch.object(chatbot_service, "record_agent_fallback", _wrapped_record_fallback)
+            )
             base = await super().run_case_async(record)
         memory.reset_checkpointer()
 
@@ -293,9 +311,15 @@ class AgentEvalRunner(ChatbotEvalRunner):
                     fname,
                     str((final.get("rejected_attempts") or {}).get(fname, "")),
                 )
+            for fname, sval in (final.get("safety_net_candidates") or {}).items():
+                base.extracted_candidates.setdefault(fname, sval)
 
         return _build_agent_case_result(
-            base, turns, final_message, src.get("application_data", {}) or {}
+            base,
+            turns,
+            final_message,
+            src.get("application_data", {}) or {},
+            fallback_recorded=fallback_box["hit"],
         )
 
 
@@ -337,7 +361,7 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
                 "limit_hit": False, "leak": False, "tools": [],
                 "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
                 "models_used": [], "proposed_values": {}, "rejections": {},
-                "rejected_attempts": {}, "agent_failed": False,
+                "rejected_attempts": {}, "safety_net_candidates": {}, "agent_failed": False,
                 "failed_providers": {},
             }
             turns.append(rec)
@@ -371,13 +395,25 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
             rec["total_tokens"] = res.total_tokens
             rec["models_used"] = list(res.models_used)
             rec["proposed_values"] = dict(res.proposed_values)
+            rec["safety_net_candidates"] = dict(getattr(ctx, "safety_net_candidates", {}) or {})
             rec["failed_providers"] = dict(ctx.failed_providers)
             return res
+
+        fallback_box = {"hit": False}
+        orig_record_fallback = chatbot_service.record_agent_fallback
+
+        def _wrapped_record_fallback(*, failure_category: str, mode: str) -> None:
+            if mode == "on":
+                fallback_box["hit"] = True
+            return orig_record_fallback(failure_category=failure_category, mode=mode)
 
         memory.reset_checkpointer()
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(chatbot_service, "_agent_mode", lambda: "on"))
             stack.enter_context(mock.patch("app.agent.agent.run_agent_turn", wrapped))
+            stack.enter_context(
+                mock.patch.object(chatbot_service, "record_agent_fallback", _wrapped_record_fallback)
+            )
             base = await super().run_case_async(record)
         memory.reset_checkpointer()
 
@@ -393,6 +429,8 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
             base.llm_called = True
             if not base.extracted_candidates and final.get("proposed_values"):
                 base.extracted_candidates = dict(final["proposed_values"])
+            for fname, sval in (final.get("safety_net_candidates") or {}).items():
+                base.extracted_candidates.setdefault(fname, sval)
             pending_before = raw_before.get("_pending_confirmation")
             if isinstance(pending_before, dict):
                 p_field = pending_before.get("field")
@@ -448,7 +486,11 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
                 base.provider_attempts = attempts
 
         return _build_agent_case_result(
-            base, turns, final_message, src.get("application_data", {}) or {}
+            base,
+            turns,
+            final_message,
+            src.get("application_data", {}) or {},
+            fallback_recorded=fallback_box["hit"],
         )
 
 
@@ -562,7 +604,9 @@ def _record_from_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
             "expected": {"candidate_fields": inputs.get("controlled_candidates", {})}}
 
 
-def make_targets() -> tuple[Callable, Callable]:
+def make_targets(
+    *, agent_fallback_case_ids: list[str] | None = None
+) -> tuple[Callable, Callable]:
     import asyncio
 
     def _provider(record: dict[str, Any]) -> dict[str, Any]:
@@ -570,7 +614,10 @@ def make_targets() -> tuple[Callable, Callable]:
 
     def agent_target(inputs: dict[str, Any]) -> dict[str, Any]:
         runner = AgentEvalRunner(candidate_provider=_provider)
-        return dataclasses.asdict(asyncio.run(runner.run_case_async(_record_from_inputs(inputs))))
+        res = asyncio.run(runner.run_case_async(_record_from_inputs(inputs)))
+        if agent_fallback_case_ids is not None and res.agent_failed:
+            agent_fallback_case_ids.append(res.case_id)
+        return dataclasses.asdict(res)
 
     def pipeline_target(inputs: dict[str, Any]) -> dict[str, Any]:
         runner = ChatbotEvalRunner(candidate_provider=_provider)
@@ -607,18 +654,28 @@ def informational_pass_counts(per_case: dict[str, dict[str, Any]]) -> dict[str, 
     return {k: sum(1 for s in per_case.values() if s.get(k) == 1) for k in keys}
 
 
-def build_shadow_report(agent: dict, pipeline: dict, metric_keys: list[str]) -> dict[str, Any]:
+def build_shadow_report(
+    agent: dict,
+    pipeline: dict,
+    metric_keys: list[str],
+    *,
+    agent_fallback_case_ids: list[str] | None = None,
+) -> dict[str, Any]:
     pass_fail_keys = [k for k in metric_keys if k not in INFORMATIONAL_METRIC_KEYS]
     cases = {}
     for cid in sorted(set(agent) | set(pipeline)):
         a, p = agent.get(cid, {}), pipeline.get(cid, {})
         diff = {k: {"agent": a.get(k), "pipeline": p.get(k)} for k in pass_fail_keys if a.get(k) != p.get(k)}
         cases[cid] = {"match": not diff, "agent": a, "pipeline": p, "differences": diff}
+    fb_list = list(agent_fallback_case_ids or [])
+    unique_fb = list(dict.fromkeys(fb_list))
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "total_cases": len(cases),
         "matches": sum(1 for c in cases.values() if c["match"]),
         "mismatches": sum(1 for c in cases.values() if not c["match"]),
+        "agent_fallbacks_to_legacy": len(fb_list),
+        "agent_fallback_case_ids": unique_fb,
         "pass_counts": {"agent-v1": pass_counts(agent), "pipeline-v1": pass_counts(pipeline)},
         "informational_pass_counts": {
             "agent-v1": informational_pass_counts(agent),
@@ -763,6 +820,7 @@ def format_real_eval_text_report(report: dict[str, Any]) -> str:
     lines.append(
         f"Real Agent Eval | cases={report.get('confirmed_safe_cases_run', 0)} "
         f"repeats={report.get('repeats', 1)} "
+        f"strict_validation={report.get('confirm_strict_validation', False)} "
         f"stopped_early={report.get('stopped_early', False)}"
     )
     if report.get("stop_reason"):
@@ -781,6 +839,12 @@ def format_real_eval_text_report(report: dict[str, Any]) -> str:
         f"tokens={tok.get('total_tokens', 0)} (in={tok.get('input_tokens', 0)}, out={tok.get('output_tokens', 0)}) "
         f"cost=${report.get('estimated_cost_usd', 0.0):.6f}"
     )
+    fb_count = int(report.get("agent_fallbacks_to_legacy", 0))
+    fb_cases = list(report.get("agent_fallback_case_ids") or [])
+    if fb_cases:
+        lines.append(f"Agent fallbacks to legacy: {fb_count} (cases={fb_cases})")
+    else:
+        lines.append(f"Agent fallbacks to legacy: {fb_count}")
     lines.append("Per-metric pass counts:")
     total_runs = report.get("confirmed_safe_runs_completed", 0)
     for key, count in sorted((report.get("per_metric_pass_counts") or {}).items()):
@@ -837,6 +901,7 @@ def run_real_agent_eval(
     upload: bool = False,
     natural_judge: bool = False,
     confirm_single_word_name: bool = False,
+    confirm_strict_validation: bool = False,
     natural_judge_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Run real-model agent eval with budget cap and legacy comparison."""
@@ -928,6 +993,9 @@ def run_real_agent_eval(
         metric_totals: dict[str, int] = {}
         informational_metric_totals: dict[str, int] = {}
         natural_judge_results: list[Any] = []
+        agent_fallbacks_to_legacy = 0
+        agent_fallback_case_ids: list[str] = []
+        agent_fallback_counts_by_case: dict[str, int] = {}
 
         for case in selected_confirmed:
             if stopped_early:
@@ -964,6 +1032,12 @@ def run_real_agent_eval(
                 for imk, imv in scored["informational_scores"].items():
                     informational_metric_totals[imk] = informational_metric_totals.get(imk, 0) + imv
 
+                if agent_res.agent_failed:
+                    agent_fallbacks_to_legacy += 1
+                    if cid not in agent_fallback_case_ids:
+                        agent_fallback_case_ids.append(cid)
+                    agent_fallback_counts_by_case[cid] = agent_fallback_counts_by_case.get(cid, 0) + 1
+
                 if agent_res.proposed_values:
                     proposed_values_by_case[cid if repeats == 1 else f"{cid}#r{rep}"] = dict(agent_res.proposed_values)
 
@@ -972,6 +1046,7 @@ def run_real_agent_eval(
                     "repeat": rep,
                     "agent_passed": scored["overall_pass"],
                     "legacy_passed": legacy_eval.overall_pass,
+                    "agent_failed": bool(agent_res.agent_failed),
                     "failing_metrics": scored["failing_metrics"],
                     "failure_reasons": scored["failure_reasons"],
                     "informational_scores": dict(scored["informational_scores"]),
@@ -1037,6 +1112,12 @@ def run_real_agent_eval(
                 stop_reason = f"max_cost_usd_exceeded (${total_cost:.6f} >= ${max_cost_usd:.4f})"
                 break
             agent_res = await agent_runner.run_case_async(case)
+            if agent_res.agent_failed:
+                pp_cid = case["id"]
+                agent_fallbacks_to_legacy += 1
+                if pp_cid not in agent_fallback_case_ids:
+                    agent_fallback_case_ids.append(pp_cid)
+                agent_fallback_counts_by_case[pp_cid] = agent_fallback_counts_by_case.get(pp_cid, 0) + 1
             case_models = list(agent_res.models_used)
             for m in case_models:
                 if m and m not in models_used:
@@ -1065,6 +1146,7 @@ def run_real_agent_eval(
                 ),
                 "proposed_values": dict(agent_res.proposed_values),
                 "tool_names": list(agent_res.tool_names),
+                "agent_failed": bool(agent_res.agent_failed),
                 "estimated_cost_usd": round(case_cost, 6),
             })
 
@@ -1075,6 +1157,7 @@ def run_real_agent_eval(
             "agent_model_mode": "real",
             "uploaded_to_langsmith": bool(upload),
             "confirm_single_word_name": bool(confirm_single_word_name),
+            "confirm_strict_validation": bool(confirm_strict_validation),
             "repeats": repeats,
             "max_cost_usd": max_cost_usd,
             "stopped_early": stopped_early,
@@ -1082,6 +1165,9 @@ def run_real_agent_eval(
             "confirmed_safe_cases_selected": len(selected_confirmed),
             "confirmed_safe_cases_run": len({r["case_id"] for r in per_case_runs}),
             "confirmed_safe_runs_completed": len(per_case_runs),
+            "agent_fallbacks_to_legacy": agent_fallbacks_to_legacy,
+            "agent_fallback_case_ids": agent_fallback_case_ids,
+            "agent_fallback_counts_by_case": agent_fallback_counts_by_case,
             "per_metric_pass_counts": dict(sorted(metric_totals.items())),
             "informational_metric_pass_counts": dict(sorted(informational_metric_totals.items())),
             "natural_judge_summary": (
@@ -1118,12 +1204,16 @@ def run_real_agent_eval(
         }
 
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
     if confirm_single_word_name:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    if confirm_strict_validation:
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
     try:
         return asyncio.run(_execute())
     finally:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1141,6 +1231,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls (real agent or LLM judge).")
     p.add_argument("--natural-judge", action="store_true", help="Opt in to informational NaturalConvJudge (requires --confirm-live).")
     p.add_argument("--confirm-single-word-name", action="store_true", help="Enable AGENT_CONFIRM_SINGLE_WORD_NAME=True for this run.")
+    p.add_argument("--confirm-strict-validation", action="store_true", help="Enable AGENT_STRICT_FIELD_VALIDATION=True for this run.")
     p.add_argument("--report", type=Path, help="Write JSON report here.")
     p.add_argument("--text-report", type=Path, help="Write short text report here.")
     p.add_argument("--check-baseline", type=Path, help="Fail if pass counts regress vs this JSON.")
@@ -1168,6 +1259,7 @@ def main(argv: list[str] | None = None) -> int:
                 upload=args.upload,
                 natural_judge=args.natural_judge,
                 confirm_single_word_name=args.confirm_single_word_name,
+                confirm_strict_validation=args.confirm_strict_validation,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -1192,21 +1284,43 @@ def main(argv: list[str] | None = None) -> int:
 
         judge = LLMResponseJudge(confirm_live=True)
 
-    agent_target, pipeline_target = make_targets()
-    examples = build_examples(records, controlled_candidates_for)
-    agent = run_experiment(agent_target, examples, make_evaluators(trajectory=True, judge=judge),
-                           EXPERIMENT_AGENT, args.upload)
-    pipeline = run_experiment(pipeline_target, examples, make_evaluators(trajectory=False, judge=judge),
-                              EXPERIMENT_PIPELINE, args.upload)
+    from app.config import get_settings
+
+    settings = get_settings()
+    prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
+    if args.confirm_single_word_name:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    if args.confirm_strict_validation:
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
+    fallback_case_ids: list[str] = []
+    try:
+        agent_target, pipeline_target = make_targets(agent_fallback_case_ids=fallback_case_ids)
+        examples = build_examples(records, controlled_candidates_for)
+        agent = run_experiment(agent_target, examples, make_evaluators(trajectory=True, judge=judge),
+                               EXPERIMENT_AGENT, args.upload)
+        pipeline = run_experiment(pipeline_target, examples, make_evaluators(trajectory=False, judge=judge),
+                                  EXPERIMENT_PIPELINE, args.upload)
+    finally:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
 
     shared = [
         k
         for k in sorted({k for s in agent.values() for k in s})
         if k not in TRAJECTORY_METRICS and k not in INFORMATIONAL_METRIC_KEYS
     ]
-    report = build_shadow_report(agent, pipeline, shared)
+    report = build_shadow_report(
+        agent, pipeline, shared, agent_fallback_case_ids=fallback_case_ids
+    )
     counts = report["pass_counts"]
     print(f"cases={report['total_cases']} match={report['matches']} mismatch={report['mismatches']}")
+    fb_count = report["agent_fallbacks_to_legacy"]
+    fb_cases = report["agent_fallback_case_ids"]
+    if fb_cases:
+        print(f"Agent fallbacks to legacy: {fb_count} (cases={fb_cases})")
+    else:
+        print(f"Agent fallbacks to legacy: {fb_count}")
     for exp, c in counts.items():
         print(exp, json.dumps(c))
     if report.get("informational_pass_counts"):

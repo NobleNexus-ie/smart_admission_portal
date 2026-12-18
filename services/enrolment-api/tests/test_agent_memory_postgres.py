@@ -360,6 +360,55 @@ def test_checkpoint_failure_before_commit_falls_back_to_legacy_without_logging_d
         assert secret_fragment not in caplog.text
 
 
+def test_try_agent_turn_pre_commit_warning_logs_frame_without_dsn(monkeypatch, caplog):
+    import inspect
+
+    sentinel_dsn = (
+        "postgresql+asyncpg://sentinel_user_frame:sentinel_pw_frame@127.0.0.1:5433/sentinel_db_frame"
+    )
+    raise_line_box: list[int] = []
+
+    def _raise_with_sentinel_dsn() -> None:
+        raise_line_box.append(inspect.currentframe().f_lineno + 1)
+        raise RuntimeError(f"cannot reach {sentinel_dsn}")
+
+    async def _failing_agent_turn(*_args, **_kwargs):
+        _raise_with_sentinel_dsn()
+
+    monkeypatch.setattr(chatbot_service, "_agent_mode", lambda: "on")
+    monkeypatch.setattr(agent_mod, "run_agent_turn", _failing_agent_turn)
+
+    async def _legacy(_m):
+        return {"message": "legacy fallback", "extracted_fields": {}, "topic_complete": False}
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", _legacy)
+    caplog.set_level(logging.WARNING)
+
+    session = _Session()
+    db = _DB(session)
+    resp = _run(
+        chatbot_service.ChatbotService(db)._process_response(
+            session.id, session.parent_id, "Her name is Asha Rao"
+        )
+    )
+
+    assert resp["message"]
+    assert raise_line_box
+    expected_frame = f"{Path(__file__).name}:{raise_line_box[0]} _raise_with_sentinel_dsn"
+    assert "RuntimeError" in caplog.text
+    assert expected_frame in caplog.text
+    assert "using legacy pipeline" in caplog.text
+    for secret_fragment in (
+        "cannot reach",
+        "sentinel_user_frame",
+        "sentinel_pw_frame",
+        "sentinel_db_frame",
+        "postgresql+asyncpg://",
+        "postgresql://",
+    ):
+        assert secret_fragment not in caplog.text
+
+
 def test_checkpoint_failure_after_commit_does_not_log_dsn(monkeypatch, caplog):
     sentinel_dsn = (
         "postgresql+asyncpg://sentinel_user_post:sentinel_pw_post@127.0.0.1:5433/sentinel_db_post"

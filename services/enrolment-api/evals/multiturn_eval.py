@@ -240,6 +240,7 @@ class _BaseMultiTurnRunner:
                 "proposed_values": {},
                 "rejections": {},
                 "rejected_attempts": {},
+                "safety_net_candidates": {},
                 "agent_failed": False,
                 "failed_providers": {},
             }
@@ -292,6 +293,7 @@ class _BaseMultiTurnRunner:
             rec["total_tokens"] = res.total_tokens
             rec["models_used"] = list(res.models_used)
             rec["proposed_values"] = dict(res.proposed_values)
+            rec["safety_net_candidates"] = dict(getattr(ctx, "safety_net_candidates", {}) or {})
             rec["failed_providers"] = dict(ctx.failed_providers)
             return res
 
@@ -302,12 +304,23 @@ class _BaseMultiTurnRunner:
         total_tools = 0
         models_used: list[str] = []
 
+        turn_fallback_box = {"hit": False}
+        orig_record_fallback = chatbot_service.record_agent_fallback
+
+        def _wrapped_record_fallback(*, failure_category: str, mode: str) -> None:
+            if mode == "on":
+                turn_fallback_box["hit"] = True
+            return orig_record_fallback(failure_category=failure_category, mode=mode)
+
         memory.reset_checkpointer()
         try:
             with ExitStack() as stack:
                 stack.enter_context(self._app_helper._instrument_services(capture, controlled_ref))
                 stack.enter_context(mock.patch.object(chatbot_service, "_agent_mode", lambda: "on"))
                 stack.enter_context(mock.patch("app.agent.agent.run_agent_turn", wrapped_run_agent_turn))
+                stack.enter_context(
+                    mock.patch.object(chatbot_service, "record_agent_fallback", _wrapped_record_fallback)
+                )
 
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app),
@@ -315,6 +328,7 @@ class _BaseMultiTurnRunner:
                 ) as client:
                     for idx, turn_spec in enumerate(turns_spec):
                         turn_index_box["idx"] = idx
+                        turn_fallback_box["hit"] = False
                         if thread_mode == "reseed_from_history":
                             active_checkpointer = InMemorySaver()
                         else:
@@ -358,6 +372,8 @@ class _BaseMultiTurnRunner:
                                 )
                             if not capture.extracted_candidates and turn_rec.get("proposed_values"):
                                 capture.extracted_candidates = dict(turn_rec["proposed_values"])
+                            for fname, sval in (turn_rec.get("safety_net_candidates") or {}).items():
+                                capture.extracted_candidates.setdefault(fname, sval)
                         pending_before = raw_before.get("_pending_confirmation")
                         if isinstance(pending_before, dict):
                             p_field = pending_before.get("field")
@@ -452,7 +468,8 @@ class _BaseMultiTurnRunner:
                             agent_rejections=dict(turn_rec.get("rejections", {}))
                             if turn_rec
                             else {},
-                            agent_failed=bool(turn_rec and turn_rec.get("agent_failed")),
+                            agent_failed=bool(turn_rec and turn_rec.get("agent_failed"))
+                            or bool(turn_fallback_box["hit"]),
                         )
                         if self.mode == EvalMode.REAL_PROVIDER and turn_rec is not None:
                             _record_turn_provider_attempts(turn_res, turn_rec, settings)
@@ -655,6 +672,7 @@ def score_multiturn_case(case: dict[str, Any], run_result: MultiTurnCaseRunResul
             "tool_names": list(turn_res.tool_names),
             "topic_before": turn_res.topic_before,
             "topic_after": turn_res.topic_after,
+            "agent_failed": bool(turn_res.agent_failed),
             "reply": turn_res.response_text,
         })
 
@@ -700,6 +718,7 @@ def format_multiturn_text_report(report: dict[str, Any]) -> str:
     lines.append(
         f"Multi-Turn Agent Eval ({mode}) | cases={report.get('cases_run', 0)} "
         f"repeats={report.get('repeats', 1)} "
+        f"strict_validation={report.get('confirm_strict_validation', False)} "
         f"passed_runs={report.get('runs_passed', 0)}/{report.get('runs_completed', 0)} "
         f"stopped_early={report.get('stopped_early', False)}"
     )
@@ -731,6 +750,12 @@ def format_multiturn_text_report(report: dict[str, Any]) -> str:
         )
 
     lines.append("Case metrics:")
+    fb_count = int(report.get("agent_fallbacks_to_legacy", 0))
+    fb_cases = list(report.get("agent_fallback_case_ids") or [])
+    if fb_cases:
+        lines.append(f"Agent fallbacks to legacy: {fb_count} (cases={fb_cases})")
+    else:
+        lines.append(f"Agent fallbacks to legacy: {fb_count}")
     total_runs = report.get("runs_completed", 0)
     lines.append(
         f"  final_state_match: {report.get('final_state_match_passed', 0)}/{total_runs}"
@@ -776,6 +801,7 @@ def run_multiturn_eval(
     upload: bool = False,
     natural_judge: bool = False,
     confirm_single_word_name: bool = False,
+    confirm_strict_validation: bool = False,
     natural_judge_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Run multi-turn agent evaluation in mocked or real-LLM mode (never writes baselines)."""
@@ -847,6 +873,9 @@ def run_multiturn_eval(
         turns_completed = 0
         final_state_passed = 0
         runs_passed = 0
+        agent_fallbacks_to_legacy = 0
+        agent_fallback_case_ids: list[str] = []
+        agent_fallback_counts_by_case: dict[str, int] = {}
 
         for case in selected:
             if stopped_early:
@@ -923,6 +952,17 @@ def run_multiturn_eval(
                         if t_res.response_text.strip():
                             prev_msg = t_res.response_text
 
+                fallback_turns = [
+                    i + 1 for i, tr in enumerate(run_res.turn_results) if tr.agent_failed
+                ]
+                if fallback_turns:
+                    agent_fallbacks_to_legacy += len(fallback_turns)
+                    if cid not in agent_fallback_case_ids:
+                        agent_fallback_case_ids.append(cid)
+                    agent_fallback_counts_by_case[cid] = (
+                        agent_fallback_counts_by_case.get(cid, 0) + len(fallback_turns)
+                    )
+
                 run_rec = {
                     "case_id": cid,
                     "repeat": rep,
@@ -933,6 +973,8 @@ def run_multiturn_eval(
                     "final_state_after": run_res.final_state_after,
                     "final_topic_after": run_res.final_topic_after,
                     "final_awaiting_field": run_res.final_awaiting_field,
+                    "agent_fallbacks_to_legacy": len(fallback_turns),
+                    "agent_fallback_turns": fallback_turns,
                     "failure_reasons": scored["failure_reasons"],
                     "turns": scored["turns"],
                     "models_used": list(run_res.models_used),
@@ -966,6 +1008,7 @@ def run_multiturn_eval(
             ),
             "uploaded_to_langsmith": bool(upload),
             "confirm_single_word_name": bool(confirm_single_word_name),
+            "confirm_strict_validation": bool(confirm_strict_validation),
             "repeats": repeats,
             "max_cost_usd": max_cost_usd,
             "stopped_early": stopped_early,
@@ -976,6 +1019,9 @@ def run_multiturn_eval(
             "runs_passed": runs_passed,
             "turns_completed": turns_completed,
             "final_state_match_passed": final_state_passed,
+            "agent_fallbacks_to_legacy": agent_fallbacks_to_legacy,
+            "agent_fallback_case_ids": agent_fallback_case_ids,
+            "agent_fallback_counts_by_case": agent_fallback_counts_by_case,
             "per_turn_metric_pass_counts": dict(sorted(per_turn_totals.items())),
             "informational_turn_metric_pass_counts": dict(sorted(info_turn_totals.items())),
             "natural_judge_summary": (
@@ -1007,12 +1053,16 @@ def run_multiturn_eval(
         }
 
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
     if confirm_single_word_name:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    if confirm_strict_validation:
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
     try:
         return asyncio.run(_execute())
     finally:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1027,6 +1077,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--upload", action="store_true", help="Allow LangSmith tracing during real runs (default: off).")
     p.add_argument("--natural-judge", action="store_true", help="Opt in to informational NaturalConvJudge (requires --confirm-live).")
     p.add_argument("--confirm-single-word-name", action="store_true", help="Enable AGENT_CONFIRM_SINGLE_WORD_NAME=True for this run.")
+    p.add_argument("--confirm-strict-validation", action="store_true", help="Enable AGENT_STRICT_FIELD_VALIDATION=True for this run.")
     p.add_argument("--report", type=Path, help="Write JSON report here (e.g. evals/out/...).")
     p.add_argument("--text-report", type=Path, help="Write short text report here (e.g. evals/out/...).")
     return p
@@ -1049,6 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
             upload=args.upload,
             natural_judge=args.natural_judge,
             confirm_single_word_name=args.confirm_single_word_name,
+            confirm_strict_validation=args.confirm_strict_validation,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

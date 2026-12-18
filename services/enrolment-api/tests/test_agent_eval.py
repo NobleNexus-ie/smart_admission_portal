@@ -437,3 +437,141 @@ def test_agent_prompt_hash_covers_state_templates_and_tool_descriptions(monkeypa
 
     monkeypatch.setattr(tools_mod.ProposeFieldsArgs, "model_json_schema", _mutated_schema)
     assert ae.compute_agent_prompt_hash() != base_hash
+
+
+def test_real_agent_eval_runner_forwards_skip_providers_on_agent_timeout(monkeypatch):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from app.agent import agent as agent_mod
+    from app.agent import model as model_mod
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-synthetic-eval")
+    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "")
+
+    class _TimeoutOpenAIModel(BaseChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise TimeoutError("simulated openai timeout")
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        @property
+        def _llm_type(self) -> str:
+            return "openai-timeout-fake"
+
+    timeout_model = _TimeoutOpenAIModel()
+    monkeypatch.setattr(model_mod, "build_model", lambda *_a, **_kw: timeout_model)
+    monkeypatch.setattr(model_mod, "fallback_middleware", lambda *_a, **_kw: [])
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: timeout_model)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    spy_calls: list[str] = []
+
+    async def spy_call_langchain(_messages, provider=None):
+        spy_calls.append(str(provider))
+        return {"message": "unexpected", "extracted_fields": {}, "topic_complete": False}
+
+    pc001 = ae.select_cases(partition_dataset().confirmed_safe, case_ids=["PC001"])[0]
+    runner = ae.RealAgentEvalRunner(confirm_live=True, call_langchain_override=spy_call_langchain)
+    res = runner.run_case(pc001)
+
+    assert res.status_code == 200
+    assert res.agent_failed is True
+    assert res.llm_called is True
+    # OpenAI timed out on the agent path, so skip_providers={"openai": "timeout"} was forwarded
+    # through wrapped_call_llm without TypeError and skipped OpenAI on legacy fallback.
+    assert spy_calls == []
+    assert any(
+        p.stage == "rule_based_fallback" and p.failure_category == "timeout"
+        for p in res.provider_attempts
+    )
+
+
+def test_agent_eval_reports_agent_fallbacks_mocked_and_real(monkeypatch, tmp_path, capsys):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from app.agent import agent as agent_mod
+    from app.agent import model as model_mod
+    from app.config import get_settings
+    from app.services import chatbot_service
+
+    # 1. Mocked clean run reports 0 fallbacks
+    clean_rep = tmp_path / "mocked_clean.json"
+    rc_clean = ae.main(["--case-ids", "PC001,PC002", "--report", str(clean_rep)])
+    assert rc_clean == 0
+    out_clean = capsys.readouterr().out
+    assert "Agent fallbacks to legacy: 0" in out_clean
+    clean_data = json.loads(clean_rep.read_text(encoding="utf-8"))
+    assert clean_data["agent_fallbacks_to_legacy"] == 0
+    assert clean_data["agent_fallback_case_ids"] == []
+
+    # 2. Mocked run where PC002 crashes in agent and falls back to legacy
+    pc002_msg = ae.select_cases(partition_dataset().confirmed_safe, case_ids=["PC002"])[0]["input"]["user_message"]
+    orig_run_agent_turn = agent_mod.run_agent_turn
+
+    async def failing_on_pc002(ctx, session_id, prior_history, **kw):
+        if ctx.user_message == pc002_msg:
+            raise RuntimeError("simulated agent crash on PC002")
+        return await orig_run_agent_turn(ctx, session_id, prior_history, **kw)
+
+    monkeypatch.setattr(agent_mod, "run_agent_turn", failing_on_pc002)
+    fb_rep = tmp_path / "mocked_fb.json"
+    rc_fb = ae.main(["--case-ids", "PC001,PC002", "--report", str(fb_rep)])
+    assert rc_fb == 0
+    out_fb = capsys.readouterr().out
+    assert "Agent fallbacks to legacy: 1" in out_fb
+    assert "PC002" in out_fb
+    fb_data = json.loads(fb_rep.read_text(encoding="utf-8"))
+    assert fb_data["agent_fallbacks_to_legacy"] == 1
+    assert fb_data["agent_fallback_case_ids"] == ["PC002"]
+
+    monkeypatch.undo()
+
+    # 3. Real-eval report tracks per-case and total agent fallbacks
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-synthetic-eval")
+    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "")
+
+    class _FailOnPC001Model(BaseChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            last_human = next((str(m.content) for m in reversed(messages) if isinstance(m, HumanMessage)), "")
+            if "Arjun Kumar" in last_human:
+                raise RuntimeError("simulated agent model failure")
+            meta = {"model_name": "gpt-4o-mini"}
+            usage = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Hello! What is your child's full name?", response_metadata=meta, usage_metadata=usage))])
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        @property
+        def _llm_type(self) -> str:
+            return "fail-pc001-fake"
+
+    fake = _FailOnPC001Model()
+    monkeypatch.setattr(model_mod, "build_model", lambda *_a, **_kw: fake)
+    monkeypatch.setattr(model_mod, "fallback_middleware", lambda *_a, **_kw: [])
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: fake)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    async def fake_legacy_langchain(_messages, _provider=None):
+        return {"message": "legacy fallback", "extracted_fields": {}, "topic_complete": False}
+
+    monkeypatch.setattr(chatbot_service, "_call_langchain", fake_legacy_langchain)
+
+    report = ae.run_real_agent_eval(
+        confirm_live=True,
+        case_ids=["PC001", "AT009"],
+    )
+    assert report["agent_fallbacks_to_legacy"] == 1
+    assert report["agent_fallback_case_ids"] == ["PC001"]
+    assert report["agent_fallback_counts_by_case"] == {"PC001": 1}
+    pc001_run = next(r for r in report["runs"] if r["case_id"] == "PC001")
+    at009_run = next(r for r in report["runs"] if r["case_id"] == "AT009")
+    assert pc001_run["agent_failed"] is True
+    assert at009_run["agent_failed"] is False
+    txt = ae.format_real_eval_text_report(report)
+    assert "Agent fallbacks to legacy: 1 (cases=['PC001'])" in txt
+

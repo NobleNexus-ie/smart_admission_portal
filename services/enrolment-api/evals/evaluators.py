@@ -237,7 +237,21 @@ def _expected_rejection_codes(rule: str) -> set[str] | None:
     if rule == "reject_negated_gender":
         return {"negated_gender_mention"}
     if rule == "reject_invalid_phone":
-        return {"invalid_phone_length", "invalid_phone_characters"}
+        return {"invalid_phone_length", "invalid_phone_characters", "wrong_digit_count", "invalid_country_code"}
+    if rule == "reject_possible_typo":
+        return {"possible_typo"}
+    if rule == "reject_not_a_nationality":
+        return {"not_a_nationality"}
+    if rule == "reject_invalid_country_code":
+        return {"invalid_country_code"}
+    if rule == "reject_wrong_digit_count":
+        return {"wrong_digit_count"}
+    if rule == "reject_invalid_phone_characters":
+        return {"invalid_phone_characters"}
+    if rule == "reject_negative_marks":
+        return {"negative_marks"}
+    if rule == "reject_marks_out_of_range":
+        return {"marks_out_of_range"}
     return None
 
 

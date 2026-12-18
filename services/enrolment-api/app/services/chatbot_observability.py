@@ -87,6 +87,10 @@ _SAFE_CODES = frozenset({
     "required_field_cannot_be_declined",
     "single_word_name", "incomplete_year", "not_a_date",
     "relative_date", "greeting_only",
+    "possible_typo", "not_a_nationality", "invalid_country_code",
+    "wrong_digit_count", "phone_country_differs_from_nationality",
+    "negative_marks", "marks_out_of_range", "negated_gender_mention",
+    "pending_confirmation_declined", "pending_confirmation_active",
 })
 _SAFE_OPERATIONS = frozenset({
     "chatbot_session_flush", "chatbot_session_commit", "db_commit",
