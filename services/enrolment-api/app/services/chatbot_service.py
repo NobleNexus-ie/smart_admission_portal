@@ -1666,10 +1666,33 @@ _NON_MONTH_MIDDLE_WORDS = frozenset({
     "year", "years", "yrs", "yr", "month", "months", "day", "days",
     "week", "weeks", "grade", "class", "std", "standard", "marks", "percent",
 })
+_STRICT_DATE_TYPO_CANDIDATE_RE = re.compile(
+    r"(?i)\b(?:\d{1,2}(?:st|nd|rd|th)?\s*(?P<maybe_month_d>[a-z]{3,12})[,]?\s+\d{4}"
+    r"|(?P<maybe_month_m>[a-z]{3,12})\s*\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4})\b"
+)
+_LEADING_NEGATION_OR_CORRECTION_RE = re.compile(
+    r"(?i)^\s*(?:(?:no|nope|nah|skip|none|wait|sorry|actually)[,.\s]+)+"
+    r"(?:(?:it['’]?s|its|it\s+is|that['’]?s|thats)\s+)*"
+)
+_STRICT_MARKS_VALUE_RE = re.compile(
+    r"(?i)^(?:"
+    r"(?:minus|negative)\s+\d+(?:\.\d+)?\s*(?:%|percent\b|per\s+cent\b)?"
+    r"|-\s*\d+(?:\.\d+)?\s*(?:%|percent\b|per\s+cent\b)?"
+    r"|\d+(?:\.\d+)?\s*(?:%|percent\b|per\s+cent\b)"
+    r"|\d+(?:\.\d+)?\s*cgpa"
+    r")$"
+)
+_STRICT_EXPLICIT_GRADE_RE = re.compile(
+    r"(?i)^(?:(?:grade|class|std\.?|standard)\s+\d{1,2}|nursery|lkg|ukg|pre-?nursery)$"
+)
+_STRICT_EXPLICIT_PHONE_RE = re.compile(
+    r"^\+\d[\d\s()\-]{4,18}$|^\d{10,12}$"
+)
+_EXPLICIT_GENDER_WORDS = frozenset({"male", "female", "boy", "girl"})
 
 
 def _detect_unproposed_invalid_date(
-    user_message: str, *, awaiting_field: str | None
+    user_message: str, *, awaiting_field: str | None, strict_validation: bool = False
 ) -> tuple[str, str] | None:
     """Return ``(raw_candidate, reason)`` for an unproposed invalid date-like token, else ``None``."""
     if (
@@ -1690,6 +1713,15 @@ def _detect_unproposed_invalid_date(
         vr = _deterministic_validate_field("date_of_birth", candidate, raw_input=user_message)
         if not vr.valid and vr.reason:
             return candidate, vr.reason
+    if strict_validation:
+        for match in _STRICT_DATE_TYPO_CANDIDATE_RE.finditer(user_message):
+            maybe_month = match.group("maybe_month_d") or match.group("maybe_month_m")
+            if maybe_month and maybe_month.casefold() in _NON_MONTH_MIDDLE_WORDS:
+                continue
+            candidate = match.group(0).strip()
+            vr = _deterministic_validate_field("date_of_birth", candidate, raw_input=user_message)
+            if not vr.valid and vr.reason:
+                return candidate, vr.reason
     return None
 _NON_NAME_SINGLE_WORDS = frozenset({
     "yes", "no", "yeah", "yep", "yup", "nope", "nah", "na", "ok", "okay", "idk",
@@ -1771,6 +1803,76 @@ def _is_skip_or_ack_phrase(text: str) -> bool:
     return cleaned in _SAFETY_NET_SKIP_OR_ACK_PHRASES
 
 
+def _detect_message_field_value(
+    user_message: str,
+    *,
+    awaiting_field: str | None,
+    strict_validation: bool = False,
+) -> tuple[str, str] | None:
+    """Detect a concrete stated value for a non-name field (even after leading 'no'/'skip').
+
+    Never applies to ``student_full_name``, greetings, pure declines/acks, questions, or injections.
+    """
+    if not user_message or not user_message.strip():
+        return None
+    if is_greeting_or_chitchat_only(user_message) or is_decline_marker(user_message):
+        return None
+    if "?" in user_message or _SAFETY_NET_QUESTION_RE.match(user_message):
+        return None
+    if _SAFETY_NET_INJECTION_RE.search(user_message):
+        return None
+    if _is_skip_or_ack_phrase(user_message):
+        return None
+    msg_clean = user_message.strip()
+    if msg_clean.casefold().startswith("ignore "):
+        return None
+
+    remainder = _LEADING_NEGATION_OR_CORRECTION_RE.sub("", msg_clean).strip().rstrip(".!").strip()
+    if not remainder or is_decline_marker(remainder) or _is_skip_or_ack_phrase(remainder):
+        return None
+
+    if len(msg_clean) <= 80 and len(msg_clean.split()) <= 9:
+        for probe in (msg_clean, remainder):
+            for field_name, pattern in _LABELED_SAFETY_NET_PATTERNS:
+                m = pattern.match(probe)
+                if m:
+                    cand = m.group(1).strip().rstrip(".!").strip()
+                    if cand and not is_decline_marker(cand) and not _is_skip_or_ack_phrase(cand):
+                        return field_name, cand
+
+    if _STRICT_MARKS_VALUE_RE.fullmatch(remainder):
+        return "previous_marks", remainder
+
+    if strict_validation and (
+        awaiting_field == "date_of_birth"
+        or _DOB_MENTION_RE.search(msg_clean)
+        or re.search(r"\b\d{4}\b", remainder)
+    ):
+        for pattern in (_DATE_LIKE_CANDIDATE_RE, _STRICT_DATE_TYPO_CANDIDATE_RE):
+            for match in pattern.finditer(remainder):
+                gd = match.groupdict()
+                maybe_m = gd.get("maybe_month") or gd.get("maybe_month_d") or gd.get("maybe_month_m")
+                if maybe_m and maybe_m.casefold() in _NON_MONTH_MIDDLE_WORDS:
+                    continue
+                cand = match.group(0).strip()
+                if re.search(r"\b\d{4}\b", cand) or awaiting_field == "date_of_birth":
+                    return "date_of_birth", cand
+
+    if _STRICT_EXPLICIT_GRADE_RE.fullmatch(remainder):
+        return "grade_applying_for", remainder
+
+    if _STRICT_EXPLICIT_PHONE_RE.fullmatch(remainder):
+        return "emergency_contact_phone", remainder
+
+    if calling_code_for_nationality(remainder) is not None:
+        return "nationality", remainder
+
+    if remainder.casefold() in _EXPLICIT_GENDER_WORDS or has_negated_gender_mention(remainder):
+        return "gender", remainder
+
+    return None
+
+
 def _detect_awaiting_field_candidate(
     user_message: str,
     *,
@@ -1793,11 +1895,13 @@ def _detect_awaiting_field_candidate(
     if _is_skip_or_ack_phrase(user_message):
         return None
     stripped_cf = user_message.strip().casefold()
-    if stripped_cf.startswith(("skip ", "ignore ")):
+    if stripped_cf.startswith("ignore "):
+        return None
+    if not strict_validation and stripped_cf.startswith("skip "):
         return None
 
     unproposed_date = _detect_unproposed_invalid_date(
-        user_message, awaiting_field=awaiting_field
+        user_message, awaiting_field=awaiting_field, strict_validation=strict_validation
     )
     if unproposed_date is not None:
         return "date_of_birth", unproposed_date[0]
@@ -1810,6 +1914,16 @@ def _detect_awaiting_field_candidate(
                 cand = m.group(1).strip().rstrip(".!").strip()
                 if cand and not is_decline_marker(cand) and not _is_skip_or_ack_phrase(cand):
                     return field_name, cand
+
+    if strict_validation:
+        stated = _detect_message_field_value(
+            user_message, awaiting_field=awaiting_field, strict_validation=True
+        )
+        if stated is not None:
+            return stated
+
+    if stripped_cf.startswith("skip "):
+        return None
 
     if awaiting_field not in _AWAITING_SAFETY_NET_FIELDS:
         return None
@@ -1824,6 +1938,7 @@ def _detect_awaiting_field_candidate(
             return None
         if (
             _DATE_LIKE_CANDIDATE_RE.fullmatch(cleaned)
+            or (strict_validation and _STRICT_DATE_TYPO_CANDIDATE_RE.fullmatch(cleaned))
             or cleaned.isdigit()
             or _RELATIVE_DATE_RE.fullmatch(cleaned)
         ):
@@ -2673,8 +2788,8 @@ class ChatbotService:
             elif (
                 p_reason == "possible_typo"
                 and getattr(ctx, "strict_field_validation", False)
-                and p_field == "nationality"
-                and "nationality" not in diff
+                and p_field in {"nationality", "date_of_birth"}
+                and p_field not in diff
             ):
                 confirmed_val = resolve_typo_confirmation(user_message, prior_pending)
             elif (
@@ -2718,17 +2833,37 @@ class ChatbotService:
             k: ctx.rejected_attempts.get(k, "") for k in rejected_reasons
         }
         safety_net_fields: set[str] = set()
-        if (
+        strict_on = bool(getattr(ctx, "strict_field_validation", False))
+        prior_typo_unresolved = (
+            strict_on
+            and isinstance(prior_pending, dict)
+            and prior_pending.get("reason") == "possible_typo"
+            and isinstance(getattr(ctx, "pending_confirmation", None), dict)
+            and ctx.pending_confirmation == prior_pending
+        )
+        allow_safety_net_no_prior = (
             not getattr(ctx, "propose_fields_called", False)
             and prior_pending is None
             and not isinstance(getattr(ctx, "pending_confirmation", None), dict)
             and not diff
-        ):
+        )
+        allow_safety_net_consecutive_typo = (
+            not getattr(ctx, "propose_fields_called", False)
+            and prior_typo_unresolved
+            and not diff
+        )
+        if allow_safety_net_no_prior or allow_safety_net_consecutive_typo:
             sn_detected = _detect_awaiting_field_candidate(
                 user_message,
                 awaiting_field=getattr(ctx, "awaiting_field", None),
-                strict_validation=bool(getattr(ctx, "strict_field_validation", False)),
+                strict_validation=strict_on,
             )
+            if (
+                sn_detected is not None
+                and allow_safety_net_consecutive_typo
+                and sn_detected[0] != str(prior_pending.get("field") or "")
+            ):
+                sn_detected = None
             if sn_detected is not None:
                 sn_field, sn_raw = sn_detected
                 if sn_field not in diff and sn_field not in rejected_reasons:
@@ -2793,20 +2928,20 @@ class ChatbotService:
                         safety_net_fields.add(sn_field)
                         if (
                             getattr(ctx, "strict_field_validation", False)
-                            and sn_field == "nationality"
+                            and sn_field in {"nationality", "date_of_birth"}
                             and sn_reason == "possible_typo"
                         ):
                             cands = list((vr_sn.details or {}).get("candidates") or [])
                             if cands:
                                 pending_entry = {
-                                    "field": "nationality",
+                                    "field": sn_field,
                                     "value": str(cands[0]),
                                     "raw_value": sn_raw,
                                     "candidates": cands[:3],
                                     "reason": "possible_typo",
                                 }
                                 ctx.pending_confirmation = pending_entry
-                                ctx.needs_confirmation["nationality"] = dict(pending_entry)
+                                ctx.needs_confirmation[sn_field] = dict(pending_entry)
         trackable_attempts = {
             k: v for k, v in rejected_attempts.items()
             if rejected_reasons.get(k) != "greeting_only"
@@ -2821,11 +2956,18 @@ class ChatbotService:
         )
         _clear_resolved_rejected_corrections(app_data, user_message, trackable_attempts)
 
-        legacy_suffix_attempts = {
-            k: v for k, v in trackable_attempts.items()
-            if k not in safety_net_fields
-            and rejected_reasons.get(k) not in _AGENT_NATIVE_REJECTION_CODES
-        }
+        suppress_legacy_suffix = bool(
+            getattr(ctx, "strict_field_validation", False) and (reply or "").strip()
+        )
+        legacy_suffix_attempts = (
+            {}
+            if suppress_legacy_suffix
+            else {
+                k: v for k, v in trackable_attempts.items()
+                if k not in safety_net_fields
+                and rejected_reasons.get(k) not in _AGENT_NATIVE_REJECTION_CODES
+            }
+        )
         if legacy_suffix_attempts:
             rejection_parts = []
             for k, v in legacy_suffix_attempts.items():
@@ -2910,8 +3052,8 @@ class ChatbotService:
                 has_pending_conf = True
             elif (
                 pc_reason == "possible_typo"
-                and pc_field == "nationality"
-                and app_data.get("nationality") != pending_conf.get("value")
+                and pc_field in {"nationality", "date_of_birth"}
+                and app_data.get(pc_field) != pending_conf.get("value")
             ):
                 has_pending_conf = True
             elif (
@@ -2975,7 +3117,11 @@ class ChatbotService:
             )
         elif len(trackable_attempts) == 1:
             only_rejected = next(iter(trackable_attempts))
-            if only_rejected not in newly_rejected_corrections:
+            keep_topic_awaiting = only_rejected in newly_rejected_corrections or (
+                getattr(ctx, "strict_field_validation", False)
+                and only_rejected not in TOPIC_FIELDS.get(session.current_topic, [])
+            )
+            if not keep_topic_awaiting:
                 _set_awaiting_field(app_data, only_rejected)
             else:
                 _set_awaiting_field(

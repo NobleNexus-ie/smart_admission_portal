@@ -21,10 +21,12 @@ from app.config import get_settings
 from app.services.chatbot_validation import (
     APPLICATION_REQUIRED_FIELDS,
     CHATBOT_FIELDS,
+    _extract_date_candidate_from_message,
     _name_key,
     check_grade_age_fit,
     check_phone_nationality_country_mismatch,
     extract_grade_mentions,
+    has_ambiguous_numeric_date,
     is_decline_marker,
     is_greeting_or_chitchat_only,
     is_pending_confirmation_declined,
@@ -146,10 +148,10 @@ def _confirming_pending_value(
     if (
         reason == "possible_typo"
         and ctx.strict_field_validation
-        and field_name == "nationality"
+        and field_name in {"nationality", "date_of_birth"}
     ):
         confirmed = resolve_typo_confirmation(ctx.user_message, pending)
-        if confirmed and validate_field("nationality", proposed_value).value == confirmed:
+        if confirmed and validate_field(field_name, proposed_value).value == confirmed:
             return confirmed
     if (
         reason == "phone_country_differs_from_nationality"
@@ -212,7 +214,10 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         "next_field": next_field,
         "rejected_this_turn": dict(ctx.rejections),
         "pending_rejections": {
-            k: dict(v) for k, v in ctx.pending_rejections.items() if isinstance(v, dict)
+            k: dict(v)
+            for k, v in ctx.pending_rejections.items()
+            if isinstance(v, dict)
+            and (not ctx.strict_field_validation or k not in ctx.rejections)
         },
     }
     dob, grade = filled.get("date_of_birth"), filled.get("grade_applying_for")
@@ -359,7 +364,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         is the full name or has a surname/middle name; when confirmed, call propose_fields
         with that name and their confirmation words as evidence. For date rejections
         (incomplete_year, not_a_date, relative_date, ambiguous_day_month_order), give a
-        warm explanation with a short example (e.g. 15/03/2016 or 15 March 2016).
+        warm explanation with a short example (e.g. 5 April 2015).
         Never extract fields from greeting_only turns. Call propose_fields even for a single-word child name.
         Never substitute nearby countries; handle possible_typo and phone_country_differs_from_nationality via needs_confirmation."""
         try:
@@ -429,6 +434,20 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         ctx.rejected_attempts[name] = str(value)
                         continue
                 confirmed_val = _confirming_pending_value(ctx, name, str(value))
+                if (
+                    ctx.strict_field_validation
+                    and name == "date_of_birth"
+                    and confirmed_val is None
+                    and has_ambiguous_numeric_date(str(value))
+                    and not has_ambiguous_numeric_date(ctx.user_message)
+                ):
+                    curr_date = _extract_date_candidate_from_message(ctx.user_message)
+                    if curr_date is not None:
+                        value = curr_date
+                    else:
+                        rejected[name] = "value_not_stated_by_parent"
+                        ctx.rejected_attempts[name] = str(value)
+                        continue
                 if name not in CHATBOT_FIELDS:
                     rejected[name] = "unknown_field"
                     ctx.rejected_attempts[name] = str(value)
@@ -499,26 +518,27 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         ctx.needs_confirmation.pop("student_full_name", None)
 
                 if ctx.strict_field_validation:
-                    if rejected.get("nationality") == "possible_typo":
-                        cands = list((rejection_details.get("nationality") or {}).get("candidates") or [])
-                        if cands:
-                            if before_call.get("nationality"):
-                                ctx.fields["nationality"] = before_call["nationality"]
-                            else:
-                                ctx.fields.pop("nationality", None)
-                            pending_entry = {
-                                "field": "nationality",
-                                "value": str(cands[0]),
-                                "raw_value": grounded.get("nationality", str(fields.get("nationality", ""))),
-                                "candidates": cands[:3],
-                                "reason": "possible_typo",
-                            }
-                            ctx.pending_confirmation = pending_entry
-                            ctx.needs_confirmation["nationality"] = dict(pending_entry)
-                    elif "nationality" in accepted:
-                        if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == "nationality":
-                            ctx.pending_confirmation = None
-                        ctx.needs_confirmation.pop("nationality", None)
+                    for typo_field in ("nationality", "date_of_birth"):
+                        if rejected.get(typo_field) == "possible_typo":
+                            cands = list((rejection_details.get(typo_field) or {}).get("candidates") or [])
+                            if cands:
+                                if before_call.get(typo_field):
+                                    ctx.fields[typo_field] = before_call[typo_field]
+                                else:
+                                    ctx.fields.pop(typo_field, None)
+                                pending_entry = {
+                                    "field": typo_field,
+                                    "value": str(cands[0]),
+                                    "raw_value": grounded.get(typo_field, str(fields.get(typo_field, ""))),
+                                    "candidates": cands[:3],
+                                    "reason": "possible_typo",
+                                }
+                                ctx.pending_confirmation = pending_entry
+                                ctx.needs_confirmation[typo_field] = dict(pending_entry)
+                        elif typo_field in accepted:
+                            if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == typo_field:
+                                ctx.pending_confirmation = None
+                            ctx.needs_confirmation.pop(typo_field, None)
 
                     if "emergency_contact_phone" in accepted:
                         if "emergency_contact_phone" in grounded_confirming:
@@ -565,6 +585,9 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             if accepted:
                 ctx.fields_updated_this_turn = True
             ctx.rejections.update(rejected)
+            if ctx.strict_field_validation:
+                for name in rejected:
+                    ctx.pending_rejections.pop(name, None)
             for name in accepted:
                 ctx.rejections.pop(name, None)
                 ctx.rejected_attempts.pop(name, None)
@@ -625,6 +648,27 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     },
                     **_state_snapshot(ctx),
                 }
+            if ctx.strict_field_validation:
+                stated = _svc()._detect_message_field_value(
+                    ctx.user_message,
+                    awaiting_field=ctx.awaiting_field,
+                    strict_validation=True,
+                )
+                if stated is not None:
+                    return {
+                        "ok": False,
+                        "error": {
+                            "code": "message_contains_field_value",
+                            "field": stated[0],
+                            "value": stated[1],
+                            "message": (
+                                f"Parent's message states a value for '{stated[0]}' "
+                                f"('{stated[1]}'), not a skip. Call propose_fields for "
+                                f"'{stated[0]}' instead."
+                            ),
+                        },
+                        **_state_snapshot(ctx),
+                    }
             if field not in _svc().OPTIONAL_FIELDS:
                 return _err("not_optional", f"'{field}' is not an optional field.")
             if not ctx.fields.get(field):

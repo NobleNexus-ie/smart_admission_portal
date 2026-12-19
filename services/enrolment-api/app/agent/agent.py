@@ -122,6 +122,10 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "Strict validation: never suggest or substitute a nearby valid grade or country for invalid input; "
         "pass verbatim to propose_fields and ask parent."
     ),
+    "strict_reply_rules": (
+        "Date examples must spell the month (e.g. '5 April 2015'); never give numeric examples like 08/09/2006. "
+        "State only the reason code returned this turn; never claim a skip or save the tool result does not show."
+    ),
     "pending_confirmation_typo": (
         "PENDING CONFIRMATION (possible_typo): {field}='{raw_value}' unsaved; candidates={candidates}. Confirm or re-ask."
     ),
@@ -202,6 +206,7 @@ def _state_prompt(ctx: AgentContext):
                 )
         if ctx.strict_field_validation:
             parts.append(STATE_PROMPT_TEMPLATES["strict_validation_hint"])
+            parts.append(STATE_PROMPT_TEMPLATES["strict_reply_rules"])
         if (
             ctx.confirm_single_word_name
             and snap["topic"] in {"welcome", "student_details"}

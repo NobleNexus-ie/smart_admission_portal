@@ -252,6 +252,8 @@ def _expected_rejection_codes(rule: str) -> set[str] | None:
         return {"negative_marks"}
     if rule == "reject_marks_out_of_range":
         return {"marks_out_of_range"}
+    if rule == "reject_implausible_age_too_young":
+        return {"implausible_age_too_young"}
     return None
 
 

@@ -91,6 +91,7 @@ _SAFE_CODES = frozenset({
     "wrong_digit_count", "phone_country_differs_from_nationality",
     "negative_marks", "marks_out_of_range", "negated_gender_mention",
     "pending_confirmation_declined", "pending_confirmation_active",
+    "message_contains_field_value",
 })
 _SAFE_OPERATIONS = frozenset({
     "chatbot_session_flush", "chatbot_session_commit", "db_commit",

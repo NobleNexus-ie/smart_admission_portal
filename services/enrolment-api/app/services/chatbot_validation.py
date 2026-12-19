@@ -978,7 +978,7 @@ def is_pending_confirmation_declined(raw_input: object, pending: dict[str, Any] 
 
 
 def resolve_typo_confirmation(raw_input: object, pending: dict[str, Any] | None) -> str | None:
-    """Return the confirmed canonical demonym when raw_input confirms a pending possible_typo."""
+    """Return the confirmed canonical value when raw_input confirms a pending possible_typo."""
     if not isinstance(pending, dict) or pending.get("reason") != "possible_typo":
         return None
     if is_pending_confirmation_declined(raw_input, pending):
@@ -991,6 +991,37 @@ def resolve_typo_confirmation(raw_input: object, pending: dict[str, Any] | None)
     raw_str = str(raw_input or "").strip()
     if not raw_str:
         return None
+    p_field = str(pending.get("field") or "nationality")
+    if p_field == "date_of_birth":
+        parsed_candidates: list[tuple[str, date]] = []
+        for c in candidates:
+            try:
+                parsed_candidates.append((c, date.fromisoformat(c)))
+            except ValueError:
+                continue
+        if not parsed_candidates:
+            return None
+        matched = [c for c, dt in parsed_candidates if _raw_input_mentions_date(raw_str, dt)]
+        if len(matched) == 1:
+            return matched[0]
+        if len(parsed_candidates) == 1:
+            cand_iso, cand_dt = parsed_candidates[0]
+            cleaned = re.sub(r"[.!?,~]+", " ", raw_str)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+            has_other_date = False
+            for m in _STANDARD_DATE_SPAN_RE.finditer(raw_str):
+                p, r = _parse_date(m.group(0).strip())
+                if p is not None and r is None and p != cand_dt:
+                    has_other_date = True
+                    break
+            if not has_other_date:
+                if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
+                    return cand_iso
+                tokens = cleaned.split()
+                if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+                    return cand_iso
+        return None
+
     matched = [c for c in candidates if _raw_input_mentions_country(raw_str, c)]
     if len(matched) == 1:
         return matched[0]
@@ -1036,6 +1067,121 @@ def is_phone_country_confirmation(raw_input: object, pending: dict[str, Any] | N
     return False
 
 
+_FULL_MONTH_TO_NUM: dict[str, int] = {
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+}
+_MONTH_NAME_TO_NUM: dict[str, int] = {
+    **_FULL_MONTH_TO_NUM,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4,
+    "jun": 6, "jul": 7, "aug": 8, "sep": 9, "sept": 9,
+    "oct": 10, "nov": 11, "dec": 12,
+}
+_NON_MONTH_DATE_WORDS = frozenset({
+    "year", "years", "yrs", "yr", "month", "months", "day", "days",
+    "week", "weeks", "grade", "class", "std", "standard", "marks", "percent",
+})
+_DATE_FILLER_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:(?:no|nope|nah|sorry|actually)[,\s]+)*"
+    r"(?:(?:it['’]?s|its|it\s+is|that['’]?s|thats|born(?:\s+on)?|"
+    r"date\s+of\s+birth\s+is|dob\s+is|dob\s*[:=]?)\s+)+"
+)
+_STRICT_DATE_TYPO_DAY_FIRST_RE = re.compile(
+    r"(?i)^\s*(?P<day>\d{1,2})(?:st|nd|rd|th)?\s*(?P<month>[a-z]{3,12})[,\s]*(?P<year>\d{4})\s*$"
+)
+_STRICT_DATE_TYPO_MONTH_FIRST_RE = re.compile(
+    r"(?i)^\s*(?P<month>[a-z]{3,12})\s*(?P<day>\d{1,2})(?:st|nd|rd|th)?[,\s]+(?P<year>\d{4})\s*$"
+)
+_STANDARD_DATE_SPAN_RE = re.compile(
+    r"(?i)(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)"
+    r"|(?<!\d)\d{1,2}[/.-]\d{1,2}[/.-]\d{4}(?!\d)"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+[a-z]{3,12}[,]?\s+\d{4}\b"
+    r"|\b[a-z]{3,12}\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4}\b"
+)
+_STRICT_EMBEDDED_DATE_RE = re.compile(
+    r"(?i)(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)"
+    r"|(?<!\d)\d{1,2}[/.-]\d{1,2}[/.-]\d{4}(?!\d)"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s*(?P<month_d>[a-z]{3,12})[,]?\s+\d{4}\b"
+    r"|\b(?P<month_m>[a-z]{3,12})\s*\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4}\b"
+)
+_LAYER1_DATE_REASONS = frozenset({
+    "future_date", "today_date", "implausible_age_too_young", "implausible_age_too_old",
+})
+
+
+def _fuzzy_month_match(month_token: str) -> int | None:
+    """Resolve exact or unambiguous close-typo month token to 1..12, else None."""
+    tok = str(month_token or "").strip().casefold()
+    if not tok or tok in _NON_MONTH_DATE_WORDS:
+        return None
+    if tok in _MONTH_NAME_TO_NUM:
+        return _MONTH_NAME_TO_NUM[tok]
+    matches: list[tuple[int, float, int]] = []
+    for full_name, month_num in _FULL_MONTH_TO_NUM.items():
+        if abs(len(tok) - len(full_name)) > 2:
+            continue
+        dist = _damerau_levenshtein(tok, full_name)
+        ratio = difflib.SequenceMatcher(None, tok, full_name).ratio()
+        if (dist <= 1 and len(tok) >= 4) or (dist <= 2 and len(tok) >= 5 and ratio >= 0.72):
+            matches.append((dist, -ratio, month_num))
+    if not matches:
+        return None
+    matches.sort()
+    best_dist = matches[0][0]
+    best = {m_num for d, _r, m_num in matches if d == best_dist}
+    if len(best) != 1:
+        return None
+    return next(iter(best))
+
+
+def _fuzzy_date_typo_candidate(text: str) -> tuple[str | None, str | None]:
+    """Resolve missing-space or close month-typo date to ``(iso, None)`` or ``(None, reason)``."""
+    raw = str(text or "").strip().rstrip(".!").strip()
+    if not raw:
+        return None, None
+    stripped = _DATE_FILLER_PREFIX_RE.sub("", raw).strip() or raw
+    m = _STRICT_DATE_TYPO_DAY_FIRST_RE.match(stripped) or _STRICT_DATE_TYPO_MONTH_FIRST_RE.match(stripped)
+    if not m:
+        return None, None
+    month_num = _fuzzy_month_match(m.group("month"))
+    if month_num is None:
+        return None, None
+    try:
+        candidate = date(int(m.group("year")), month_num, int(m.group("day")))
+    except ValueError:
+        return None, None
+    parsed, reason = _parse_date(candidate.isoformat())
+    if parsed is not None and reason is None:
+        return parsed.isoformat(), None
+    if reason in _LAYER1_DATE_REASONS:
+        return None, reason
+    return None, None
+
+
+def _raw_input_mentions_date(raw_input: str, target: date) -> bool:
+    """Return True when raw_input contains a standard properly-spaced date equal to target."""
+    if not raw_input:
+        return False
+    for match in _STANDARD_DATE_SPAN_RE.finditer(raw_input):
+        parsed, reason = _parse_date(match.group(0).strip())
+        if parsed is not None and reason is None and parsed == target:
+            return True
+    return False
+
+
+def _extract_date_candidate_from_message(raw_input: str) -> str | None:
+    """Extract the first explicit or typo/missing-space date span from raw_input."""
+    if not raw_input:
+        return None
+    for match in _STRICT_EMBEDDED_DATE_RE.finditer(raw_input):
+        maybe_m = match.group("month_d") or match.group("month_m")
+        if maybe_m and maybe_m.casefold() in _NON_MONTH_DATE_WORDS:
+            continue
+        return match.group(0).strip()
+    return None
+
+
 def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldValidation:
     """Return a normalized value only when it passes deterministic checks."""
     if key not in CHATBOT_FIELDS:
@@ -1067,6 +1213,46 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
 
     if key == "date_of_birth":
         parsed, reason = _parse_date(text)
+        if _strict_validation_enabled():
+            if parsed is not None:
+                if raw_input and not _raw_input_mentions_date(raw_input, parsed):
+                    raw_cand = _extract_date_candidate_from_message(raw_input)
+                    if raw_cand:
+                        typo_iso, typo_reason = _fuzzy_date_typo_candidate(raw_cand)
+                        if typo_iso == parsed.isoformat():
+                            return FieldValidation(
+                                None, "possible_typo", details={"candidates": [typo_iso]}
+                            )
+                        if typo_reason in _LAYER1_DATE_REASONS:
+                            return FieldValidation(None, typo_reason)
+                return FieldValidation(parsed.isoformat(), None)
+            if reason in {"incomplete_or_unrecognized_date", "not_a_date"}:
+                stripped = _DATE_FILLER_PREFIX_RE.sub("", text).strip()
+                if stripped and stripped != text:
+                    p_stripped, r_stripped = _parse_date(stripped)
+                    if p_stripped is not None:
+                        if raw_input and not _raw_input_mentions_date(raw_input, p_stripped):
+                            raw_cand = _extract_date_candidate_from_message(raw_input)
+                            if raw_cand:
+                                typo_iso, _ = _fuzzy_date_typo_candidate(raw_cand)
+                                if typo_iso == p_stripped.isoformat():
+                                    return FieldValidation(
+                                        None, "possible_typo", details={"candidates": [typo_iso]}
+                                    )
+                        return FieldValidation(p_stripped.isoformat(), None)
+                    if r_stripped in (
+                        _LAYER1_DATE_REASONS
+                        | {"invalid_calendar_date", "two_digit_year", "incomplete_year"}
+                    ):
+                        return FieldValidation(None, r_stripped)
+                typo_iso, typo_reason = _fuzzy_date_typo_candidate(stripped or text)
+                if typo_iso is not None:
+                    return FieldValidation(
+                        None, "possible_typo", details={"candidates": [typo_iso]}
+                    )
+                if typo_reason in _LAYER1_DATE_REASONS:
+                    return FieldValidation(None, typo_reason)
+            return FieldValidation(None, reason)
         return FieldValidation(parsed.isoformat() if parsed else None, reason)
 
     if key == "emergency_contact_name" and text.casefold() in {
