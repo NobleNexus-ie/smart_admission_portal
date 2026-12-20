@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -26,40 +27,119 @@ if str(API_ROOT) not in sys.path:
 from evals.dataset_loader import DEFAULT_DATASET_PATH, partition_dataset
 from evals.evaluators import evaluate_case_result, summarize_results
 from evals.judge import LLMResponseJudge, summarize_judge_results
-from evals.runner import ChatbotEvalRunner, EvalMode, select_cases
+from evals.runner import ChatbotEvalRunner, EvalMode, controlled_candidates_for, select_cases
 
 
 def _upload_baseline_to_langsmith(
     report: dict[str, Any],
     *,
     dataset_name: str,
+    dataset_spec: Any | None = None,
+    tagged_cases: list[tuple[dict[str, Any], str, str]] | None = None,
+    run_results_by_case: list[Any] | None = None,
+    repeats: int = 1,
+    active_judge: LLMResponseJudge | None = None,
+    client: Any | None = None,
+    target_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Upload baseline dataset/summary metadata to LangSmith when explicitly requested."""
-    from evals.dataset_import import import_dataset_to_langsmith
-
-    return import_dataset_to_langsmith(
-        dataset_name=dataset_name,
-        upload=True,
+    """Upload baseline dataset and experiment results to LangSmith (additive/idempotent)."""
+    from evals.langsmith_experiments import (
+        build_dataset_example_payloads,
+        build_experiment_metadata,
+        build_experiment_name,
+        make_single_turn_upload_evaluators,
+        resolve_langsmith_client,
+        run_langsmith_experiment,
+        sync_dataset_examples,
     )
+
+    if dataset_spec is None or tagged_cases is None:
+        from evals.dataset_import import import_dataset
+
+        return import_dataset(
+            dataset_name=dataset_name,
+            dry_run=False,
+            client=client,
+        )
+
+    ls_client = resolve_langsmith_client(client)
+    meta = report["metadata"]
+    is_real = meta.get("mode") == EvalMode.REAL_PROVIDER.value
+    examples_payload = build_dataset_example_payloads(
+        tagged_cases,
+        include_controlled_candidates=not is_real,
+        candidate_fn=controlled_candidates_for if not is_real else None,
+    )
+
+    if target_fn is None:
+        if run_results_by_case is None:
+            return sync_dataset_examples(
+                client=ls_client,
+                dataset_spec=dataset_spec,
+                examples_payload=examples_payload,
+            )[2]
+        by_id = {r.case_id: dataclasses.asdict(r) for r in run_results_by_case}
+
+        def _replay_target(inputs: dict[str, Any]) -> dict[str, Any]:
+            return by_id[str(inputs["case_id"])]
+
+        target_fn = _replay_target
+
+    kind = "legacy-real" if is_real else "legacy-compliance"
+    model_name = meta.get("configured_primary_model", "gpt-4o-mini") if is_real else "controlled-candidate-stub"
+    est_cost = float(report.get("estimated_cost_usd", 0.0)) if is_real else 0.0
+    exp_meta = build_experiment_metadata(
+        prompt_hash=str(meta.get("prompt_hash", "")),
+        model=str(model_name),
+        repeats=repeats,
+        dataset_spec=dataset_spec,
+        estimated_cost_usd=est_cost,
+        agent_fallbacks_to_legacy=0,
+        git_commit=str(meta.get("code_revision", "unknown")),
+        configured_primary_model=str(meta.get("configured_primary_model", "gpt-4o-mini")),
+        configured_fallback_model=str(meta.get("configured_fallback_model", "gemini-2.5-flash")),
+    )
+    exp_name = build_experiment_name(
+        kind,
+        prompt_hash=str(meta.get("prompt_hash", "")),
+        git_commit=str(meta.get("code_revision", "unknown")),
+    )
+    receipt, _rows = run_langsmith_experiment(
+        target=target_fn,
+        client=ls_client,
+        dataset_spec=dataset_spec,
+        examples_payload=examples_payload,
+        evaluators=make_single_turn_upload_evaluators(trajectory=False, judge=active_judge),
+        experiment_name=exp_name,
+        metadata=exp_meta,
+        num_repetitions=repeats,
+    )
+    return receipt
 
 
 def run_baseline(
     *,
     mode: EvalMode | str = EvalMode.BACKEND_COMPLIANCE,
     dataset_path: Path = DEFAULT_DATASET_PATH,
+    tuning_dataset_path: Path | None = None,
     confirm_live: bool = False,
     enable_judge: bool = False,
     upload: bool = False,
+    repeats: int = 1,
     output_path: Path | None = None,
-    dataset_name: str = "veda-parent-chatbot-eval-v1",
+    dataset_name: str | None = None,
     judge: LLMResponseJudge | None = None,
     candidate_provider: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     call_langchain_override: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    langsmith_client: Any | None = None,
     case_ids: list[str] | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
     """Execute a baseline evaluation run and return the structured report."""
     resolved_mode = EvalMode(mode)
+
+    if repeats < 1:
+        raise ValueError("--repeats must be >= 1")
 
     if (
         resolved_mode == EvalMode.REAL_PROVIDER
@@ -76,45 +156,109 @@ def run_baseline(
             "unless a mocked LLMResponseJudge is injected."
         )
 
-    partition = partition_dataset(dataset_path)
-    cases = select_cases(partition.confirmed_safe, case_ids=case_ids, limit=limit)
+    from evals.langsmith_experiments import load_tagged_cases
+
+    dataset_spec, confirmed_tagged, _pending_tagged, _counts = load_tagged_cases(
+        dataset_path,
+        tuning_dataset_path,
+        dataset_name_override=dataset_name,
+    )
+    resolved_dataset_name = dataset_spec.dataset_name
+    cases = select_cases([t[0] for t in confirmed_tagged], case_ids=case_ids, limit=limit)
+    selected_ids = {case["id"] for case in cases}
+    selected_tagged = [t for t in confirmed_tagged if t[0]["id"] in selected_ids]
     cases_by_id = {case["id"]: case for case in cases}
 
     runner = ChatbotEvalRunner(
         mode=resolved_mode,
         confirm_live=confirm_live,
+        disable_langsmith_tracing=True,
         candidate_provider=candidate_provider,
         call_langchain_override=call_langchain_override,
     )
-    metadata, run_results = runner.run_dataset(cases, dataset_path=dataset_path)
-    evaluations = [
-        evaluate_case_result(case, actual)
-        for case, actual in zip(cases, run_results)
-    ]
-    report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
 
-    judge_summary: dict[str, Any] | None = None
-    if enable_judge:
-        active_judge = judge or LLMResponseJudge(confirm_live=confirm_live)
+    est_cost = 0.0
+    if resolved_mode == EvalMode.REAL_PROVIDER:
+        from app.config import get_settings
+        from evals.agent_eval import estimate_pre_run_cost_usd
 
-        async def _run_judge_all():
-            return [
-                await active_judge.evaluate_case(case, actual)
-                for case, actual in zip(cases, run_results)
-            ]
+        settings = get_settings()
+        est_model = (
+            str(settings.LLM_MODEL)
+            if str(getattr(settings, "OPENAI_API_KEY", "") or "").strip()
+            else str(settings.LLM_FALLBACK_MODEL)
+        )
+        est_cost = estimate_pre_run_cost_usd(len(cases), repeats, est_model)
 
-        judge_evals = asyncio.run(_run_judge_all())
-        judge_summary = summarize_judge_results(judge_evals)
+    active_judge = (judge or LLMResponseJudge(confirm_live=confirm_live)) if enable_judge else None
+    upload_receipt: dict[str, Any] | None = None
+
+    if upload:
+        from evals.runner import build_eval_metadata
+
+        metadata = build_eval_metadata(mode=resolved_mode, dataset_sha256=dataset_spec.dataset_sha256)
+        first_run_by_id: dict[str, Any] = {}
+        all_evaluations: list[Any] = []
+        all_judge_evals: list[Any] = []
+
+        def _live_target(inputs: dict[str, Any]) -> dict[str, Any]:
+            cid = str(inputs["case_id"])
+            case = cases_by_id[cid]
+            res = asyncio.run(runner.run_case_async(case))
+            if cid not in first_run_by_id:
+                first_run_by_id[cid] = res
+            all_evaluations.append(evaluate_case_result(case, res))
+            if active_judge is not None:
+                all_judge_evals.append(asyncio.run(active_judge.evaluate_case(case, res)))
+            return dataclasses.asdict(res)
+
+        placeholder_report = {
+            "metadata": dataclasses.asdict(metadata),
+            "estimated_cost_usd": round(est_cost, 6),
+        }
+        upload_receipt = _upload_baseline_to_langsmith(
+            placeholder_report,
+            dataset_name=resolved_dataset_name,
+            dataset_spec=dataset_spec,
+            tagged_cases=selected_tagged,
+            repeats=repeats,
+            active_judge=active_judge,
+            client=langsmith_client,
+            target_fn=_live_target,
+        )
+        run_results = [first_run_by_id[c["id"]] for c in cases if c["id"] in first_run_by_id]
+        evaluations = all_evaluations
+        report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
+        judge_summary = summarize_judge_results(all_judge_evals) if enable_judge else None
+    else:
+        metadata, run_results = runner.run_dataset(cases, dataset_path=dataset_path)
+        evaluations = [
+            evaluate_case_result(case, actual)
+            for case, actual in zip(cases, run_results)
+        ]
+        report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
+        judge_summary = None
+        if enable_judge and active_judge is not None:
+            async def _run_judge_all():
+                return [
+                    await active_judge.evaluate_case(case, actual)
+                    for case, actual in zip(cases, run_results)
+                ]
+
+            judge_evals = asyncio.run(_run_judge_all())
+            judge_summary = summarize_judge_results(judge_evals)
 
     report["dry_run"] = not upload
     report["upload_status"] = "skipped_dry_run"
     report["judge_enabled"] = bool(enable_judge)
     report["judge_results"] = judge_summary
+    report["repeats"] = repeats
+    report["dataset_name"] = resolved_dataset_name
+    if resolved_mode == EvalMode.REAL_PROVIDER:
+        report["estimated_cost_usd"] = round(est_cost, 6)
 
     if upload:
-        report["upload_receipt"] = _upload_baseline_to_langsmith(
-            report, dataset_name=dataset_name
-        )
+        report["upload_receipt"] = upload_receipt
         report["upload_status"] = "uploaded"
 
     if output_path is not None:
@@ -150,7 +294,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--upload",
         action="store_true",
         default=False,
-        help="Upload dataset/baseline to LangSmith (disabled by default; dry-run).",
+        help="Upload dataset/experiment to LangSmith (disabled by default; dry-run).",
+    )
+    parser.add_argument(
+        "--dry-run-upload",
+        action="store_true",
+        default=False,
+        help="Print LangSmith dataset/experiment upload plan with zero network or LLM calls.",
     )
     parser.add_argument(
         "--dataset",
@@ -159,9 +309,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Path to the JSONL evaluation dataset.",
     )
     parser.add_argument(
+        "--tuning-dataset",
+        type=Path,
+        default=None,
+        help="Optional second JSONL dataset (e.g. evals/agent_tuning_dataset.jsonl) for the 46-case run.",
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of repetitions per case (default: 1).",
+    )
+    parser.add_argument(
         "--dataset-name",
-        default="veda-parent-chatbot-eval-v1",
-        help="Target LangSmith dataset name when --upload is passed.",
+        default=None,
+        help="Optional target LangSmith dataset name override (defaults to veda-parent-chatbot-confirmed-v1 or veda-parent-chatbot-46-v1 for 46-case).",
     )
     parser.add_argument(
         "--output",
@@ -190,9 +352,80 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_baseline_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
+    from app.config import get_settings
+    from evals.agent_eval import estimate_pre_run_cost_usd
+    from evals.dataset_loader import compute_prompt_hash, get_source_revision
+    from evals.langsmith_experiments import (
+        build_dry_run_upload_plan,
+        build_experiment_metadata,
+        build_experiment_name,
+        feedback_keys_summary,
+        load_tagged_cases,
+    )
+
+    spec, confirmed_tagged, _pending, counts = load_tagged_cases(
+        args.dataset,
+        args.tuning_dataset,
+        dataset_name_override=args.dataset_name,
+    )
+    cases = [t[0] for t in confirmed_tagged]
+    if args.case_ids or args.limit is not None:
+        cases = select_cases(cases, case_ids=args.case_ids, limit=args.limit)
+
+    settings = get_settings()
+    is_real = args.mode == EvalMode.REAL_PROVIDER.value
+    primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+    fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+    prompt_hash = compute_prompt_hash()
+    git_commit = get_source_revision()
+    kind = "legacy-real" if is_real else "legacy-compliance"
+    est_cost = estimate_pre_run_cost_usd(len(cases), args.repeats, primary_model) if is_real else 0.0
+    pf_keys, info_keys = feedback_keys_summary(
+        trajectory=False,
+        judge_enabled=bool(args.enable_judge),
+    )
+    return build_dry_run_upload_plan(
+        dataset_spec=spec,
+        example_count=len(cases),
+        counts=counts,
+        experiments=[{
+            "kind": kind,
+            "experiment_name": build_experiment_name(kind, prompt_hash=prompt_hash, git_commit=git_commit),
+            "num_repetitions": args.repeats,
+            "metadata": build_experiment_metadata(
+                prompt_hash=prompt_hash,
+                model=primary_model if is_real else "controlled-candidate-stub",
+                repeats=args.repeats,
+                dataset_spec=spec,
+                estimated_cost_usd=est_cost,
+                agent_fallbacks_to_legacy=0,
+                git_commit=git_commit,
+                configured_primary_model=primary_model,
+                configured_fallback_model=fallback_model,
+            ),
+            "pass_fail_feedback_keys": pf_keys,
+            "informational_feedback_keys": info_keys,
+        }],
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.dry_run_upload:
+        from evals.langsmith_experiments import format_dry_run_upload_plan
+
+        plan = _build_baseline_dry_run_plan(args)
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(format_dry_run_upload_plan(plan))
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        return 0
 
     if args.mode == EvalMode.REAL_PROVIDER.value and not args.confirm_live:
         parser.error("--mode real_provider requires --confirm-live.")
@@ -203,9 +436,11 @@ def main(argv: list[str] | None = None) -> int:
         report = run_baseline(
             mode=args.mode,
             dataset_path=args.dataset,
+            tuning_dataset_path=args.tuning_dataset,
             confirm_live=args.confirm_live,
             enable_judge=args.enable_judge,
             upload=args.upload,
+            repeats=args.repeats,
             output_path=args.output,
             dataset_name=args.dataset_name,
             case_ids=args.case_ids,
@@ -230,6 +465,12 @@ def main(argv: list[str] | None = None) -> int:
             f"cases={report['total_cases']} "
             f"passed={report['overall_passed']} failed={report['overall_failed']}"
         )
+        if report.get("upload_receipt") and isinstance(report["upload_receipt"], dict) and report["upload_receipt"].get("experiment_name"):
+            rec = report["upload_receipt"]
+            print(
+                f"LangSmith experiment: {rec['experiment_name']} "
+                f"(dataset={rec.get('dataset_name')}, num_repetitions={rec.get('num_repetitions', 1)})"
+            )
         print("Per-category results:")
         for cat, counts in sorted(report["by_category"].items()):
             print(

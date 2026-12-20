@@ -821,6 +821,7 @@ def format_real_eval_text_report(report: dict[str, Any]) -> str:
         f"Real Agent Eval | cases={report.get('confirmed_safe_cases_run', 0)} "
         f"repeats={report.get('repeats', 1)} "
         f"strict_validation={report.get('confirm_strict_validation', False)} "
+        f"intl_phone_validation={report.get('intl_phone_validation', False)} "
         f"stopped_early={report.get('stopped_early', False)}"
     )
     if report.get("stop_reason"):
@@ -845,6 +846,12 @@ def format_real_eval_text_report(report: dict[str, Any]) -> str:
         lines.append(f"Agent fallbacks to legacy: {fb_count} (cases={fb_cases})")
     else:
         lines.append(f"Agent fallbacks to legacy: {fb_count}")
+    ls_exp = report.get("langsmith_experiment")
+    if isinstance(ls_exp, dict) and ls_exp.get("experiment_name"):
+        lines.append(
+            f"LangSmith experiment: {ls_exp['experiment_name']} "
+            f"(dataset={ls_exp.get('dataset_name')}, num_repetitions={ls_exp.get('num_repetitions', 1)})"
+        )
     lines.append("Per-metric pass counts:")
     total_runs = report.get("confirmed_safe_runs_completed", 0)
     for key, count in sorted((report.get("per_metric_pass_counts") or {}).items()):
@@ -899,9 +906,13 @@ def run_real_agent_eval(
     max_cost_usd: float = 0.25,
     include_policy_pending: bool = False,
     upload: bool = False,
+    dataset_name: str | None = None,
+    disable_langsmith_tracing: bool = True,
+    langsmith_client: Any | None = None,
     natural_judge: bool = False,
     confirm_single_word_name: bool = False,
     confirm_strict_validation: bool = False,
+    intl_phone_validation: bool = False,
     natural_judge_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Run real-model agent eval with budget cap and legacy comparison."""
@@ -972,8 +983,346 @@ def run_real_agent_eval(
     )
     agent_runner = RealAgentEvalRunner(
         confirm_live=confirm_live,
-        disable_langsmith_tracing=not upload,
+        disable_langsmith_tracing=disable_langsmith_tracing,
     )
+
+    def _run_upload_experiment(prompt_hash: str) -> dict[str, Any]:
+        from evals.judge import summarize_natural_judge_results
+        from evals.langsmith_experiments import (
+            build_dataset_example_payloads,
+            build_experiment_metadata,
+            build_experiment_name,
+            load_tagged_cases,
+            make_single_turn_upload_evaluators,
+            resolve_langsmith_client,
+            run_langsmith_experiment,
+        )
+
+        spec, confirmed_tagged, pending_tagged, _counts = load_tagged_cases(
+            dataset_path,
+            tuning_dataset_path,
+            dataset_name_override=dataset_name,
+        )
+        selected_ids = {c["id"] for c in selected_confirmed}
+        selected_confirmed_tagged = [t for t in confirmed_tagged if t[0]["id"] in selected_ids]
+        selected_pending_ids = {c["id"] for c in selected_pending}
+        selected_pending_tagged = [t for t in pending_tagged if t[0]["id"] in selected_pending_ids]
+
+        client = resolve_langsmith_client(langsmith_client)
+        examples_payload = build_dataset_example_payloads(selected_confirmed_tagged)
+        exp_name = build_experiment_name("agent-real", prompt_hash=prompt_hash)
+        init_meta = build_experiment_metadata(
+            prompt_hash=prompt_hash,
+            model=est_model,
+            repeats=repeats,
+            dataset_spec=spec,
+            estimated_cost_usd=pre_selected_usd,
+            agent_fallbacks_to_legacy=0,
+            configured_primary_model=primary_model,
+            configured_fallback_model=fallback_model,
+        )
+
+        state: dict[str, Any] = {
+            "total_in": 0,
+            "total_out": 0,
+            "total_tok": 0,
+            "total_tools": 0,
+            "total_cost": 0.0,
+            "models_used": [],
+            "stopped_early": False,
+            "stop_reason": None,
+            "per_case_runs": [],
+            "proposed_values_by_case": {},
+            "matched_legacy": [],
+            "beat_legacy": [],
+            "real_failures": [],
+            "metric_totals": {},
+            "informational_metric_totals": {},
+            "natural_judge_results": [],
+            "agent_fallbacks_to_legacy": 0,
+            "agent_fallback_case_ids": [],
+            "agent_fallback_counts_by_case": {},
+            "legacy_eval_by_id": {},
+            "rep_counts": {},
+            "repeat_records_by_id": {},
+        }
+        cases_by_id = {c["id"]: c for c in selected_confirmed}
+
+        def _target(inputs: dict[str, Any]) -> dict[str, Any]:
+            cid = str(inputs["case_id"])
+            case = cases_by_id[cid]
+            rep = state["rep_counts"].get(cid, 0) + 1
+            state["rep_counts"][cid] = rep
+
+            if cid not in state["legacy_eval_by_id"]:
+                legacy_res = asyncio.run(legacy_runner.run_case_async(case))
+                state["legacy_eval_by_id"][cid] = evaluate_case_result(case, legacy_res)
+            legacy_eval = state["legacy_eval_by_id"][cid]
+
+            if state["total_cost"] >= max_cost_usd:
+                state["stopped_early"] = True
+                state["stop_reason"] = (
+                    f"max_cost_usd_exceeded (${state['total_cost']:.6f} >= ${max_cost_usd:.4f})"
+                )
+                return {
+                    "case_id": cid,
+                    "mode": EvalMode.REAL_PROVIDER.value,
+                    "status_code": 0,
+                    "response_text": "",
+                    "topic_before": case.get("input", {}).get("current_topic", "student_details"),
+                    "topic_after": case.get("input", {}).get("current_topic", "student_details"),
+                    "status_before": "active",
+                    "status_after": "active",
+                    "state_before": copy.deepcopy(case.get("input", {}).get("application_data", {})),
+                    "state_after": copy.deepcopy(case.get("input", {}).get("application_data", {})),
+                    "raw_db_application_data_after": copy.deepcopy(case.get("input", {}).get("application_data", {})),
+                    "missing_mandatory": [],
+                    "missing_optional": [],
+                    "extracted_candidates": {},
+                    "accepted_fields": {},
+                    "rejected_fields": {},
+                    "validation_reasons": {},
+                    "required_checks": [],
+                    "state_transitions": [],
+                    "provider_attempts": [],
+                    "final_provider": None,
+                    "llm_called": False,
+                    "llm_claimed_topic_complete": None,
+                    "stopped_early": True,
+                }
+
+            agent_res = asyncio.run(agent_runner.run_case_async(case))
+            scored = _score_real_agent_case(case, agent_res)
+
+            case_models = list(agent_res.models_used)
+            for m in case_models:
+                if m and m not in state["models_used"]:
+                    state["models_used"].append(m)
+            cost_model = case_models[-1] if case_models else est_model
+            case_cost = estimate_cost_usd(agent_res.input_tokens, agent_res.output_tokens, cost_model)
+
+            state["total_in"] += agent_res.input_tokens
+            state["total_out"] += agent_res.output_tokens
+            state["total_tok"] += agent_res.total_tokens
+            state["total_tools"] += len(agent_res.tool_names)
+            state["total_cost"] += case_cost
+
+            for mk, mv in scored["scores"].items():
+                state["metric_totals"][mk] = state["metric_totals"].get(mk, 0) + mv
+            for imk, imv in scored["informational_scores"].items():
+                state["informational_metric_totals"][imk] = (
+                    state["informational_metric_totals"].get(imk, 0) + imv
+                )
+
+            if agent_res.agent_failed:
+                state["agent_fallbacks_to_legacy"] += 1
+                if cid not in state["agent_fallback_case_ids"]:
+                    state["agent_fallback_case_ids"].append(cid)
+                state["agent_fallback_counts_by_case"][cid] = (
+                    state["agent_fallback_counts_by_case"].get(cid, 0) + 1
+                )
+
+            if agent_res.proposed_values:
+                pv_key = cid if repeats == 1 else f"{cid}#r{rep}"
+                state["proposed_values_by_case"][pv_key] = dict(agent_res.proposed_values)
+
+            out_dict = dataclasses.asdict(agent_res)
+            repeat_rec = {
+                "case_id": cid,
+                "repeat": rep,
+                "agent_passed": scored["overall_pass"],
+                "legacy_passed": legacy_eval.overall_pass,
+                "agent_failed": bool(agent_res.agent_failed),
+                "failing_metrics": scored["failing_metrics"],
+                "failure_reasons": scored["failure_reasons"],
+                "informational_scores": dict(scored["informational_scores"]),
+                "field_names": scored["field_names"],
+                "proposed_values": dict(agent_res.proposed_values),
+                "rejections": {
+                    **dict(agent_res.agent_rejections),
+                    **dict(agent_res.validation_reasons),
+                },
+                "reply": agent_res.response_text,
+                "tool_names": list(agent_res.tool_names),
+                "models_used": case_models,
+                "tokens": {
+                    "input_tokens": agent_res.input_tokens,
+                    "output_tokens": agent_res.output_tokens,
+                    "total_tokens": agent_res.total_tokens,
+                },
+                "estimated_cost_usd": round(case_cost, 6),
+            }
+            if judge_inst is not None:
+                nj_res = asyncio.run(judge_inst.evaluate_case(case, agent_res))
+                state["natural_judge_results"].append(nj_res)
+                nj_payload = {
+                    "scores": dict(nj_res.scores),
+                    "overall_score": nj_res.overall_score,
+                    "passed": nj_res.passed,
+                    "reasons": dict(nj_res.reasons),
+                    "error": nj_res.error,
+                }
+                repeat_rec["natural_judge"] = nj_payload
+                out_dict["natural_judge"] = nj_payload
+
+            state["per_case_runs"].append(repeat_rec)
+            state["repeat_records_by_id"].setdefault(cid, []).append(repeat_rec)
+            if not scored["overall_pass"]:
+                state["real_failures"].append({
+                    "case_id": cid,
+                    "repeat": rep,
+                    "failing_metrics": scored["failing_metrics"],
+                    "field_names": scored["field_names"],
+                    "legacy_passed": legacy_eval.overall_pass,
+                    "proposed_values": dict(agent_res.proposed_values),
+                    "failure_reasons": scored["failure_reasons"],
+                })
+            return out_dict
+
+        def _finalize_meta(base_meta: dict[str, Any]) -> dict[str, Any]:
+            updated = dict(base_meta)
+            updated["estimated_cost_usd"] = round(state["total_cost"], 6)
+            updated["agent_fallbacks_to_legacy"] = int(state["agent_fallbacks_to_legacy"])
+            updated["Agent fallbacks to legacy"] = int(state["agent_fallbacks_to_legacy"])
+            updated["models_used"] = list(state["models_used"])
+            updated["model"] = state["models_used"][-1] if state["models_used"] else est_model
+            return updated
+
+        receipt, _rows = run_langsmith_experiment(
+            target=_target,
+            client=client,
+            dataset_spec=spec,
+            examples_payload=examples_payload,
+            evaluators=make_single_turn_upload_evaluators(
+                trajectory=True,
+                natural_judge=judge_inst,
+            ),
+            experiment_name=exp_name,
+            metadata=init_meta,
+            num_repetitions=repeats,
+            finalize_metadata_fn=_finalize_meta,
+        )
+
+        for case in selected_confirmed:
+            cid = case["id"]
+            repeat_records = state["repeat_records_by_id"].get(cid, [])
+            legacy_eval = state["legacy_eval_by_id"].get(cid)
+            if repeat_records and legacy_eval is not None and all(r["agent_passed"] for r in repeat_records):
+                if legacy_eval.overall_pass:
+                    state["matched_legacy"].append({
+                        "case_id": cid,
+                        "field_names": repeat_records[-1]["field_names"],
+                    })
+                else:
+                    state["beat_legacy"].append({
+                        "case_id": cid,
+                        "field_names": repeat_records[-1]["field_names"],
+                        "legacy_failure_reasons": list(legacy_eval.failure_reasons),
+                    })
+
+        policy_pending_info: list[dict[str, Any]] = []
+        for case, _src_file, _src_sha in selected_pending_tagged:
+            if state["stopped_early"]:
+                break
+            if state["total_cost"] >= max_cost_usd:
+                state["stopped_early"] = True
+                state["stop_reason"] = (
+                    f"max_cost_usd_exceeded (${state['total_cost']:.6f} >= ${max_cost_usd:.4f})"
+                )
+                break
+            agent_res = asyncio.run(agent_runner.run_case_async(case))
+            if agent_res.agent_failed:
+                pp_cid = case["id"]
+                state["agent_fallbacks_to_legacy"] += 1
+                if pp_cid not in state["agent_fallback_case_ids"]:
+                    state["agent_fallback_case_ids"].append(pp_cid)
+                state["agent_fallback_counts_by_case"][pp_cid] = (
+                    state["agent_fallback_counts_by_case"].get(pp_cid, 0) + 1
+                )
+            case_models = list(agent_res.models_used)
+            for m in case_models:
+                if m and m not in state["models_used"]:
+                    state["models_used"].append(m)
+            case_cost = estimate_cost_usd(
+                agent_res.input_tokens,
+                agent_res.output_tokens,
+                case_models[-1] if case_models else est_model,
+            )
+            state["total_in"] += agent_res.input_tokens
+            state["total_out"] += agent_res.output_tokens
+            state["total_tok"] += agent_res.total_tokens
+            state["total_tools"] += len(agent_res.tool_names)
+            state["total_cost"] += case_cost
+            if agent_res.proposed_values:
+                state["proposed_values_by_case"][case["id"]] = dict(agent_res.proposed_values)
+            policy_pending_info.append({
+                "case_id": case["id"],
+                "rule_status": case.get("rule_status"),
+                "topic_before": agent_res.topic_before,
+                "topic_after": agent_res.topic_after,
+                "field_names": sorted(
+                    set(case.get("expected", {}).get("candidate_fields", {}).keys())
+                    | set(agent_res.proposed_values.keys())
+                    | set(agent_res.accepted_fields.keys())
+                ),
+                "proposed_values": dict(agent_res.proposed_values),
+                "tool_names": list(agent_res.tool_names),
+                "agent_failed": bool(agent_res.agent_failed),
+                "estimated_cost_usd": round(case_cost, 6),
+            })
+
+        return {
+            "generated_utc": datetime.now(timezone.utc).isoformat(),
+            "agent_model_mode": "real",
+            "uploaded_to_langsmith": True,
+            "langsmith_experiment": receipt,
+            "confirm_single_word_name": bool(confirm_single_word_name),
+            "confirm_strict_validation": bool(confirm_strict_validation),
+            "intl_phone_validation": bool(intl_phone_validation),
+            "repeats": repeats,
+            "max_cost_usd": max_cost_usd,
+            "stopped_early": state["stopped_early"],
+            "stop_reason": state["stop_reason"],
+            "confirmed_safe_cases_selected": len(selected_confirmed),
+            "confirmed_safe_cases_run": len({r["case_id"] for r in state["per_case_runs"]}),
+            "confirmed_safe_runs_completed": len(state["per_case_runs"]),
+            "agent_fallbacks_to_legacy": state["agent_fallbacks_to_legacy"],
+            "agent_fallback_case_ids": state["agent_fallback_case_ids"],
+            "agent_fallback_counts_by_case": state["agent_fallback_counts_by_case"],
+            "per_metric_pass_counts": dict(sorted(state["metric_totals"].items())),
+            "informational_metric_pass_counts": dict(sorted(state["informational_metric_totals"].items())),
+            "natural_judge_summary": (
+                summarize_natural_judge_results(state["natural_judge_results"])
+                if state["natural_judge_results"]
+                else None
+            ),
+            "matched_legacy": state["matched_legacy"],
+            "beat_legacy": state["beat_legacy"],
+            "real_failures": state["real_failures"],
+            "proposed_values": state["proposed_values_by_case"],
+            "policy_pending_informational": policy_pending_info,
+            "models": {
+                "configured_primary": primary_model,
+                "configured_fallback": fallback_model,
+                "models_used": state["models_used"],
+            },
+            "prompt_hash": prompt_hash,
+            "tool_calls_total": state["total_tools"],
+            "token_totals": {
+                "input_tokens": state["total_in"],
+                "output_tokens": state["total_out"],
+                "total_tokens": state["total_tok"],
+            },
+            "estimated_cost_usd": round(state["total_cost"], 6),
+            "pre_run_estimate": {
+                "selected_run_usd": round(pre_selected_usd, 6),
+                "full_run_usd": round(pre_full_usd, 6),
+                "selected_cases": len(selected_confirmed) + len(selected_pending),
+                "full_run_cases": len(confirmed_all),
+                "repeats": repeats,
+            },
+            "runs": state["per_case_runs"],
+        }
 
     async def _execute() -> dict[str, Any]:
         total_in = 0
@@ -1158,6 +1507,7 @@ def run_real_agent_eval(
             "uploaded_to_langsmith": bool(upload),
             "confirm_single_word_name": bool(confirm_single_word_name),
             "confirm_strict_validation": bool(confirm_strict_validation),
+            "intl_phone_validation": bool(intl_phone_validation),
             "repeats": repeats,
             "max_cost_usd": max_cost_usd,
             "stopped_early": stopped_early,
@@ -1205,15 +1555,21 @@ def run_real_agent_eval(
 
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
     prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
+    prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
     if confirm_single_word_name:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
     if confirm_strict_validation:
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
+    if intl_phone_validation:
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
     try:
+        if upload:
+            return _run_upload_experiment(compute_agent_prompt_hash())
         return asyncio.run(_execute())
     finally:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1228,10 +1584,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cost-usd", type=float, default=0.25, help="Budget cap in USD for real mode (default: 0.25).")
     p.add_argument("--include-policy-pending", action="store_true", help="Also run policy-pending cases as informational.")
     p.add_argument("--upload", action="store_true", help="Upload experiments to LangSmith (default: local only).")
+    p.add_argument("--dry-run-upload", action="store_true", help="Print LangSmith dataset/experiment upload plan with zero network or LLM calls.")
+    p.add_argument("--dataset-name", default=None, help="Optional LangSmith dataset name override.")
     p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls (real agent or LLM judge).")
     p.add_argument("--natural-judge", action="store_true", help="Opt in to informational NaturalConvJudge (requires --confirm-live).")
     p.add_argument("--confirm-single-word-name", action="store_true", help="Enable AGENT_CONFIRM_SINGLE_WORD_NAME=True for this run.")
     p.add_argument("--confirm-strict-validation", action="store_true", help="Enable AGENT_STRICT_FIELD_VALIDATION=True for this run.")
+    p.add_argument("--intl-phone-validation", action="store_true", help="Enable AGENT_INTL_PHONE_VALIDATION=True for this run.")
     p.add_argument("--report", type=Path, help="Write JSON report here.")
     p.add_argument("--text-report", type=Path, help="Write short text report here.")
     p.add_argument("--check-baseline", type=Path, help="Fail if pass counts regress vs this JSON.")
@@ -1239,8 +1598,134 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _build_agent_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
+    from app.config import get_settings
+    from evals.langsmith_experiments import (
+        build_dry_run_upload_plan,
+        build_experiment_metadata,
+        build_experiment_name,
+        feedback_keys_summary,
+        load_tagged_cases,
+    )
+
+    settings = get_settings()
+    prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
+    prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
+    if args.confirm_single_word_name:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    if args.confirm_strict_validation:
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
+    if args.intl_phone_validation:
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
+    try:
+        tuning_path = (
+            Path(args.tuning_dataset)
+            if args.agent_model == "real" and str(args.tuning_dataset or "").strip()
+            else None
+        )
+        spec, confirmed_tagged, _pending_tagged, counts = load_tagged_cases(
+            args.dataset,
+            tuning_path,
+            dataset_name_override=args.dataset_name,
+        )
+        confirmed = [t[0] for t in confirmed_tagged]
+        if args.case_ids or args.limit is not None:
+            confirmed = select_cases(confirmed, case_ids=args.case_ids, limit=args.limit)
+        prompt_hash = compute_agent_prompt_hash()
+        primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+        fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+        if args.agent_model == "real":
+            est_cost = estimate_pre_run_cost_usd(len(confirmed), args.repeats, primary_model)
+            pf_keys, info_keys = feedback_keys_summary(
+                trajectory=True,
+                natural_judge_enabled=args.natural_judge,
+            )
+            experiments = [{
+                "kind": "agent-real",
+                "experiment_name": build_experiment_name("agent-real", prompt_hash=prompt_hash),
+                "num_repetitions": args.repeats,
+                "metadata": build_experiment_metadata(
+                    prompt_hash=prompt_hash,
+                    model=primary_model,
+                    repeats=args.repeats,
+                    dataset_spec=spec,
+                    estimated_cost_usd=est_cost,
+                    agent_fallbacks_to_legacy=0,
+                    configured_primary_model=primary_model,
+                    configured_fallback_model=fallback_model,
+                ),
+                "pass_fail_feedback_keys": pf_keys,
+                "informational_feedback_keys": info_keys,
+            }]
+        else:
+            agent_pf, agent_info = feedback_keys_summary(
+                trajectory=True,
+                judge_enabled=bool(args.confirm_live),
+            )
+            pipe_pf, pipe_info = feedback_keys_summary(
+                trajectory=False,
+                judge_enabled=bool(args.confirm_live),
+            )
+            experiments = [
+                {
+                    "kind": "agent-mocked",
+                    "experiment_name": build_experiment_name("agent-mocked", prompt_hash=prompt_hash),
+                    "num_repetitions": args.repeats,
+                    "metadata": build_experiment_metadata(
+                        prompt_hash=prompt_hash,
+                        model="scripted-fake-eval-model",
+                        repeats=args.repeats,
+                        dataset_spec=spec,
+                        estimated_cost_usd=0.0,
+                        agent_fallbacks_to_legacy=0,
+                        configured_primary_model=primary_model,
+                        configured_fallback_model=fallback_model,
+                    ),
+                    "pass_fail_feedback_keys": agent_pf,
+                    "informational_feedback_keys": agent_info,
+                },
+                {
+                    "kind": "pipeline-mocked",
+                    "experiment_name": build_experiment_name("pipeline-mocked", prompt_hash=prompt_hash),
+                    "num_repetitions": args.repeats,
+                    "metadata": build_experiment_metadata(
+                        prompt_hash=prompt_hash,
+                        model="controlled-candidate-stub",
+                        repeats=args.repeats,
+                        dataset_spec=spec,
+                        estimated_cost_usd=0.0,
+                        agent_fallbacks_to_legacy=0,
+                        configured_primary_model=primary_model,
+                        configured_fallback_model=fallback_model,
+                    ),
+                    "pass_fail_feedback_keys": pipe_pf,
+                    "informational_feedback_keys": pipe_info,
+                },
+            ]
+        return build_dry_run_upload_plan(
+            dataset_spec=spec,
+            example_count=len(confirmed),
+            counts=counts,
+            experiments=experiments,
+        )
+    finally:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.dry_run_upload:
+        from evals.langsmith_experiments import format_dry_run_upload_plan
+
+        plan = _build_agent_dry_run_plan(args)
+        print(format_dry_run_upload_plan(plan))
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        return 0
     if args.natural_judge and not args.confirm_live:
         print("ERROR: --natural-judge requires --confirm-live to prevent accidental live LLM API calls.", file=sys.stderr)
         return 2
@@ -1257,9 +1742,11 @@ def main(argv: list[str] | None = None) -> int:
                 max_cost_usd=args.max_cost_usd,
                 include_policy_pending=args.include_policy_pending,
                 upload=args.upload,
+                dataset_name=args.dataset_name,
                 natural_judge=args.natural_judge,
                 confirm_single_word_name=args.confirm_single_word_name,
                 confirm_strict_validation=args.confirm_strict_validation,
+                intl_phone_validation=args.intl_phone_validation,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -1289,21 +1776,110 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
     prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
+    prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
     if args.confirm_single_word_name:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
     if args.confirm_strict_validation:
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
+    if args.intl_phone_validation:
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
     fallback_case_ids: list[str] = []
+    upload_receipts: dict[str, Any] = {}
     try:
         agent_target, pipeline_target = make_targets(agent_fallback_case_ids=fallback_case_ids)
-        examples = build_examples(records, controlled_candidates_for)
-        agent = run_experiment(agent_target, examples, make_evaluators(trajectory=True, judge=judge),
-                               EXPERIMENT_AGENT, args.upload)
-        pipeline = run_experiment(pipeline_target, examples, make_evaluators(trajectory=False, judge=judge),
-                                  EXPERIMENT_PIPELINE, args.upload)
+        if args.upload:
+            from evals.langsmith_experiments import (
+                INFO_FEEDBACK_PREFIX,
+                build_dataset_example_payloads,
+                build_experiment_metadata,
+                build_experiment_name,
+                load_tagged_cases,
+                make_single_turn_upload_evaluators,
+                resolve_langsmith_client,
+                run_langsmith_experiment,
+            )
+
+            spec, confirmed_tagged, _pending, _counts = load_tagged_cases(
+                args.dataset,
+                dataset_name_override=args.dataset_name,
+            )
+            selected_ids = {r["id"] for r in records}
+            selected_tagged = [t for t in confirmed_tagged if t[0]["id"] in selected_ids]
+            examples_payload = build_dataset_example_payloads(
+                selected_tagged,
+                include_controlled_candidates=True,
+                candidate_fn=controlled_candidates_for,
+            )
+            client = resolve_langsmith_client()
+            prompt_hash = compute_agent_prompt_hash()
+            agent_receipt, agent_rows = run_langsmith_experiment(
+                target=agent_target,
+                client=client,
+                dataset_spec=spec,
+                examples_payload=examples_payload,
+                evaluators=make_single_turn_upload_evaluators(trajectory=True, judge=judge),
+                experiment_name=build_experiment_name("agent-mocked", prompt_hash=prompt_hash),
+                metadata=build_experiment_metadata(
+                    prompt_hash=prompt_hash,
+                    model="scripted-fake-eval-model",
+                    repeats=args.repeats,
+                    dataset_spec=spec,
+                    estimated_cost_usd=0.0,
+                    agent_fallbacks_to_legacy=0,
+                ),
+                num_repetitions=args.repeats,
+                finalize_metadata_fn=lambda m: {
+                    **m,
+                    "agent_fallbacks_to_legacy": len(fallback_case_ids),
+                    "Agent fallbacks to legacy": len(fallback_case_ids),
+                },
+            )
+            pipeline_receipt, pipeline_rows = run_langsmith_experiment(
+                target=pipeline_target,
+                client=client,
+                dataset_spec=spec,
+                examples_payload=examples_payload,
+                evaluators=make_single_turn_upload_evaluators(trajectory=False, judge=judge),
+                experiment_name=build_experiment_name("pipeline-mocked", prompt_hash=prompt_hash),
+                metadata=build_experiment_metadata(
+                    prompt_hash=prompt_hash,
+                    model="controlled-candidate-stub",
+                    repeats=args.repeats,
+                    dataset_spec=spec,
+                    estimated_cost_usd=0.0,
+                    agent_fallbacks_to_legacy=0,
+                ),
+                num_repetitions=args.repeats,
+            )
+            upload_receipts = {"agent": agent_receipt, "pipeline": pipeline_receipt}
+
+            def _rows_to_per_case(rows: list[Any]) -> dict[str, dict[str, Any]]:
+                out_map: dict[str, dict[str, Any]] = {}
+                for row in rows:
+                    cid = row["example"].inputs["case_id"]
+                    scores = {}
+                    for r in row["evaluation_results"]["results"]:
+                        key = str(r.key)
+                        if key.startswith(INFO_FEEDBACK_PREFIX):
+                            base_key = key[len(INFO_FEEDBACK_PREFIX):]
+                            if base_key in INFORMATIONAL_METRIC_KEYS:
+                                key = base_key
+                        scores[key] = r.score
+                    out_map[cid] = scores
+                return out_map
+
+            agent = _rows_to_per_case(agent_rows)
+            pipeline = _rows_to_per_case(pipeline_rows)
+        else:
+            examples = build_examples(records, controlled_candidates_for)
+            agent = run_experiment(agent_target, examples, make_evaluators(trajectory=True, judge=judge),
+                                   EXPERIMENT_AGENT, False)
+            pipeline = run_experiment(pipeline_target, examples, make_evaluators(trajectory=False, judge=judge),
+                                      EXPERIMENT_PIPELINE, False)
     finally:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
 
     shared = [
         k
@@ -1313,6 +1889,13 @@ def main(argv: list[str] | None = None) -> int:
     report = build_shadow_report(
         agent, pipeline, shared, agent_fallback_case_ids=fallback_case_ids
     )
+    if upload_receipts:
+        report["langsmith_experiments"] = upload_receipts
+        print(
+            f"LangSmith experiments: agent={upload_receipts['agent']['experiment_name']} "
+            f"pipeline={upload_receipts['pipeline']['experiment_name']} "
+            f"(dataset={upload_receipts['agent']['dataset_name']})"
+        )
     counts = report["pass_counts"]
     print(f"cases={report['total_cases']} match={report['matches']} mismatch={report['mismatches']}")
     fb_count = report["agent_fallbacks_to_legacy"]

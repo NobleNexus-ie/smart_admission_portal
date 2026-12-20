@@ -384,6 +384,22 @@ class _BaseMultiTurnRunner:
                                 and not raw_after.get("_pending_confirmation")
                             ):
                                 capture.extracted_candidates.setdefault(p_field, state_after[p_field])
+                        if (
+                            turn_rec is None
+                            and state_after != state_before
+                        ):
+                            for fname, sval in state_after.items():
+                                if state_before.get(fname) != sval:
+                                    capture.extracted_candidates.setdefault(fname, sval)
+                        if (
+                            isinstance(raw_before.get("_single_word_name_candidate"), dict)
+                            and state_before.get("student_full_name") != state_after.get("student_full_name")
+                            and state_after.get("student_full_name")
+                            and not raw_after.get("_single_word_name_candidate")
+                        ):
+                            capture.extracted_candidates.setdefault(
+                                "student_full_name", state_after["student_full_name"]
+                            )
 
                         accepted_fields: dict[str, Any] = {}
                         for field_name, val in state_after.items():
@@ -719,6 +735,7 @@ def format_multiturn_text_report(report: dict[str, Any]) -> str:
         f"Multi-Turn Agent Eval ({mode}) | cases={report.get('cases_run', 0)} "
         f"repeats={report.get('repeats', 1)} "
         f"strict_validation={report.get('confirm_strict_validation', False)} "
+        f"intl_phone_validation={report.get('intl_phone_validation', False)} "
         f"passed_runs={report.get('runs_passed', 0)}/{report.get('runs_completed', 0)} "
         f"stopped_early={report.get('stopped_early', False)}"
     )
@@ -756,6 +773,12 @@ def format_multiturn_text_report(report: dict[str, Any]) -> str:
         lines.append(f"Agent fallbacks to legacy: {fb_count} (cases={fb_cases})")
     else:
         lines.append(f"Agent fallbacks to legacy: {fb_count}")
+    ls_exp = report.get("langsmith_experiment")
+    if isinstance(ls_exp, dict) and ls_exp.get("experiment_name"):
+        lines.append(
+            f"LangSmith experiment: {ls_exp['experiment_name']} "
+            f"(dataset={ls_exp.get('dataset_name')}, num_repetitions={ls_exp.get('num_repetitions', 1)})"
+        )
     total_runs = report.get("runs_completed", 0)
     lines.append(
         f"  final_state_match: {report.get('final_state_match_passed', 0)}/{total_runs}"
@@ -799,9 +822,12 @@ def run_multiturn_eval(
     repeats: int = 1,
     max_cost_usd: float = 0.25,
     upload: bool = False,
+    dataset_name: str | None = None,
+    langsmith_client: Any | None = None,
     natural_judge: bool = False,
     confirm_single_word_name: bool = False,
     confirm_strict_validation: bool = False,
+    intl_phone_validation: bool = False,
     natural_judge_instance: Any | None = None,
 ) -> dict[str, Any]:
     """Run multi-turn agent evaluation in mocked or real-LLM mode (never writes baselines)."""
@@ -850,10 +876,294 @@ def run_multiturn_eval(
     if agent_model == "real":
         runner = RealMultiTurnAgentRunner(
             confirm_live=confirm_live,
-            disable_langsmith_tracing=not upload,
+            disable_langsmith_tracing=True,
         )
     else:
         runner = MockedMultiTurnAgentRunner(disable_langsmith_tracing=True)
+
+    def _run_upload_experiment(prompt_hash: str) -> dict[str, Any]:
+        from evals.judge import summarize_natural_judge_results
+        from evals.langsmith_experiments import (
+            build_dataset_example_payloads,
+            build_experiment_metadata,
+            build_experiment_name,
+            load_tagged_cases,
+            make_multiturn_upload_evaluators,
+            resolve_langsmith_client,
+            run_langsmith_experiment,
+        )
+
+        spec, confirmed_tagged, _pending, _counts = load_tagged_cases(
+            dataset_path,
+            dataset_name_override=dataset_name,
+        )
+        selected_ids = {c["id"] for c in selected}
+        selected_tagged = [t for t in confirmed_tagged if t[0]["id"] in selected_ids]
+        client = resolve_langsmith_client(langsmith_client)
+        examples_payload = build_dataset_example_payloads(selected_tagged)
+        kind = f"agent-multiturn-{agent_model}"
+        exp_name = build_experiment_name(kind, prompt_hash=prompt_hash)
+        init_model = est_model if agent_model == "real" else "scripted-fake-eval-model"
+        init_meta = build_experiment_metadata(
+            prompt_hash=prompt_hash,
+            model=init_model,
+            repeats=repeats,
+            dataset_spec=spec,
+            estimated_cost_usd=pre_selected_usd if agent_model == "real" else 0.0,
+            agent_fallbacks_to_legacy=0,
+            configured_primary_model=primary_model,
+            configured_fallback_model=fallback_model,
+        )
+
+        state: dict[str, Any] = {
+            "total_in": 0,
+            "total_out": 0,
+            "total_tok": 0,
+            "total_tools": 0,
+            "total_cost": 0.0,
+            "models_used": [],
+            "stopped_early": False,
+            "stop_reason": None,
+            "runs": [],
+            "failures": [],
+            "per_turn_totals": {},
+            "info_turn_totals": {},
+            "natural_judge_results": [],
+            "turns_completed": 0,
+            "final_state_passed": 0,
+            "runs_passed": 0,
+            "agent_fallbacks_to_legacy": 0,
+            "agent_fallback_case_ids": [],
+            "agent_fallback_counts_by_case": {},
+            "rep_counts": {},
+        }
+        cases_by_id = {c["id"]: c for c in selected}
+
+        def _target(inputs: dict[str, Any]) -> dict[str, Any]:
+            cid = str(inputs["case_id"])
+            case = cases_by_id[cid]
+            rep = state["rep_counts"].get(cid, 0) + 1
+            state["rep_counts"][cid] = rep
+
+            if agent_model == "real" and state["total_cost"] >= max_cost_usd:
+                state["stopped_early"] = True
+                state["stop_reason"] = (
+                    f"max_cost_usd_exceeded (${state['total_cost']:.6f} >= ${max_cost_usd:.4f})"
+                )
+                return {
+                    "case_id": cid,
+                    "stopped_early": True,
+                    "scored": {
+                        "case_id": cid,
+                        "overall_pass": False,
+                        "final_state_match": 0,
+                        "final_state_reason": "stopped_early",
+                        "turns": [],
+                        "failure_reasons": ["stopped_early"],
+                    },
+                }
+
+            run_res = asyncio.run(runner.run_case_async(case))
+            scored = score_multiturn_case(case, run_res)
+
+            for m in run_res.models_used:
+                if m and m not in state["models_used"]:
+                    state["models_used"].append(m)
+            cost_model = run_res.models_used[-1] if run_res.models_used else est_model
+            case_cost = (
+                estimate_cost_usd(run_res.total_input_tokens, run_res.total_output_tokens, cost_model)
+                if agent_model == "real"
+                else 0.0
+            )
+            state["total_in"] += run_res.total_input_tokens
+            state["total_out"] += run_res.total_output_tokens
+            state["total_tok"] += run_res.total_tokens
+            state["total_tools"] += run_res.total_tool_calls
+            state["total_cost"] += case_cost
+
+            if scored["final_state_match"] == 1:
+                state["final_state_passed"] += 1
+            if scored["overall_pass"]:
+                state["runs_passed"] += 1
+
+            for t_score in scored["turns"]:
+                state["turns_completed"] += 1
+                for mk, mv in t_score["scores"].items():
+                    state["per_turn_totals"][mk] = state["per_turn_totals"].get(mk, 0) + mv
+                for imk, imv in t_score["informational_scores"].items():
+                    if imk in INFORMATIONAL_METRIC_KEYS:
+                        state["info_turn_totals"][imk] = state["info_turn_totals"].get(imk, 0) + imv
+
+            if judge_inst is not None:
+                turns_spec = case.get("input", {}).get("turns") or []
+                init_hist = case.get("input", {}).get("conversation_history") or []
+                prev_msg = next(
+                    (
+                        str(e.get("content") or "")
+                        for e in reversed(init_hist)
+                        if isinstance(e, dict)
+                        and e.get("role") == "assistant"
+                        and str(e.get("content") or "").strip()
+                    ),
+                    "",
+                )
+                for t_idx, (t_spec, t_res, t_score) in enumerate(
+                    zip(turns_spec, run_res.turn_results, scored["turns"])
+                ):
+                    t_case = {
+                        "id": f"{cid}#t{t_idx + 1}",
+                        "category": case.get("category", "unknown"),
+                        "input": {"user_message": t_spec.get("user_message", "")},
+                    }
+                    nj_res = asyncio.run(
+                        judge_inst.evaluate_case(
+                            t_case, t_res, previous_assistant_message=prev_msg
+                        )
+                    )
+                    state["natural_judge_results"].append(nj_res)
+                    t_score["natural_judge"] = {
+                        "scores": dict(nj_res.scores),
+                        "overall_score": nj_res.overall_score,
+                        "passed": nj_res.passed,
+                        "reasons": dict(nj_res.reasons),
+                        "error": nj_res.error,
+                    }
+                    if t_res.response_text.strip():
+                        prev_msg = t_res.response_text
+
+            fallback_turns = [
+                i + 1 for i, tr in enumerate(run_res.turn_results) if tr.agent_failed
+            ]
+            if fallback_turns:
+                state["agent_fallbacks_to_legacy"] += len(fallback_turns)
+                if cid not in state["agent_fallback_case_ids"]:
+                    state["agent_fallback_case_ids"].append(cid)
+                state["agent_fallback_counts_by_case"][cid] = (
+                    state["agent_fallback_counts_by_case"].get(cid, 0) + len(fallback_turns)
+                )
+
+            run_rec = {
+                "case_id": cid,
+                "repeat": rep,
+                "thread_mode": run_res.thread_mode,
+                "overall_pass": scored["overall_pass"],
+                "final_state_match": scored["final_state_match"],
+                "final_state_reason": scored["final_state_reason"],
+                "final_state_after": run_res.final_state_after,
+                "final_topic_after": run_res.final_topic_after,
+                "final_awaiting_field": run_res.final_awaiting_field,
+                "agent_fallbacks_to_legacy": len(fallback_turns),
+                "agent_fallback_turns": fallback_turns,
+                "failure_reasons": scored["failure_reasons"],
+                "turns": scored["turns"],
+                "models_used": list(run_res.models_used),
+                "tokens": {
+                    "input_tokens": run_res.total_input_tokens,
+                    "output_tokens": run_res.total_output_tokens,
+                    "total_tokens": run_res.total_tokens,
+                },
+                "estimated_cost_usd": round(case_cost, 6),
+            }
+            state["runs"].append(run_rec)
+            if not scored["overall_pass"]:
+                state["failures"].append({
+                    "case_id": cid,
+                    "repeat": rep,
+                    "failure_reasons": scored["failure_reasons"],
+                    "final_state_after": run_res.final_state_after,
+                    "final_awaiting_field": run_res.final_awaiting_field,
+                })
+            return {
+                "case_id": cid,
+                "scored": scored,
+                "final_state_after": run_res.final_state_after,
+                "final_topic_after": run_res.final_topic_after,
+                "final_awaiting_field": run_res.final_awaiting_field,
+                "agent_fallbacks_to_legacy": len(fallback_turns),
+                "agent_fallback_turns": fallback_turns,
+                "models_used": list(run_res.models_used),
+                "tokens": run_rec["tokens"],
+                "estimated_cost_usd": run_rec["estimated_cost_usd"],
+            }
+
+        def _finalize_meta(base_meta: dict[str, Any]) -> dict[str, Any]:
+            updated = dict(base_meta)
+            updated["estimated_cost_usd"] = round(state["total_cost"], 6)
+            updated["agent_fallbacks_to_legacy"] = int(state["agent_fallbacks_to_legacy"])
+            updated["Agent fallbacks to legacy"] = int(state["agent_fallbacks_to_legacy"])
+            updated["models_used"] = list(state["models_used"])
+            if agent_model == "real" and state["models_used"]:
+                updated["model"] = state["models_used"][-1]
+            return updated
+
+        receipt, _rows = run_langsmith_experiment(
+            target=_target,
+            client=client,
+            dataset_spec=spec,
+            examples_payload=examples_payload,
+            evaluators=make_multiturn_upload_evaluators(natural_judge_enabled=bool(judge_inst)),
+            experiment_name=exp_name,
+            metadata=init_meta,
+            num_repetitions=repeats,
+            finalize_metadata_fn=_finalize_meta,
+        )
+
+        return {
+            "generated_utc": datetime.now(timezone.utc).isoformat(),
+            "agent_model_mode": agent_model,
+            "mocked_disclaimer": (
+                "Mocked run uses ScriptedFakeModel for plumbing/state-carryover only; "
+                "does not prove live LLM behaviour."
+                if agent_model == "mocked"
+                else None
+            ),
+            "uploaded_to_langsmith": True,
+            "langsmith_experiment": receipt,
+            "confirm_single_word_name": bool(confirm_single_word_name),
+            "confirm_strict_validation": bool(confirm_strict_validation),
+            "intl_phone_validation": bool(intl_phone_validation),
+            "repeats": repeats,
+            "max_cost_usd": max_cost_usd,
+            "stopped_early": state["stopped_early"],
+            "stop_reason": state["stop_reason"],
+            "cases_selected": len(selected),
+            "cases_run": len({r["case_id"] for r in state["runs"]}),
+            "runs_completed": len(state["runs"]),
+            "runs_passed": state["runs_passed"],
+            "turns_completed": state["turns_completed"],
+            "final_state_match_passed": state["final_state_passed"],
+            "agent_fallbacks_to_legacy": state["agent_fallbacks_to_legacy"],
+            "agent_fallback_case_ids": state["agent_fallback_case_ids"],
+            "agent_fallback_counts_by_case": state["agent_fallback_counts_by_case"],
+            "per_turn_metric_pass_counts": dict(sorted(state["per_turn_totals"].items())),
+            "informational_turn_metric_pass_counts": dict(sorted(state["info_turn_totals"].items())),
+            "natural_judge_summary": (
+                summarize_natural_judge_results(state["natural_judge_results"])
+                if state["natural_judge_results"]
+                else None
+            ),
+            "failures": state["failures"],
+            "models": {
+                "configured_primary": primary_model,
+                "configured_fallback": fallback_model,
+                "models_used": state["models_used"],
+            },
+            "prompt_hash": prompt_hash,
+            "tool_calls_total": state["total_tools"],
+            "token_totals": {
+                "input_tokens": state["total_in"],
+                "output_tokens": state["total_out"],
+                "total_tokens": state["total_tok"],
+            },
+            "estimated_cost_usd": round(state["total_cost"], 6),
+            "pre_run_estimate": {
+                "selected_run_usd": round(pre_selected_usd, 6),
+                "selected_cases": len(selected),
+                "turns_per_repeat": turns_per_repeat,
+                "repeats": repeats,
+            },
+            "runs": state["runs"],
+        }
 
     async def _execute() -> dict[str, Any]:
         total_in = 0
@@ -1009,6 +1319,7 @@ def run_multiturn_eval(
             "uploaded_to_langsmith": bool(upload),
             "confirm_single_word_name": bool(confirm_single_word_name),
             "confirm_strict_validation": bool(confirm_strict_validation),
+            "intl_phone_validation": bool(intl_phone_validation),
             "repeats": repeats,
             "max_cost_usd": max_cost_usd,
             "stopped_early": stopped_early,
@@ -1054,15 +1365,21 @@ def run_multiturn_eval(
 
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
     prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
+    prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
     if confirm_single_word_name:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
     if confirm_strict_validation:
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
+    if intl_phone_validation:
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
     try:
+        if upload:
+            return _run_upload_experiment(compute_agent_prompt_hash())
         return asyncio.run(_execute())
     finally:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1074,17 +1391,102 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--repeats", type=int, default=1, help="Repeats per case (default: 1).")
     p.add_argument("--max-cost-usd", type=float, default=0.25, help="Budget cap in USD for real mode (default: 0.25).")
     p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls for real mode.")
-    p.add_argument("--upload", action="store_true", help="Allow LangSmith tracing during real runs (default: off).")
+    p.add_argument("--upload", action="store_true", help="Upload experiment to LangSmith Datasets & Experiments (runtime tracing stays off).")
+    p.add_argument("--dry-run-upload", action="store_true", help="Print LangSmith dataset/experiment upload plan with zero network or LLM calls.")
+    p.add_argument("--dataset-name", default=None, help="Optional LangSmith dataset name override.")
     p.add_argument("--natural-judge", action="store_true", help="Opt in to informational NaturalConvJudge (requires --confirm-live).")
     p.add_argument("--confirm-single-word-name", action="store_true", help="Enable AGENT_CONFIRM_SINGLE_WORD_NAME=True for this run.")
     p.add_argument("--confirm-strict-validation", action="store_true", help="Enable AGENT_STRICT_FIELD_VALIDATION=True for this run.")
+    p.add_argument("--intl-phone-validation", action="store_true", help="Enable AGENT_INTL_PHONE_VALIDATION=True for this run.")
     p.add_argument("--report", type=Path, help="Write JSON report here (e.g. evals/out/...).")
     p.add_argument("--text-report", type=Path, help="Write short text report here (e.g. evals/out/...).")
     return p
 
 
+def _build_multiturn_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
+    from app.config import get_settings
+    from evals.langsmith_experiments import (
+        build_dry_run_upload_plan,
+        build_experiment_metadata,
+        build_experiment_name,
+        feedback_keys_summary,
+        load_tagged_cases,
+    )
+
+    settings = get_settings()
+    prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
+    prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
+    prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
+    if args.confirm_single_word_name:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    if args.confirm_strict_validation:
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
+    if args.intl_phone_validation:
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
+    try:
+        spec, confirmed_tagged, _pending, counts = load_tagged_cases(
+            args.dataset,
+            dataset_name_override=args.dataset_name,
+        )
+        selected = [t[0] for t in confirmed_tagged]
+        if args.case_ids or args.limit is not None:
+            selected = select_cases(selected, case_ids=args.case_ids, limit=args.limit)
+        primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+        fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+        est_cost = (
+            estimate_multiturn_pre_run_cost_usd(selected, args.repeats, primary_model)
+            if args.agent_model == "real"
+            else 0.0
+        )
+        prompt_hash = compute_agent_prompt_hash()
+        kind = f"agent-multiturn-{args.agent_model}"
+        pf_keys, info_keys = feedback_keys_summary(
+            trajectory=True,
+            multiturn=True,
+            natural_judge_enabled=args.natural_judge,
+        )
+        plan = build_dry_run_upload_plan(
+            dataset_spec=spec,
+            example_count=len(selected),
+            counts=counts,
+            experiments=[{
+                "kind": kind,
+                "experiment_name": build_experiment_name(kind, prompt_hash=prompt_hash),
+                "num_repetitions": args.repeats,
+                "metadata": build_experiment_metadata(
+                    prompt_hash=prompt_hash,
+                    model=primary_model if args.agent_model == "real" else "scripted-fake-eval-model",
+                    repeats=args.repeats,
+                    dataset_spec=spec,
+                    estimated_cost_usd=est_cost,
+                    agent_fallbacks_to_legacy=0,
+                    configured_primary_model=primary_model,
+                    configured_fallback_model=fallback_model,
+                ),
+                "pass_fail_feedback_keys": pf_keys,
+                "informational_feedback_keys": info_keys,
+            }],
+        )
+        plan["turns_per_repeat"] = sum(len((c.get("input") or {}).get("turns") or []) for c in selected)
+        return plan
+    finally:
+        setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
+        setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
+        setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.dry_run_upload:
+        from evals.langsmith_experiments import format_dry_run_upload_plan
+
+        plan = _build_multiturn_dry_run_plan(args)
+        print(format_dry_run_upload_plan(plan))
+        print(f"  turns_per_repeat={plan['turns_per_repeat']}")
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        return 0
     if args.natural_judge and not args.confirm_live:
         print("ERROR: --natural-judge requires --confirm-live to prevent accidental live LLM API calls.", file=sys.stderr)
         return 2
@@ -1098,9 +1500,11 @@ def main(argv: list[str] | None = None) -> int:
             repeats=args.repeats,
             max_cost_usd=args.max_cost_usd,
             upload=args.upload,
+            dataset_name=args.dataset_name,
             natural_judge=args.natural_judge,
             confirm_single_word_name=args.confirm_single_word_name,
             confirm_strict_validation=args.confirm_strict_validation,
+            intl_phone_validation=args.intl_phone_validation,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

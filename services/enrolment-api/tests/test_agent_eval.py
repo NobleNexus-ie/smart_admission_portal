@@ -362,15 +362,16 @@ def test_real_agent_eval_local_report_records_reply_and_rejections_without_trace
     captured_runs = _install_offline_langsmith_client(monkeypatch)
 
     report_path = tmp_path / "real_report_with_reply_and_rejections.json"
-    rc = ae.main([
-        "--agent-model", "real",
-        "--confirm-live",
-        "--upload",
-        "--case-ids", "PC001,PC043",
-        "--report", str(report_path),
-    ])
-    assert rc == 0
+    # Test runtime tracing redaction directly: tracing ON, --upload OFF.
+    report = ae.run_real_agent_eval(
+        confirm_live=True,
+        upload=False,
+        disable_langsmith_tracing=False,
+        case_ids=["PC001", "PC043"],
+    )
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["uploaded_to_langsmith"] is False
     runs_by_id = {r["case_id"]: r for r in report["runs"]}
 
     assert runs_by_id["PC001"]["reply"]
