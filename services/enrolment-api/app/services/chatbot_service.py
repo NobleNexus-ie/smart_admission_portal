@@ -1290,6 +1290,56 @@ def _match_field_from_text(text: str) -> str | None:
     return best_match
 
 
+_EDIT_INTENT_RE = re.compile(
+    r"(?i)\b(?:change|update|edit|correct|fix|modify|re-?enter|redo|wrong)\b"
+)
+_POLICY_QUESTION_SKIP_RE = re.compile(
+    r"(?i)\b(?:policy|after\s+submi|deadline|document|certificate)\b"
+)
+_PICKER_FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
+    "date_of_birth": re.compile(r"(?i)\b(?:date\s+of\s+birth|birth\s*date|birthday|dob)\b"),
+    "gender": re.compile(r"(?i)\b(?:gender|sex)\b"),
+    "emergency_contact_phone": re.compile(
+        r"(?i)\b(?:emergency\s+(?:contact\s+)?phone|contact\s+phone|phone(?:\s+number)?|mobile(?:\s+number)?)\b"
+    ),
+}
+_GENDER_VALUE_RE = re.compile(r"(?i)(?<![a-z])(?:male|female|other|boy|girl)(?![a-z])")
+
+
+def _message_contains_picker_value(field: str, user_message: str) -> bool:
+    if field == "date_of_birth":
+        return bool(_DATE_LIKE_CANDIDATE_RE.search(user_message))
+    if field == "gender":
+        return bool(_GENDER_VALUE_RE.search(user_message))
+    if field == "emergency_contact_phone":
+        return len(re.sub(r"\D", "", user_message)) >= 7
+    return False
+
+
+def _requested_picker_edit_field(
+    user_message: str, saved_fields: dict[str, Any]
+) -> str | None:
+    if not user_message or not user_message.strip():
+        return None
+    if not _EDIT_INTENT_RE.search(user_message):
+        return None
+    if _POLICY_QUESTION_SKIP_RE.search(user_message):
+        return None
+    matches = [
+        field
+        for field, pattern in _PICKER_FIELD_PATTERNS.items()
+        if pattern.search(user_message)
+    ]
+    if len(matches) != 1:
+        return None
+    target = matches[0]
+    if not saved_fields.get(target):
+        return None
+    if _message_contains_picker_value(target, user_message):
+        return None
+    return target
+
+
 def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> str:
     """Return a user-friendly message explaining why a value was rejected."""
     label = key.replace("_", " ").title()
@@ -3598,8 +3648,14 @@ class ChatbotService:
         elif trackable_attempts or age_message:
             _set_awaiting_field(app_data, None, topic=session.current_topic)
         else:
+            edit_field = (
+                _requested_picker_edit_field(user_message, after_fields)
+                if not saved_any_field
+                else None
+            )
             _set_awaiting_field(
-                app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                app_data,
+                edit_field or _next_missing_field_for_topic(session.current_topic, app_data),
             )
 
         history.append({"role": "assistant", "content": reply})
@@ -4830,7 +4886,20 @@ class ChatbotService:
         elif age_grade_warned:
             _set_awaiting_field(app_data, None, topic=current_topic)
         else:
-            _set_awaiting_field(app_data, _next_missing_field_for_topic(current_topic, app_data))
+            final_fields = _app_fields(app_data)
+            saved_any_legacy = any(
+                final_fields.get(f) != fields_before_turn.get(f) and final_fields.get(f)
+                for f in ALL_FIELDS
+            )
+            edit_field = (
+                _requested_picker_edit_field(message, final_fields)
+                if not saved_any_legacy
+                else None
+            )
+            _set_awaiting_field(
+                app_data,
+                edit_field or _next_missing_field_for_topic(current_topic, app_data),
+            )
 
         session.conversation_history = history
         session.application_data = app_data
@@ -5084,6 +5153,11 @@ class ChatbotService:
             "status": session.status,
             "missing_mandatory": missing_m,
             "missing_optional": missing_o,
+            "awaiting_field": (
+                None
+                if session.status == "submitted"
+                else _resolve_awaiting_field(session.current_topic, raw_data)
+            ),
             "children": children,
             "selected_school_ids": selected_school_ids,
             "already_submitted_school_ids": already_submitted_school_ids,
@@ -5092,6 +5166,8 @@ class ChatbotService:
             response["school_filters"] = _normalize_school_filters(raw_data.get("_school_filters"))
         if raw_data.get("_age_grade_warning"):
             response["age_grade_warning"] = dict(raw_data["_age_grade_warning"])
+        if isinstance(raw_data.get("_pending_confirmation"), dict):
+            response["pending_confirmation"] = dict(raw_data["_pending_confirmation"])
         if raw_data.get("_rejected_corrections"):
             response["rejected_corrections"] = {
                 k: dict(v) for k, v in raw_data["_rejected_corrections"].items()

@@ -24,7 +24,19 @@ import {
   PhoneInputBar,
   type PhoneConfirmState,
 } from '@/components/chatbot/PhoneInputBar';
-import { resolveCountryFromNationality } from '@/lib/phoneCountries';
+import {
+  DatePickerBar,
+  isValidIsoDate,
+} from '@/components/chatbot/DatePickerBar';
+import {
+  GenderPickerBar,
+  type GenderOption,
+} from '@/components/chatbot/GenderPickerBar';
+import {
+  formatInternationalDisplay,
+  parsePastedInternational,
+  resolveCountryFromNationality,
+} from '@/lib/phoneCountries';
 import { getErrorMessage } from '@/lib/utils';
 import { SCHOOL_BOARDS } from '@/lib/types';
 import { applicationsApi } from '@/api/applications';
@@ -34,6 +46,7 @@ import {
   type ChatbotResponse,
   type ChatMessage,
   type ChildOption,
+  type PendingConfirmation,
   type RejectedCorrection,
   type SchoolFilters,
   type SchoolResult,
@@ -94,6 +107,45 @@ const EXTRA_DOC_LABELS: Record<string, string> = {
   address_proof: 'Address Proof',
 };
 
+function buildPhoneConfirmFromPending(
+  pc: PendingConfirmation,
+  fallbackIso: string,
+): PhoneConfirmState | null {
+  if (pc.field !== 'emergency_contact_phone') return null;
+  if (
+    pc.reason !== 'phone_region_mismatch' &&
+    pc.reason !== 'phone_country_differs_from_nationality'
+  ) {
+    return null;
+  }
+  const rawE164 = pc.e164 || pc.value;
+  if (!rawE164) return null;
+  const parsed = parsePastedInternational(rawE164);
+  const countryIso = parsed?.country.iso || pc.phone_region || fallbackIso;
+  const digits = parsed?.digits || rawE164.replace(/\D/g, '');
+  const display = parsed
+    ? formatInternationalDisplay(parsed.digits, parsed.country)
+    : rawE164;
+  const phonePart =
+    pc.phone_region && pc.phone_country_code
+      ? `${pc.phone_region} (${pc.phone_country_code})`
+      : pc.phone_country_code || pc.phone_region || 'this number';
+  const natPart = pc.nationality
+    ? pc.nationality_country_code
+      ? `${pc.nationality}, ${pc.nationality_country_code}`
+      : pc.nationality
+    : pc.nationality_region || 'the selected nationality';
+  const mismatchReason = `${phonePart} differs from child's nationality (${natPart}). Click Confirm to keep it.`;
+  return {
+    e164: rawE164,
+    display,
+    countryIso,
+    digits,
+    needsBackendConfirm: true,
+    mismatchReason,
+  };
+}
+
 export function ChatbotPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -130,9 +182,19 @@ export function ChatbotPage() {
   const [phoneConfirm, setPhoneConfirm] = useState<PhoneConfirmState | null>(null);
   const [isPhoneEditing, setIsPhoneEditing] = useState(false);
   const [phoneErrorHint, setPhoneErrorHint] = useState<string | null>(null);
+  const [dobValue, setDobValue] = useState('');
+  const [lastSelectedDob, setLastSelectedDob] = useState('');
+  const [isDobEditing, setIsDobEditing] = useState(false);
+  const [dobErrorHint, setDobErrorHint] = useState<string | null>(null);
+  const [isGenderEditing, setIsGenderEditing] = useState(false);
+  const [genderErrorHint, setGenderErrorHint] = useState<string | null>(null);
+  const [useManualTextFallback, setUseManualTextFallback] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const phoneInputRef = useRef<HTMLInputElement>(null);
+  const prevAppDataRef = useRef<Record<string, string>>({});
+  const prevRejectedRef = useRef<Record<string, RejectedCorrection>>({});
+  const lastSelectedDobRef = useRef('');
 
   // School selection state
   const [schools, setSchools] = useState<SchoolResult[]>([]);
@@ -168,23 +230,65 @@ export function ChatbotPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading, currentTopic]);
 
-  const isReview = currentTopic === 'review' && missingMandatory.length === 0 && !isEditing;
+  const awaitingPickerField =
+    awaitingField === 'date_of_birth' ||
+    awaitingField === 'gender' ||
+    awaitingField === 'emergency_contact_phone';
+  const isReview =
+    currentTopic === 'review' &&
+    missingMandatory.length === 0 &&
+    !isEditing &&
+    !awaitingPickerField &&
+    !isDobEditing &&
+    !isGenderEditing &&
+    !isPhoneEditing &&
+    phoneConfirm === null;
   const isSchools = currentTopic === 'schools';
   const isDocuments = currentTopic === 'documents';
   const isSubmitted = sessionStatus === 'submitted';
   const hideTextInput = isReview || isDocuments || isSubmitted;
+  const awaitingDob =
+    !hideTextInput && !showChildPicker && awaitingField === 'date_of_birth';
+  const awaitingGender =
+    !hideTextInput && !showChildPicker && awaitingField === 'gender';
   const awaitingPhone =
     !hideTextInput &&
-    !isEditing &&
     !showChildPicker &&
     (awaitingField === 'emergency_contact_phone' ||
-      (currentTopic === 'additional_info' &&
+      (!isEditing &&
+        currentTopic === 'additional_info' &&
         Boolean(appData.emergency_contact_name) &&
         !appData.emergency_contact_phone));
-  const showPhoneWidget =
-    !hideTextInput &&
-    !isSubmitted &&
-    (awaitingPhone || phoneConfirm !== null || isPhoneEditing);
+  const activePicker: 'phone' | 'dob' | 'gender' | null =
+    hideTextInput || isSubmitted
+      ? null
+      : phoneConfirm !== null || isPhoneEditing
+        ? 'phone'
+        : isDobEditing
+          ? 'dob'
+          : isGenderEditing
+            ? 'gender'
+            : awaitingPhone
+              ? 'phone'
+              : awaitingDob
+                ? 'dob'
+                : awaitingGender
+                  ? 'gender'
+                  : null;
+  const pickerLocksTextInput = activePicker !== null && !useManualTextFallback;
+
+  useEffect(() => {
+    setUseManualTextFallback(false);
+  }, [activePicker]);
+
+  useEffect(() => {
+    if (activePicker === 'dob' && !dobValue) {
+      const prefill = lastSelectedDob || appData.date_of_birth || '';
+      if (prefill) {
+        setDobValue(prefill);
+      }
+    }
+  }, [activePicker, dobValue, lastSelectedDob, appData.date_of_birth]);
 
   useEffect(() => {
     if (awaitingPhone && !phoneCountryTouched && !isPhoneEditing) {
@@ -193,10 +297,10 @@ export function ChatbotPage() {
   }, [awaitingPhone, phoneCountryTouched, isPhoneEditing, appData.nationality]);
 
   useEffect(() => {
-    if (!isSending && !hideTextInput && !isPhoneEditing && !awaitingPhone) {
+    if (!isSending && !hideTextInput && !pickerLocksTextInput) {
       setTimeout(() => inputRef.current?.focus(), 50);
     }
-  }, [isSending, hideTextInput, isPhoneEditing, awaitingPhone, messages]);
+  }, [isSending, hideTextInput, pickerLocksTextInput, messages]);
 
   async function loadSessions() {
     setSessionsLoading(true);
@@ -210,12 +314,31 @@ export function ChatbotPage() {
     }
   }
 
+  function resetPickerStates() {
+    setPhoneCountryIso('IN');
+    setPhoneCountryTouched(false);
+    setPhoneDigits('');
+    setPhoneConfirm(null);
+    setIsPhoneEditing(false);
+    setPhoneErrorHint(null);
+    setDobValue('');
+    setLastSelectedDob('');
+    lastSelectedDobRef.current = '';
+    setIsDobEditing(false);
+    setDobErrorHint(null);
+    setIsGenderEditing(false);
+    setGenderErrorHint(null);
+    setUseManualTextFallback(false);
+  }
+
   function resetChatState() {
     if (filterTimerRef.current !== undefined) {
       window.clearTimeout(filterTimerRef.current);
       filterTimerRef.current = undefined;
     }
     schoolReqIdRef.current += 1;
+    prevAppDataRef.current = {};
+    prevRejectedRef.current = {};
     setMessages([]);
     setSessionId(null);
     setCurrentTopic('welcome');
@@ -231,12 +354,7 @@ export function ChatbotPage() {
     setInput('');
     setShowChildPicker(false);
     setIsEditing(false);
-    setPhoneCountryIso('IN');
-    setPhoneCountryTouched(false);
-    setPhoneDigits('');
-    setPhoneConfirm(null);
-    setIsPhoneEditing(false);
-    setPhoneErrorHint(null);
+    resetPickerStates();
     setError(null);
     setSchools([]);
     setSchoolSearch('');
@@ -298,12 +416,16 @@ export function ChatbotPage() {
   }
 
   function applyResponse(res: ChatbotResponse) {
+    const prevApp = prevAppDataRef.current;
+    const prevRejected = prevRejectedRef.current;
+    const nextRejected = res.rejected_corrections || {};
+
     setSessionId(res.session_id);
     setMessages(res.conversation_history);
     setCurrentTopic(res.current_topic);
     setCompleteness(res.completeness);
     setAppData(res.application_data);
-    setRejectedCorrections(res.rejected_corrections || {});
+    setRejectedCorrections(nextRejected);
     setSessionStatus(res.status);
     const nextChildren = res.children || [];
     setChildren(nextChildren);
@@ -312,6 +434,79 @@ export function ChatbotPage() {
     }
     setMissingMandatory(res.missing_mandatory || []);
     setAwaitingField(res.awaiting_field ?? null);
+
+    // Phone confirmation sync
+    const pendingPhone = res.pending_confirmation
+      ? buildPhoneConfirmFromPending(
+          res.pending_confirmation,
+          resolveCountryFromNationality(res.application_data.nationality).iso,
+        )
+      : null;
+    if (pendingPhone) {
+      setPhoneConfirm(pendingPhone);
+      setIsPhoneEditing(false);
+    } else if (res.application_data.emergency_contact_phone) {
+      setPhoneConfirm((prev) => (prev?.needsBackendConfirm ? null : prev));
+      setIsPhoneEditing(false);
+      setPhoneErrorHint(null);
+      setUseManualTextFallback(false);
+    }
+
+    // DOB sync
+    const nextDob = res.application_data.date_of_birth || '';
+    const prevDob = prevApp.date_of_birth || '';
+    const nextDobRejected = nextRejected.date_of_birth;
+    const prevDobRejected = prevRejected.date_of_birth;
+    const dobRejectionChanged =
+      Boolean(nextDobRejected) &&
+      (!prevDobRejected ||
+        prevDobRejected.attempted_value !== nextDobRejected.attempted_value ||
+        prevDobRejected.reason !== nextDobRejected.reason);
+
+    if (nextDob && nextDob !== prevDob) {
+      setLastSelectedDob(nextDob);
+      lastSelectedDobRef.current = nextDob;
+      setDobValue(nextDob);
+      setIsDobEditing(false);
+      setDobErrorHint(null);
+    } else if (
+      res.pending_confirmation?.field === 'date_of_birth' &&
+      isValidIsoDate(res.pending_confirmation.value)
+    ) {
+      setDobValue(res.pending_confirmation.value);
+    } else if (dobRejectionChanged) {
+      setIsDobEditing(true);
+      setDobValue((prev) => prev || lastSelectedDobRef.current || nextDob || '');
+      setDobErrorHint('That date was not accepted. Please pick a valid date of birth.');
+    } else if (res.awaiting_field === 'date_of_birth') {
+      const prefill = lastSelectedDobRef.current || nextDob;
+      if (prefill) {
+        setDobValue(prefill);
+      }
+    }
+
+    // Gender sync
+    const nextGender = res.application_data.gender || '';
+    const prevGender = prevApp.gender || '';
+    const nextGenderRejected = nextRejected.gender;
+    const prevGenderRejected = prevRejected.gender;
+    const genderRejectionChanged =
+      Boolean(nextGenderRejected) &&
+      (!prevGenderRejected ||
+        prevGenderRejected.attempted_value !== nextGenderRejected.attempted_value ||
+        prevGenderRejected.reason !== nextGenderRejected.reason);
+
+    if (nextGender && nextGender !== prevGender) {
+      setIsGenderEditing(false);
+      setGenderErrorHint(null);
+    } else if (genderRejectionChanged) {
+      setIsGenderEditing(true);
+      setGenderErrorHint('Please choose Male, Female, or Other.');
+    }
+
+    prevAppDataRef.current = res.application_data;
+    prevRejectedRef.current = nextRejected;
+
     setSelectedSchoolIds(new Set(res.selected_school_ids || []));
     setAlreadySubmittedSchoolIds(new Set(res.already_submitted_school_ids || []));
     if (res.school_filters !== undefined || res.schools !== undefined) {
@@ -362,6 +557,7 @@ export function ChatbotPage() {
   async function handleSelectChild(child: ChildOption) {
     if (!sessionId) return;
     setShowChildPicker(false);
+    resetPickerStates();
     setIsSending(true);
     setError(null);
     try {
@@ -378,12 +574,7 @@ export function ChatbotPage() {
     if (!sessionId) return;
     setShowChildPicker(false);
     setIsEditing(false);
-    setPhoneCountryIso('IN');
-    setPhoneCountryTouched(false);
-    setPhoneDigits('');
-    setPhoneConfirm(null);
-    setIsPhoneEditing(false);
-    setPhoneErrorHint(null);
+    resetPickerStates();
     setDocError(null);
     setSelectedSchoolIds(new Set());
     setAlreadySubmittedSchoolIds(new Set());
@@ -416,7 +607,9 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.respond(sessionId, text);
       applyResponse(res);
-      if (isEditing) setIsEditing(false);
+      if (isEditing && !res.awaiting_field && !res.pending_confirmation) {
+        setIsEditing(false);
+      }
       if (res.application_data.emergency_contact_phone) {
         setPhoneConfirm(null);
         setIsPhoneEditing(false);
@@ -427,6 +620,74 @@ export function ChatbotPage() {
     } finally {
       setIsSending(false);
       inputRef.current?.focus();
+    }
+  }
+
+  async function handleDobSend(isoDate: string) {
+    if (!sessionId || isSending) return;
+    const payload = appData.date_of_birth
+      ? `Update date of birth to ${isoDate}`
+      : isoDate;
+
+    setLastSelectedDob(isoDate);
+    lastSelectedDobRef.current = isoDate;
+    setDobValue(isoDate);
+    setMessages((prev) => [...prev, { role: 'user', content: payload }]);
+    setIsSending(true);
+    setError(null);
+    setDobErrorHint(null);
+
+    try {
+      const res = await chatbotApi.respond(sessionId, payload);
+      applyResponse(res);
+      if (res.application_data.date_of_birth === isoDate) {
+        setIsDobEditing(false);
+        setDobErrorHint(null);
+        setUseManualTextFallback(false);
+        if (isEditing && !res.awaiting_field && !res.pending_confirmation) {
+          setIsEditing(false);
+        }
+      } else {
+        setIsDobEditing(true);
+        setDobValue(isoDate);
+        setDobErrorHint('That date was not accepted. Please pick a valid date of birth.');
+      }
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  async function handleGenderSelect(selected: GenderOption) {
+    if (!sessionId || isSending) return;
+    const payload = appData.gender
+      ? `Update gender to ${selected}`
+      : selected;
+
+    setMessages((prev) => [...prev, { role: 'user', content: payload }]);
+    setIsSending(true);
+    setError(null);
+    setGenderErrorHint(null);
+
+    try {
+      const res = await chatbotApi.respond(sessionId, payload);
+      applyResponse(res);
+      if (res.application_data.gender === selected) {
+        setIsGenderEditing(false);
+        setGenderErrorHint(null);
+        setUseManualTextFallback(false);
+        if (isEditing && !res.awaiting_field && !res.pending_confirmation) {
+          setIsEditing(false);
+        }
+      } else {
+        setIsGenderEditing(true);
+        setGenderErrorHint('Please choose Male, Female, or Other.');
+      }
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setIsSending(false);
     }
   }
 
@@ -443,6 +704,12 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.respond(sessionId, payload);
       applyResponse(res);
+      const pendingPhone = res.pending_confirmation
+        ? buildPhoneConfirmFromPending(
+            res.pending_confirmation,
+            phoneCountryIso,
+          )
+        : null;
       const savedMatch = res.application_data.emergency_contact_phone === e164;
       const defaultIso = resolveCountryFromNationality(
         res.application_data.nationality || appData.nationality,
@@ -459,7 +726,11 @@ export function ChatbotPage() {
           res.message,
         );
 
-      if (savedMatch) {
+      if (pendingPhone) {
+        setIsPhoneEditing(false);
+        setPhoneConfirm(pendingPhone);
+        setPhoneErrorHint(null);
+      } else if (savedMatch) {
         setIsPhoneEditing(false);
         setPhoneConfirm({
           e164,
@@ -510,11 +781,21 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.respond(sessionId, confirmMsg);
       applyResponse(res);
-      setPhoneConfirm(null);
-      setIsPhoneEditing(false);
-      setPhoneDigits('');
-      setPhoneCountryTouched(false);
-      setPhoneErrorHint(null);
+      if (
+        res.pending_confirmation?.field === 'emergency_contact_phone' &&
+        !res.application_data.emergency_contact_phone
+      ) {
+        setPhoneErrorHint(
+          'Still waiting for confirmation of this number. Click Confirm again or edit it.',
+        );
+      } else {
+        setPhoneConfirm(null);
+        setIsPhoneEditing(false);
+        setPhoneDigits('');
+        setPhoneCountryTouched(false);
+        setPhoneErrorHint(null);
+        setUseManualTextFallback(false);
+      }
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
@@ -1495,7 +1776,7 @@ export function ChatbotPage() {
 
       {!hideTextInput && (
         <div className="border-t border-slate-200/60 bg-white/80 px-4 py-3 backdrop-blur-lg">
-          {showPhoneWidget && (
+          {activePicker === 'phone' && (
             <PhoneInputBar
               countryIso={phoneCountryIso}
               digits={phoneDigits}
@@ -1525,6 +1806,43 @@ export function ChatbotPage() {
               inputRef={phoneInputRef}
             />
           )}
+          {activePicker === 'dob' && (
+            <DatePickerBar
+              value={dobValue}
+              onChange={(iso) => {
+                setDobValue(iso);
+                setDobErrorHint(null);
+              }}
+              onSend={handleDobSend}
+              onCancelEdit={
+                isDobEditing && awaitingField !== 'date_of_birth'
+                  ? () => {
+                      setIsDobEditing(false);
+                      setDobErrorHint(null);
+                    }
+                  : undefined
+              }
+              isUpdating={Boolean(appData.date_of_birth)}
+              disabled={isSending || !sessionId}
+              errorHint={dobErrorHint}
+            />
+          )}
+          {activePicker === 'gender' && (
+            <GenderPickerBar
+              currentValue={appData.gender}
+              onSelect={handleGenderSelect}
+              onCancelEdit={
+                isGenderEditing && awaitingField !== 'gender'
+                  ? () => {
+                      setIsGenderEditing(false);
+                      setGenderErrorHint(null);
+                    }
+                  : undefined
+              }
+              disabled={isSending || !sessionId}
+              errorHint={genderErrorHint}
+            />
+          )}
           <form
             onSubmit={sendMessage}
             className="mx-auto flex max-w-3xl items-center gap-2"
@@ -1537,24 +1855,57 @@ export function ChatbotPage() {
               placeholder={
                 isSending
                   ? 'Waiting for response...'
-                  : isEditing
-                    ? 'e.g. "change the name to Ravi" or "update DOB to 2015-03-10"...'
-                    : isSchools
-                      ? 'Filter schools, e.g. "Show CBSE schools in Noida"...'
-                      : 'Type your message...'
+                  : pickerLocksTextInput
+                    ? activePicker === 'phone'
+                      ? phoneConfirm
+                        ? 'Please confirm or edit the phone number above...'
+                        : 'Use the phone input above to enter the number...'
+                      : activePicker === 'dob'
+                        ? 'Use the calendar above to select date of birth...'
+                        : 'Use the buttons above to choose gender...'
+                    : isEditing
+                      ? 'e.g. "change the name to Ravi" or "update DOB to 2015-03-10"...'
+                      : isSchools
+                        ? 'Filter schools, e.g. "Show CBSE schools in Noida"...'
+                        : 'Type your message...'
               }
-              disabled={isSending || !sessionId}
+              disabled={isSending || !sessionId || pickerLocksTextInput}
               className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-2.5 text-sm shadow-sm backdrop-blur-sm transition-all focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 focus:shadow-glow disabled:opacity-50"
               autoFocus
             />
             <button
               type="submit"
-              disabled={!input.trim() || isSending || !sessionId}
+              disabled={!input.trim() || isSending || !sessionId || pickerLocksTextInput}
               className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-r from-brand-600 to-brand-500 text-white shadow-glow transition-all hover:from-brand-700 hover:to-brand-600 active:scale-95 disabled:opacity-40 disabled:shadow-none"
             >
               <SendHorizontal className="h-4 w-4" />
             </button>
           </form>
+          {activePicker !== null && (
+            <div className="mx-auto mt-1.5 flex max-w-3xl justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !useManualTextFallback;
+                  setUseManualTextFallback(next);
+                  setTimeout(() => {
+                    if (next) inputRef.current?.focus();
+                    else if (activePicker === 'phone') phoneInputRef.current?.focus();
+                  }, 0);
+                }}
+                disabled={isSending || !sessionId}
+                className="text-[11px] font-medium text-slate-500 underline-offset-2 transition hover:text-brand-600 hover:underline disabled:opacity-50"
+              >
+                {useManualTextFallback
+                  ? activePicker === 'phone'
+                    ? 'Use phone widget instead'
+                    : activePicker === 'dob'
+                      ? 'Use calendar instead'
+                      : 'Use gender buttons instead'
+                  : 'Type manually'}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
