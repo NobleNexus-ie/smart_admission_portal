@@ -169,6 +169,10 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "(e.g. date_of_birth, gender, emergency_contact_phone), call propose_fields with fields={}, "
         "edit_field=<field_name>, and their quote as evidence, then ask for the new value."
     ),
+    "edit_field_active": (
+        "ACTIVE EDIT ({field}, current='{current_value}'{rejection_part}): "
+        "Keep focus solely on resolving '{field}' right now; do not ask for or mention other topic fields until '{field}' is resolved."
+    ),
     "welcome_child_selection": (
         "Awaiting child selection ({count} saved: {names}). "
         "On a greeting (e.g. 'hi', 'helo'), greet warmly and guide them to pick a saved child "
@@ -404,9 +408,25 @@ def _state_prompt(ctx: AgentContext):
             and not ctx.pending_confirmation
         ):
             parts.append(STATE_PROMPT_TEMPLATES["single_word_name_hint"])
+        active_edit_field = (
+            None
+            if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("value")
+            else (ctx.edit_field or ctx.prior_edit_field)
+        )
+        if active_edit_field and (active_edit_field in snap["fields"] or ctx.edit_field):
+            rej_reason = ctx.rejections.get(active_edit_field)
+            rejection_part = f", rejected={rej_reason}" if rej_reason else ""
+            parts.append(
+                STATE_PROMPT_TEMPLATES["edit_field_active"].format(
+                    field=active_edit_field,
+                    current_value=snap["fields"].get(active_edit_field, ""),
+                    rejection_part=rejection_part,
+                )
+            )
         if (
             ctx.fields_updated_this_turn
             and not ctx.pending_confirmation
+            and not active_edit_field
             and (
                 snap.get("topic_complete")
                 or (snap["topic"] == "welcome" and bool(snap["fields"].get("student_full_name")))
@@ -665,6 +685,7 @@ async def run_agent_turn(
         copy.deepcopy(ctx.single_word_name_candidate),
         ctx.skip_child_match,
         ctx.edit_field,
+        ctx.prior_edit_field,
     )
     setattr(ctx, "_turn_snapshot", snapshot)
     setattr(ctx, "_limit_hit", False)
@@ -710,6 +731,7 @@ async def run_agent_turn(
         ctx.single_word_name_candidate = copy.deepcopy(snapshot[7])
         ctx.skip_child_match = bool(snapshot[8])
         ctx.edit_field = snapshot[9]
+        ctx.prior_edit_field = snapshot[10]
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()

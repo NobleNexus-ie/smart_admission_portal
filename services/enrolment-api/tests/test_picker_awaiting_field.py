@@ -921,3 +921,282 @@ def test_gender_custom_other_label_and_updates_e2e(monkeypatch):
         _use_fake_agent(monkeypatch, _FakeModel(script=[_say(f"Updated gender to {expected_gender}.")]))
         r_upd = _respond(s_upd, update_msg)
         assert r_upd["application_data"]["gender"] == expected_gender
+
+
+def test_emergency_phone_edit_field_update_and_confirm_no_loop(monkeypatch):
+    """Explicit phone updates under edit_field='emergency_contact_phone' validate, stage/confirm, and clear flags cleanly."""
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", True)
+
+    base_data = {
+        **_COMPLETE_FIELDS,
+        "nationality": "Indian",
+        "emergency_contact_phone": "+353894507487",
+        "_awaiting_field": "emergency_contact_phone",
+        "_edit_field": "emergency_contact_phone",
+    }
+
+    # Path A: Region mismatch staged even when LLM calls propose_fields(fields={}, edit_field="emergency_contact_phone")
+    # then confirmed via tool call -> saves +353894507486 and clears _pending_confirmation and _edit_field.
+    s_a = _Session(topic="review", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "Update emergency phone to +353894507486",
+                    },
+                ),
+                _say("That is an Irish (+353) number while nationality is Indian. Please confirm +353894507486."),
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "Yes, keep +353894507486",
+                    },
+                ),
+                _say("Updated emergency phone to +353894507486."),
+            ]
+        ),
+    )
+    r1 = _respond(s_a, "Update emergency phone to +353894507486")
+    assert r1["application_data"]["emergency_contact_phone"] == "+353894507487"
+    assert r1["pending_confirmation"]["field"] == "emergency_contact_phone"
+    assert r1["pending_confirmation"]["value"] == "+353894507486"
+    assert r1["pending_confirmation"]["reason"] == "phone_region_mismatch"
+    assert "edit_field" not in r1
+    assert "_edit_field" not in s_a.application_data
+
+    r2 = _respond(s_a, "Yes, keep +353894507486")
+    assert r2["application_data"]["emergency_contact_phone"] == "+353894507486"
+    assert "pending_confirmation" not in r2
+    assert "_pending_confirmation" not in s_a.application_data
+    assert "edit_field" not in r2
+    assert "_edit_field" not in s_a.application_data
+    assert r2["awaiting_field"] is None
+
+    # Path B: Confirmation turn with zero tool calls also commits and clears all pending/edit flags.
+    memory.reset_checkpointer()
+    s_b = _Session(topic="review", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "Update emergency phone to +353894507486",
+                    },
+                ),
+                _say("Please confirm +353894507486."),
+                _say("Confirmed and saved +353894507486!"),
+            ]
+        ),
+    )
+    rb1 = _respond(s_b, "Update emergency phone to +353894507486")
+    assert rb1["pending_confirmation"]["value"] == "+353894507486"
+    assert "edit_field" not in rb1
+    rb2 = _respond(s_b, "Yes, keep +353894507486")
+    assert rb2["application_data"]["emergency_contact_phone"] == "+353894507486"
+    assert "pending_confirmation" not in rb2
+    assert "_pending_confirmation" not in s_b.application_data
+    assert "edit_field" not in rb2
+    assert "_edit_field" not in s_b.application_data
+    assert rb2["awaiting_field"] is None
+
+    # Path C: Subsequent update while +353894507486 is pending cleanly replaces pending with +353894507485.
+    memory.reset_checkpointer()
+    s_c = _Session(topic="review", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "Update emergency phone to +353894507486",
+                    },
+                ),
+                _say("Please confirm +353894507486."),
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "Update emergency phone to +353894507485",
+                    },
+                ),
+                _say("Please confirm +353894507485."),
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {"emergency_contact_phone": "+353894507485"},
+                        "evidence": "Yes, keep +353894507485",
+                    },
+                ),
+                _say("Updated emergency phone to +353894507485."),
+            ]
+        ),
+    )
+    rc1 = _respond(s_c, "Update emergency phone to +353894507486")
+    assert rc1["pending_confirmation"]["value"] == "+353894507486"
+    rc2 = _respond(s_c, "Update emergency phone to +353894507485")
+    assert rc2["pending_confirmation"]["value"] == "+353894507485"
+    assert "edit_field" not in rc2
+    rc3 = _respond(s_c, "Yes, keep +353894507485")
+    assert rc3["application_data"]["emergency_contact_phone"] == "+353894507485"
+    assert "pending_confirmation" not in rc3
+    assert "edit_field" not in rc3
+    assert "_pending_confirmation" not in s_c.application_data
+    assert "_edit_field" not in s_c.application_data
+
+    # Path D: Matching-region update applies immediately without confirmation loop and clears flags.
+    memory.reset_checkpointer()
+    s_d = _Session(
+        topic="review",
+        data={
+            **base_data,
+            "nationality": "Irish",
+        },
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "Update emergency phone to +353894507486",
+                    },
+                ),
+                _say("Updated emergency phone to +353894507486."),
+            ]
+        ),
+    )
+    rd = _respond(s_d, "Update emergency phone to +353894507486")
+    assert rd["application_data"]["emergency_contact_phone"] == "+353894507486"
+    assert "pending_confirmation" not in rd
+    assert "_pending_confirmation" not in s_d.application_data
+    assert "edit_field" not in rd
+    assert "_edit_field" not in s_d.application_data
+    assert rd["awaiting_field"] is None
+
+    # Path E: Pure edit request without a number still re-opens edit_field with no errors.
+    memory.reset_checkpointer()
+    s_e = _Session(topic="review", data={**_COMPLETE_FIELDS, "emergency_contact_phone": "+353894507487", "_awaiting_field": None})
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call(
+                    "propose_fields",
+                    {
+                        "fields": {},
+                        "edit_field": "emergency_contact_phone",
+                        "evidence": "change emergency phone",
+                    },
+                ),
+                _say("Sure, what is the new emergency contact phone number?"),
+            ]
+        ),
+    )
+    re_resp = _respond(s_e, "change emergency phone")
+    assert re_resp["edit_field"] == "emergency_contact_phone"
+    assert re_resp["awaiting_field"] == "emergency_contact_phone"
+    assert "pending_confirmation" not in re_resp
+    assert re_resp["application_data"]["emergency_contact_phone"] == "+353894507487"
+    assert not re_resp.get("rejected_corrections")
+
+
+@pytest.mark.parametrize("with_field_value", [False, True])
+def test_cross_topic_marks_correction_keeps_focus_on_previous_marks(monkeypatch, with_field_value):
+    """Cross-topic invalid marks correction ('no lts -90') keeps snapshot/prompt focus on previous_marks."""
+    import json
+    from langchain_core.messages import ToolMessage
+
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    data = {
+        "student_full_name": "Aarav Verma",
+        "date_of_birth": "2015-04-12",
+        "gender": "Male",
+        "nationality": "Indian",
+        "grade_applying_for": "Grade 5",
+        "previous_school_name": "Lotus Public School",
+        "previous_board": "CBSE",
+        "previous_marks": "90%",
+        "_awaiting_field": "emergency_contact_name",
+    }
+    s = _Session(
+        topic="additional_info",
+        data=data,
+        history=[{"role": "assistant", "content": "Who should we list as the emergency contact name?"}],
+    )
+    tool_args: dict[str, Any] = {
+        "fields": {"previous_marks": "-90"} if with_field_value else {},
+        "edit_field": "previous_marks",
+        "evidence": "no lts -90",
+    }
+    fake = _FakeModel(
+        script=[
+            _call("propose_fields", tool_args),
+            _say("Previous marks cannot be negative, so I kept 90%. What should the previous marks be?"),
+            _call("propose_fields", {"fields": {"previous_marks": "85%"}, "evidence": "85%"}),
+            _say("Updated previous marks to 85%. Who should we list as the emergency contact name?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake)
+
+    r1 = _respond(s, "no lts -90")
+
+    # Inspect ToolMessage output from propose_fields
+    post_tool_msgs = fake.seen[1]
+    tool_msg = next(m for m in post_tool_msgs if isinstance(m, ToolMessage) and m.name == "propose_fields")
+    payload = json.loads(tool_msg.content) if isinstance(tool_msg.content, str) else tool_msg.content
+    assert payload["rejected"] == {"previous_marks": "negative_marks"}
+    assert payload["edit_field"] == "previous_marks"
+    assert payload["next_field"] == "previous_marks"
+    assert payload["awaiting_field"] == "previous_marks"
+    assert "previous_marks" in payload["ask_next_instruction"]
+    assert "emergency_contact_name" not in payload["ask_next_instruction"]
+    assert payload.get("next_field_required_before_advancing") != "emergency_contact_name"
+
+    # Inspect post-tool SystemMessage sent to the model
+    sys_post = next(str(m.content) for m in post_tool_msgs if isinstance(m, SystemMessage))
+    assert "NEXT FIELD BEING ASKED: previous_marks" in sys_post
+    assert "AWAITING FIELD: previous_marks" in sys_post
+    assert "ACTIVE EDIT (previous_marks" in sys_post
+    assert "NEXT FIELD BEING ASKED: emergency_contact_name" not in sys_post
+
+    # Inspect committed response state
+    assert r1["application_data"]["previous_marks"] == "90%"
+    assert r1["rejected_corrections"]["previous_marks"]["reason"] == "negative_marks"
+    assert r1["edit_field"] == "previous_marks"
+    assert r1["awaiting_field"] == "previous_marks"
+    assert r1["current_topic"] == "additional_info"
+
+    # Follow-up turn "85%" updates previous_marks, clears _edit_field & rejection, restores awaiting_field
+    r2 = _respond(s, "85%")
+    assert r2["application_data"]["previous_marks"] == "85%"
+    assert "edit_field" not in r2
+    assert "_edit_field" not in s.application_data
+    assert "previous_marks" not in (r2.get("rejected_corrections") or {})
+    assert r2["awaiting_field"] == "emergency_contact_name"
+    assert r2["current_topic"] == "additional_info"
+
+
+def test_edit_field_active_template_budget_and_not_in_system_prompt():
+    tpl = STATE_PROMPT_TEMPLATES["edit_field_active"]
+    assert len(tpl.split()) < 40
+    assert tpl not in SYSTEM_PROMPT
+    assert "ACTIVE EDIT" not in SYSTEM_PROMPT

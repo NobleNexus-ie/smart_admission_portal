@@ -2975,12 +2975,19 @@ class ChatbotService:
                 for c in (app_data.get("_children") or [])
                 if isinstance(c, dict) and str(c.get("name") or "").strip()
             ]
+            prior_edit_field = (
+                app_data.get("_edit_field")
+                if isinstance(app_data.get("_edit_field"), str)
+                and app_data.get("_edit_field") in ALL_FIELDS
+                else None
+            )
             ctx = AgentContext(
                 fields=staged_fields,
                 user_message=message,
                 topic=staged_topic,
                 allow_bare_name=allow_bare_name,
                 awaiting_field=awaiting_field,
+                prior_edit_field=prior_edit_field,
                 pending_rejections=pending_rc,
                 selected_school_ids=list(before_schools),
                 already_submitted_school_ids=cached_submitted,
@@ -3217,6 +3224,8 @@ class ChatbotService:
                     ctx.fields[p_field] = accepted_pending
                     if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == p_field:
                         ctx.pending_confirmation = None
+                    if getattr(ctx, "edit_field", None) == p_field:
+                        ctx.edit_field = None
                     ctx.needs_confirmation.pop(p_field, None)
                     if ctx.rejections.get(p_field) in {
                         "evidence_not_in_message",
@@ -3295,6 +3304,8 @@ class ChatbotService:
                             }
                             ctx.pending_confirmation = pending_entry
                             ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
+                            if getattr(ctx, "edit_field", None) == "emergency_contact_phone":
+                                ctx.edit_field = None
                             safety_net_fields.add(sn_field)
                         elif ext_sn.status in {"valid", "phone_region_mismatch"} and ext_sn.e164:
                             norm_sn, err_sn = validate_application_form(
@@ -3307,6 +3318,8 @@ class ChatbotService:
                             ):
                                 app_data["emergency_contact_phone"] = norm_sn["emergency_contact_phone"]
                                 ctx.fields["emergency_contact_phone"] = norm_sn["emergency_contact_phone"]
+                                if getattr(ctx, "edit_field", None) == sn_field:
+                                    ctx.edit_field = None
                                 if hasattr(ctx, "safety_net_candidates"):
                                     ctx.safety_net_candidates["emergency_contact_phone"] = norm_sn["emergency_contact_phone"]
                                 safety_net_fields.add(sn_field)
@@ -3364,6 +3377,8 @@ class ChatbotService:
                                 }
                                 ctx.pending_confirmation = pending_entry
                                 ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
+                                if getattr(ctx, "edit_field", None) == "emergency_contact_phone":
+                                    ctx.edit_field = None
                                 safety_net_fields.add(sn_field)
                             else:
                                 norm_sn, err_sn = validate_application_form({sn_field: sn_val})
@@ -3374,6 +3389,8 @@ class ChatbotService:
                                 ):
                                     app_data[sn_field] = norm_sn[sn_field]
                                     ctx.fields[sn_field] = norm_sn[sn_field]
+                                    if getattr(ctx, "edit_field", None) == sn_field:
+                                        ctx.edit_field = None
                                     if hasattr(ctx, "safety_net_candidates"):
                                         ctx.safety_net_candidates[sn_field] = norm_sn[sn_field]
                                     safety_net_fields.add(sn_field)
@@ -3657,12 +3674,17 @@ class ChatbotService:
             else:
                 app_data.pop("_single_word_name_candidate", None)
 
+        saved_fields_this_turn = {
+            f for f in ALL_FIELDS if after_fields.get(f) != before.get(f) and after_fields.get(f)
+        }
         raw_edit_field = getattr(ctx, "edit_field", None)
         requested_edit_field = (
             raw_edit_field
             if isinstance(raw_edit_field, str)
             and raw_edit_field in ALL_FIELDS
             and raw_edit_field not in diff
+            and raw_edit_field not in saved_fields_this_turn
+            and not has_pending_conf
             else None
         )
         app_data.pop("_edit_field", None)
@@ -3678,16 +3700,20 @@ class ChatbotService:
             _set_awaiting_field(app_data, "student_full_name")
         elif len(trackable_attempts) == 1:
             only_rejected = next(iter(trackable_attempts))
-            keep_topic_awaiting = only_rejected in newly_rejected_corrections or (
-                getattr(ctx, "strict_field_validation", False)
-                and only_rejected not in TOPIC_FIELDS.get(session.current_topic, [])
-            )
-            if not keep_topic_awaiting:
-                _set_awaiting_field(app_data, only_rejected)
+            if requested_edit_field == only_rejected:
+                app_data["_edit_field"] = requested_edit_field
+                _set_awaiting_field(app_data, requested_edit_field)
             else:
-                _set_awaiting_field(
-                    app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                keep_topic_awaiting = only_rejected in newly_rejected_corrections or (
+                    getattr(ctx, "strict_field_validation", False)
+                    and only_rejected not in TOPIC_FIELDS.get(session.current_topic, [])
                 )
+                if not keep_topic_awaiting:
+                    _set_awaiting_field(app_data, only_rejected)
+                else:
+                    _set_awaiting_field(
+                        app_data, _next_missing_field_for_topic(session.current_topic, app_data)
+                    )
         elif trackable_attempts or age_message:
             _set_awaiting_field(app_data, None, topic=session.current_topic)
         elif requested_edit_field is not None:

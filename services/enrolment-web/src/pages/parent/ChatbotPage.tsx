@@ -456,7 +456,12 @@ export function ChatbotPage() {
     }
   }
 
-  function applyResponse(res: ChatbotResponse) {
+  function applyResponse(
+    res: ChatbotResponse,
+    options?: {
+      submittedPhone?: { e164: string; countryIso: string; digits: string };
+    },
+  ) {
     const prevApp = prevAppDataRef.current;
     const prevRejected = prevRejectedRef.current;
     const nextRejected = res.rejected_corrections || {};
@@ -493,7 +498,17 @@ export function ChatbotPage() {
       res.awaiting_field === 'emergency_contact_phone';
     if (pendingPhone) {
       setPhoneConfirm(pendingPhone);
+      setPhoneCountryIso(pendingPhone.countryIso);
+      setPhoneCountryTouched(true);
+      setPhoneDigits(pendingPhone.digits);
       setIsPhoneEditing(false);
+    } else if (
+      options?.submittedPhone &&
+      savedPhone !== options.submittedPhone.e164
+    ) {
+      setPhoneCountryIso(options.submittedPhone.countryIso);
+      setPhoneCountryTouched(true);
+      setPhoneDigits(options.submittedPhone.digits);
     } else if (phoneEditRequested && savedPhone) {
       setPhoneConfirm(null);
       setPhoneErrorHint(null);
@@ -715,7 +730,12 @@ export function ChatbotPage() {
       ) {
         setIsEditing(false);
       }
-      if (res.application_data.emergency_contact_phone) {
+      if (
+        res.application_data.emergency_contact_phone &&
+        res.pending_confirmation?.field !== 'emergency_contact_phone' &&
+        res.edit_field !== 'emergency_contact_phone' &&
+        res.awaiting_field !== 'emergency_contact_phone'
+      ) {
         setPhoneConfirm(null);
         setIsPhoneEditing(false);
         setPhoneErrorHint(null);
@@ -819,6 +839,8 @@ export function ChatbotPage() {
     if (!sessionId || isSending) return;
     const alreadySaved = Boolean(appData.emergency_contact_phone);
     const payload = alreadySaved ? `Update emergency phone to ${e164}` : e164;
+    const submittedCountryIso = phoneCountryIso;
+    const submittedDigits = phoneDigits;
 
     setMessages((prev) => [...prev, { role: 'user', content: payload }]);
     setIsSending(true);
@@ -827,31 +849,40 @@ export function ChatbotPage() {
 
     try {
       const res = await chatbotApi.respond(sessionId, payload);
-      applyResponse(res);
+      applyResponse(res, {
+        submittedPhone: {
+          e164,
+          countryIso: submittedCountryIso,
+          digits: submittedDigits,
+        },
+      });
       const pendingPhone = res.pending_confirmation
         ? buildPhoneConfirmFromPending(
             res.pending_confirmation,
-            phoneCountryIso,
+            submittedCountryIso,
           )
         : null;
       const savedMatch = res.application_data.emergency_contact_phone === e164;
       const defaultIso = resolveCountryFromNationality(
         res.application_data.nationality || appData.nationality,
       ).iso;
-      const regionDiffers = phoneCountryIso !== defaultIso;
+      const regionDiffers = submittedCountryIso !== defaultIso;
       const hasRejectionNote = Boolean(
         res.rejected_corrections?.emergency_contact_phone,
       );
       const looksLikeConfirmPrompt =
         regionDiffers &&
         !hasRejectionNote &&
-        !res.application_data.emergency_contact_phone &&
+        !savedMatch &&
         /confirm|right|keep|correct|sure|differ|mismatch|us|uk|\+/i.test(
           res.message,
         );
 
       if (pendingPhone) {
         setIsPhoneEditing(false);
+        setPhoneCountryIso(pendingPhone.countryIso);
+        setPhoneCountryTouched(true);
+        setPhoneDigits(pendingPhone.digits);
         setPhoneConfirm(pendingPhone);
         setPhoneErrorHint(null);
       } else if (savedMatch) {
@@ -862,8 +893,8 @@ export function ChatbotPage() {
         setPhoneConfirm({
           e164,
           display,
-          countryIso: phoneCountryIso,
-          digits: phoneDigits,
+          countryIso: submittedCountryIso,
+          digits: submittedDigits,
           needsBackendConfirm: false,
         });
         if (
@@ -876,15 +907,22 @@ export function ChatbotPage() {
         }
       } else if (looksLikeConfirmPrompt) {
         setIsPhoneEditing(false);
+        setPhoneCountryIso(submittedCountryIso);
+        setPhoneCountryTouched(true);
+        setPhoneDigits(submittedDigits);
         setPhoneConfirm({
           e164,
           display,
-          countryIso: phoneCountryIso,
-          digits: phoneDigits,
+          countryIso: submittedCountryIso,
+          digits: submittedDigits,
           needsBackendConfirm: true,
         });
       } else {
         setPhoneConfirm(null);
+        setPhoneCountryIso(submittedCountryIso);
+        setPhoneCountryTouched(true);
+        setPhoneDigits(submittedDigits);
+        setIsPhoneEditing(true);
         setPhoneErrorHint(
           'Could not verify this number. Please check and edit it, or reply in chat.',
         );
@@ -914,7 +952,10 @@ export function ChatbotPage() {
       return;
     }
 
-    const confirmMsg = `Yes, keep ${phoneConfirm.e164}`;
+    const confirmedE164 = phoneConfirm.e164;
+    const confirmedCountryIso = phoneConfirm.countryIso;
+    const confirmedDigits = phoneConfirm.digits;
+    const confirmMsg = `Yes, keep ${confirmedE164}`;
     setMessages((prev) => [...prev, { role: 'user', content: confirmMsg }]);
     setIsSending(true);
     setError(null);
@@ -922,11 +963,34 @@ export function ChatbotPage() {
 
     try {
       const res = await chatbotApi.respond(sessionId, confirmMsg);
-      applyResponse(res);
-      if (
-        res.pending_confirmation?.field === 'emergency_contact_phone' &&
-        !res.application_data.emergency_contact_phone
-      ) {
+      applyResponse(res, {
+        submittedPhone: {
+          e164: confirmedE164,
+          countryIso: confirmedCountryIso,
+          digits: confirmedDigits,
+        },
+      });
+      const confirmedSaved =
+        res.application_data.emergency_contact_phone === confirmedE164;
+      const stillPending =
+        res.pending_confirmation?.field === 'emergency_contact_phone';
+      if (stillPending || !confirmedSaved) {
+        const nextPending = res.pending_confirmation
+          ? buildPhoneConfirmFromPending(
+              res.pending_confirmation,
+              confirmedCountryIso,
+            )
+          : null;
+        setPhoneCountryIso(nextPending?.countryIso ?? confirmedCountryIso);
+        setPhoneCountryTouched(true);
+        setPhoneDigits(nextPending?.digits ?? confirmedDigits);
+        if (nextPending) {
+          setPhoneConfirm(nextPending);
+          setIsPhoneEditing(false);
+        } else {
+          setPhoneConfirm(null);
+          setIsPhoneEditing(true);
+        }
         setPhoneErrorHint(
           'Still waiting for confirmation of this number. Click Confirm again or edit it.',
         );

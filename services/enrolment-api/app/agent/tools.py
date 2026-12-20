@@ -23,6 +23,7 @@ from app.services.chatbot_validation import (
     CHATBOT_FIELDS,
     _extract_date_candidate_from_message,
     _name_key,
+    _validate_strict_marks,
     check_grade_age_fit,
     check_phone_nationality_country_mismatch,
     check_phone_region_mismatch,
@@ -70,6 +71,7 @@ class AgentContext:
     allow_bare_name: bool = True
     awaiting_field: str | None = None
     edit_field: str | None = None
+    prior_edit_field: str | None = None
     selected_school_ids: list[str] = field(default_factory=list)  # staged school IDs
     already_submitted_school_ids: set[str] = field(default_factory=set)
     query_schools: Callable[[dict[str, str]], Any] | None = None
@@ -293,14 +295,22 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
     missing_optional = [f for f in sorted(svc.OPTIONAL_FIELDS) if not filled.get(f)]
     topic_fields = svc.TOPIC_FIELDS.get(ctx.topic, [])
     missing_in_topic = [f for f in topic_fields if not filled.get(f)]
-    next_field = missing_in_topic[0] if missing_in_topic else None
+    topic_next_field = missing_in_topic[0] if missing_in_topic else None
     if (
-        next_field is None
+        topic_next_field is None
         and ctx.topic == "welcome"
         and ctx.awaiting_field
         and not filled.get(ctx.awaiting_field)
     ):
-        next_field = ctx.awaiting_field
+        topic_next_field = ctx.awaiting_field
+    active_edit_field = (
+        None
+        if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("value")
+        else (ctx.edit_field or ctx.prior_edit_field)
+    )
+    if active_edit_field not in CHATBOT_FIELDS:
+        active_edit_field = None
+    effective_next_field = active_edit_field or topic_next_field
     snap: dict[str, Any] = {
         "topic": ctx.topic,
         "fields": filled,
@@ -308,7 +318,7 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         "missing_optional": missing_optional,
         "missing_in_topic": missing_in_topic,
         "topic_complete": ctx.topic in svc.TOPIC_FIELDS and not missing_in_topic,
-        "next_field": next_field,
+        "next_field": effective_next_field,
         "rejected_this_turn": dict(ctx.rejections),
         "pending_rejections": {
             k: dict(v)
@@ -373,22 +383,37 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             if f in svc.REQUIRED_FIELDS and f not in topic_fields and not filled.get(f)
         ]
         snap["current_topic"] = ctx.topic
-        if has_unacknowledged_age_mismatch and not ctx.edit_field:
+        if has_unacknowledged_age_mismatch and not active_edit_field:
             snap["awaiting_field"] = None
         else:
-            snap["awaiting_field"] = ctx.edit_field or ctx.awaiting_field or next_field
+            snap["awaiting_field"] = active_edit_field or ctx.awaiting_field or topic_next_field
         snap["filled_in_topic"] = {f: filled[f] for f in topic_fields if f in filled}
         snap["current_topic_remaining"] = list(missing_in_topic)
         snap["future_topic_missing_required"] = future_topic_missing_required
-        if has_unacknowledged_age_mismatch and not ctx.edit_field:
+        if active_edit_field is not None:
+            rej_reason = ctx.rejections.get(active_edit_field)
+            if rej_reason:
+                snap["ask_next_instruction"] = (
+                    f"Resolve '{active_edit_field}' first (rejected: {rej_reason}; "
+                    f"current saved value: {filled.get(active_edit_field)!r}): explain why "
+                    f"it was not accepted and ask for a valid value for '{active_edit_field}' "
+                    f"before asking for any other field."
+                )
+            else:
+                snap["ask_next_instruction"] = (
+                    f"Resolve the requested edit for '{active_edit_field}' first "
+                    f"(current saved value: {filled.get(active_edit_field)!r}): ask for "
+                    f"the updated '{active_edit_field}' value before asking for any other field."
+                )
+        elif has_unacknowledged_age_mismatch:
             snap["ask_next_instruction"] = (
                 "Resolve the age_grade_warning first: ask the parent whether to update "
                 "'date_of_birth' or 'grade_applying_for' before asking for any other field."
             )
-        elif next_field is not None:
-            snap["next_field_required_before_advancing"] = next_field
+        elif topic_next_field is not None:
+            snap["next_field_required_before_advancing"] = topic_next_field
             snap["ask_next_instruction"] = (
-                f"Ask for '{next_field}' next (remaining in current topic '{ctx.topic}': {missing_in_topic}); "
+                f"Ask for '{topic_next_field}' next (remaining in current topic '{ctx.topic}': {missing_in_topic}); "
                 f"do not jump to future-topic fields until every field in '{ctx.topic}' (including optionals) is answered or declined."
             )
     return snap
@@ -624,15 +649,66 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         },
                         **_state_snapshot(ctx),
                     }
-                ctx.edit_field = edit_field
-                return {
-                    "ok": True,
-                    "edit_field": edit_field,
-                    "current_value": ctx.fields.get(edit_field),
-                    "accepted": {},
-                    "rejected": {},
-                    **_state_snapshot(ctx),
-                }
+                if edit_field == "emergency_contact_phone":
+                    if active_strict_pending is not None and strict_pending_field == "emergency_contact_phone":
+                        if (
+                            (
+                                ctx.intl_phone_validation
+                                and is_phone_region_confirmation(ctx.user_message, active_strict_pending)
+                            )
+                            or (
+                                ctx.strict_field_validation
+                                and is_phone_country_confirmation(ctx.user_message, active_strict_pending)
+                            )
+                        ):
+                            pending_val = str(active_strict_pending.get("value") or "")
+                            if pending_val:
+                                proposed_fields = {"emergency_contact_phone": pending_val}
+                    if not proposed_fields:
+                        if ctx.intl_phone_validation:
+                            ext = extract_and_validate_intl_phone(
+                                ctx.user_message, nationality=ctx.fields.get("nationality")
+                            )
+                            if ext.raw_match:
+                                proposed_fields = {"emergency_contact_phone": ext.e164 or ext.raw_match}
+                        else:
+                            detected = _svc()._detect_awaiting_field_candidate(
+                                ctx.user_message,
+                                awaiting_field="emergency_contact_phone",
+                                strict_validation=ctx.strict_field_validation,
+                                intl_phone_validation=False,
+                                nationality=ctx.fields.get("nationality"),
+                            )
+                            if detected is not None and detected[0] == "emergency_contact_phone":
+                                proposed_fields = {"emergency_contact_phone": detected[1]}
+                if not proposed_fields and edit_field == "previous_marks":
+                    ctx.edit_field = "previous_marks"
+                    vr_marks = (
+                        _validate_strict_marks(ctx.user_message)
+                        if ctx.strict_field_validation
+                        else validate_field("previous_marks", ctx.user_message, raw_input=ctx.user_message)
+                    )
+                    if not vr_marks.valid and vr_marks.reason:
+                        ctx.rejections["previous_marks"] = vr_marks.reason
+                        ctx.rejected_attempts["previous_marks"] = ctx.user_message.strip()
+                        return {
+                            "ok": False,
+                            "edit_field": "previous_marks",
+                            "current_value": ctx.fields.get("previous_marks"),
+                            "accepted": {},
+                            "rejected": {"previous_marks": vr_marks.reason},
+                            **_state_snapshot(ctx),
+                        }
+                if not proposed_fields:
+                    ctx.edit_field = edit_field
+                    return {
+                        "ok": True,
+                        "edit_field": edit_field,
+                        "current_value": ctx.fields.get(edit_field),
+                        "accepted": {},
+                        "rejected": {},
+                        **_state_snapshot(ctx),
+                    }
             before_call = dict(ctx.fields)
             accepted: dict[str, str] = {}
             rejected: dict[str, str] = {}
@@ -913,14 +989,30 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 ctx.fields_updated_this_turn = True
                 if ctx.edit_field and ctx.edit_field in accepted:
                     ctx.edit_field = None
+                if ctx.prior_edit_field and ctx.prior_edit_field in accepted:
+                    ctx.prior_edit_field = None
                 if edit_field and edit_field in accepted:
                     ctx.edit_field = None
-            elif (
-                not rejected
+            if ctx.edit_field and ctx.edit_field in ctx.needs_confirmation:
+                ctx.edit_field = None
+            if ctx.prior_edit_field and ctx.prior_edit_field in ctx.needs_confirmation:
+                ctx.prior_edit_field = None
+            if (
+                not accepted
                 and not ctx.needs_confirmation
                 and edit_field in CHATBOT_FIELDS
+                and (not rejected or edit_field in rejected)
+                and (active_strict_pending is None or edit_field == strict_pending_field)
             ):
                 ctx.edit_field = edit_field
+            elif (
+                not accepted
+                and not ctx.needs_confirmation
+                and ctx.prior_edit_field in CHATBOT_FIELDS
+                and ctx.prior_edit_field in rejected
+                and (active_strict_pending is None or ctx.prior_edit_field == strict_pending_field)
+            ):
+                ctx.edit_field = ctx.prior_edit_field
             ctx.rejections.update(rejected)
             if ctx.strict_field_validation:
                 for name in rejected:

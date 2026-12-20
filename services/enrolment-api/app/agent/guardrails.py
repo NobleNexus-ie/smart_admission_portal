@@ -136,6 +136,8 @@ class _PersistenceGateMiddleware(AgentMiddleware):
                     self._ctx.skip_child_match = bool(snap[8])
                 if len(snap) >= 10:
                     self._ctx.edit_field = snap[9]
+                if len(snap) >= 11:
+                    self._ctx.prior_edit_field = snap[10]
             self._ctx.rejections.clear()
             self._ctx.rejected_attempts.clear()
             self._ctx.needs_confirmation.clear()
