@@ -160,6 +160,10 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "and if it's the child's, whether there is a surname or middle name. "
         "Do not save student_full_name until the parent confirms it belongs to the child."
     ),
+    "topic_context_strict": (
+        "AWAITING FIELD: {awaiting_field}\n"
+        "Already filled/declined in {topic} (do not re-propose unless explicitly corrected): {filled_in_topic}"
+    ),
 }
 
 
@@ -332,6 +336,17 @@ def _state_prompt(ctx: AgentContext):
                 )
             )
         if ctx.strict_field_validation:
+            if (
+                snap["topic"] in {"student_details", "academic_history", "additional_info"}
+                or bool(snap.get("filled_in_topic"))
+            ):
+                parts.append(
+                    STATE_PROMPT_TEMPLATES["topic_context_strict"].format(
+                        awaiting_field=snap.get("awaiting_field") or next_field or "none",
+                        topic=snap["topic"],
+                        filled_in_topic=snap.get("filled_in_topic") or {},
+                    )
+                )
             parts.append(STATE_PROMPT_TEMPLATES["strict_validation_hint"])
             parts.append(STATE_PROMPT_TEMPLATES["strict_reply_rules"])
             has_typo_context = (

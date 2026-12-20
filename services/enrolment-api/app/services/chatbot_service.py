@@ -1856,9 +1856,6 @@ def _detect_message_field_value(
                     if cand and not is_decline_marker(cand) and not _is_skip_or_ack_phrase(cand):
                         return field_name, cand
 
-    if awaiting_field == "previous_marks" and is_bare_numeric_value(remainder):
-        return "previous_marks", remainder
-
     if _STRICT_MARKS_VALUE_RE.fullmatch(remainder):
         return "previous_marks", remainder
 
@@ -2007,12 +2004,8 @@ def _detect_awaiting_field_candidate(
         return None
 
     if awaiting_field == "previous_marks":
-        cand = re.sub(r"(?i)^(?:sorry|actually|it['’]?s|its)[,\s]+", "", cleaned).strip()
-        cand_words = cand.split()
-        if cand and len(cand_words) <= 3 and (
-            re.search(r"\d", cand) or re.fullmatch(r"(?i)[A-F][+-]?", cand)
-        ):
-            return "previous_marks", cand
+        if _STRICT_MARKS_VALUE_RE.fullmatch(cleaned):
+            return "previous_marks", cleaned
         return None
 
     if awaiting_field == "emergency_contact_phone":
@@ -3201,7 +3194,11 @@ class ChatbotService:
                 sn_detected = None
             if sn_detected is not None:
                 sn_field, sn_raw = sn_detected
-                if sn_field not in diff and sn_field not in rejected_reasons:
+                if (
+                    sn_field != "previous_school_name"
+                    and sn_field not in diff
+                    and sn_field not in rejected_reasons
+                ):
                     sn_before = _app_fields(app_data)
                     if intl_on and sn_field == "emergency_contact_phone":
                         ext_sn = extract_and_validate_intl_phone(

@@ -31,7 +31,6 @@ from app.services.chatbot_validation import (
     extract_grade_mentions,
     format_spelled_date,
     has_ambiguous_numeric_date,
-    is_bare_numeric_value,
     is_decline_marker,
     is_greeting_or_chitchat_only,
     is_pending_confirmation_declined,
@@ -345,6 +344,9 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             for f in svc._ORDERED_ALL_FIELDS
             if f in svc.REQUIRED_FIELDS and f not in topic_fields and not filled.get(f)
         ]
+        snap["current_topic"] = ctx.topic
+        snap["awaiting_field"] = ctx.awaiting_field or next_field
+        snap["filled_in_topic"] = {f: filled[f] for f in topic_fields if f in filled}
         snap["current_topic_remaining"] = list(missing_in_topic)
         snap["future_topic_missing_required"] = future_topic_missing_required
         if next_field is not None:
@@ -484,14 +486,6 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         try:
             ctx.propose_fields_called = True
             proposed_fields = dict(fields)
-            if (
-                ctx.awaiting_field == "previous_marks"
-                and "previous_school_name" in proposed_fields
-                and is_bare_numeric_value(proposed_fields["previous_school_name"])
-                and not re.search(r"(?i)\bschool\b", ctx.user_message)
-            ):
-                rerouted_val = proposed_fields.pop("previous_school_name")
-                proposed_fields.setdefault("previous_marks", rerouted_val)
             if is_greeting_or_chitchat_only(ctx.user_message):
                 for name, val in proposed_fields.items():
                     ctx.rejections[name] = "greeting_only"

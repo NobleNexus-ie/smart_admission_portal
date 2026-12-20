@@ -141,7 +141,7 @@ def test_merge_never_overwrites_declined_or_empty_school_with_negative_number():
     assert rej_empty["previous_school_name"][1] == "invalid_school_name"
 
 
-def test_propose_fields_reroutes_bare_number_when_awaiting_previous_marks(monkeypatch):
+def test_marks_routing_is_llm_driven_with_snapshot_and_prompt_context(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
     ctx = AgentContext(
         fields={
@@ -152,15 +152,33 @@ def test_propose_fields_reroutes_bare_number_when_awaiting_previous_marks(monkey
             "previous_school_name": "None",
             "previous_board": "None",
         },
-        user_message="-18",
+        user_message="its -16",
         topic="academic_history",
         awaiting_field="previous_marks",
         strict_field_validation=True,
     )
+    snap = _state_snapshot(ctx)
+    assert snap["current_topic"] == "academic_history"
+    assert snap["awaiting_field"] == "previous_marks"
+    assert snap["filled_in_topic"] == {
+        "grade_applying_for": "Grade 5",
+        "previous_school_name": "None",
+        "previous_board": "None",
+    }
+
+    fake = _FakeModel(script=[_say("Marks cannot be negative. Please share valid marks or say none.")])
+    asyncio.run(run_agent_turn(ctx, uuid4(), [], model=fake))
+    sys_msg = next(str(m.content) for m in fake.seen[0] if isinstance(m, SystemMessage))
+    assert "CURRENT TOPIC: academic_history" in sys_msg
+    assert "AWAITING FIELD: previous_marks" in sys_msg
+    assert "'previous_school_name': 'None'" in sys_msg
+    assert "'previous_board': 'None'" in sys_msg
+
+    # propose_fields must NOT silently reroute previous_school_name into previous_marks
     propose = next(t for t in build_agent_tools(ctx) if t.name == "propose_fields")
-    out = propose.invoke({"fields": {"previous_school_name": "-18"}, "evidence": "-18"})
-    assert out["rejected"] == {"previous_marks": "negative_marks"}
-    assert "previous_school_name" not in out["rejected"]
+    out = propose.invoke({"fields": {"previous_school_name": "-16"}, "evidence": "its -16"})
+    assert out["rejected"] == {"previous_school_name": "invalid_school_name"}
+    assert "previous_marks" not in out["rejected"]
     assert ctx.fields["previous_school_name"] == "None"
     assert "previous_marks" not in ctx.fields
 
@@ -178,63 +196,88 @@ def test_e2e_awaiting_previous_marks_with_negative_and_unsigned_numbers(monkeypa
         "previous_board": "None",
         "_awaiting_field": "previous_marks",
     }
+    base_fields = {k: v for k, v in base_data.items() if not k.startswith("_")}
 
-    # Case A: fake agent misproposes previous_school_name="-18"
+    # Pre-model detector must not hijack natural marks replies via regex/phrase stripping
+    for msg in ("its -16", "sorry its 90"):
+        assert (
+            chatbot_service._compute_pre_model_finding(
+                msg,
+                before=base_fields,
+                awaiting_field="previous_marks",
+                existing_pending=None,
+                confirm_single_word_name=False,
+                strict_validation=True,
+            )
+            is None
+        )
+
+    # Case A: "its -16" while awaiting previous_marks -> LLM proposes previous_marks="-16"
+    seen_rejections: dict[str, str] = {}
+    orig_run = agent_mod.run_agent_turn
+
+    async def capture_run(ctx, sid, hist, **kw):
+        res = await orig_run(ctx, sid, hist, **kw)
+        seen_rejections.update(ctx.rejections)
+        return res
+
+    monkeypatch.setattr(agent_mod, "run_agent_turn", capture_run)
     _use_fake_agent(
         monkeypatch,
         _FakeModel(script=[
-            _call("propose_fields", {"fields": {"previous_school_name": "-18"}, "evidence": "-18"}),
+            _call("propose_fields", {"fields": {"previous_marks": "-16"}, "evidence": "its -16"}),
             _say("Marks cannot be negative. Please share valid marks or say none."),
         ]),
     )
     s_a = _Session(data=base_data)
-    r_a = _respond(s_a, "-18")
+    r_a = _respond(s_a, "its -16")
+    assert seen_rejections == {"previous_marks": "negative_marks"}
+    assert "previous_school_name" not in seen_rejections
     assert r_a["application_data"]["previous_school_name"] == "None"
     assert "previous_marks" not in r_a["application_data"]
     assert s_a.application_data["_awaiting_field"] == "previous_marks"
     assert "previous_school_name" not in s_a.application_data.get("_rejected_corrections", {})
 
-    # Case B: fake agent makes zero tool calls (safety net)
+    # Case B: "sorry its 90" while awaiting previous_marks -> updates marks, preserves school/board
     memory.reset_checkpointer()
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"previous_marks": "90"}, "evidence": "sorry its 90"}),
+            _say("Thanks, I noted 90 as the previous marks."),
+        ]),
+    )
+    s_b = _Session(data=base_data)
+    r_b = _respond(s_b, "sorry its 90")
+    assert r_b["application_data"]["previous_marks"] == "90"
+    assert r_b["application_data"]["previous_school_name"] == "None"
+    assert r_b["application_data"]["previous_board"] == "None"
+    assert r_b["current_topic"] == "additional_info"
+    assert s_b.application_data["_awaiting_field"] == "emergency_contact_name"
+
+    # Case C: zero-tool-call turn on "its -16" -> safety net must not hijack into previous_school_name
+    memory.reset_checkpointer()
+    seen_rejections.clear()
     _use_fake_agent(
         monkeypatch,
         _FakeModel(script=[_say("Marks cannot be negative. Please share valid marks or say none.")]),
     )
-    s_b = _Session(data=base_data)
-    r_b = _respond(s_b, "-18")
-    assert r_b["application_data"]["previous_school_name"] == "None"
-    assert "previous_marks" not in r_b["application_data"]
-    assert s_b.application_data["_awaiting_field"] == "previous_marks"
-
-    # Case C: previous_school_name empty/absent and "-18" arrives
-    memory.reset_checkpointer()
-    empty_school_data = {k: v for k, v in base_data.items() if k != "previous_school_name"}
-    _use_fake_agent(
-        monkeypatch,
-        _FakeModel(script=[
-            _call("propose_fields", {"fields": {"previous_school_name": "-18"}, "evidence": "-18"}),
-            _say("Marks cannot be negative. Please share valid marks or say none."),
-        ]),
-    )
-    s_c = _Session(data=empty_school_data)
-    r_c = _respond(s_c, "-18")
-    assert "previous_school_name" not in r_c["application_data"]
+    s_c = _Session(data=base_data)
+    r_c = _respond(s_c, "its -16")
+    assert "previous_school_name" not in seen_rejections
+    assert "previous_school_name" not in s_c.application_data.get("_rejected_corrections", {})
+    assert r_c["application_data"]["previous_school_name"] == "None"
     assert "previous_marks" not in r_c["application_data"]
     assert s_c.application_data["_awaiting_field"] == "previous_marks"
 
-    # Case D: bare unsigned "85" while awaiting previous_marks (even if misproposed as school name)
-    memory.reset_checkpointer()
-    _use_fake_agent(
-        monkeypatch,
-        _FakeModel(script=[
-            _call("propose_fields", {"fields": {"previous_school_name": "85"}, "evidence": "85"}),
-            _say("Thanks, I noted 85 as the previous marks."),
-        ]),
-    )
-    s_d = _Session(data=base_data)
-    r_d = _respond(s_d, "85")
-    assert r_d["application_data"]["previous_marks"] == "85"
-    assert r_d["application_data"]["previous_school_name"] == "None"
+    # Case D: validate_field("previous_marks", ...) domain checks under strict mode
+    for ok_val in ("90", "90%", "N/A"):
+        vr = validate_field("previous_marks", ok_val)
+        assert vr.valid and vr.value == ok_val, ok_val
+    vr_neg = validate_field("previous_marks", "-16")
+    assert not vr_neg.valid and vr_neg.reason == "negative_marks"
+    vr_high = validate_field("previous_marks", "150%")
+    assert not vr_high.valid and vr_high.reason == "marks_out_of_range"
 
 
 def test_single_word_name_confirmation_template_clarity_and_budget():
@@ -507,6 +550,9 @@ def test_flag_off_parity_for_single_word_name_and_state_snapshot(monkeypatch):
     )
     snap = _state_snapshot(ctx_snap)
     for key in (
+        "current_topic",
+        "awaiting_field",
+        "filled_in_topic",
         "current_topic_remaining",
         "future_topic_missing_required",
         "next_field_required_before_advancing",
