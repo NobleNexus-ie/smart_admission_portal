@@ -531,15 +531,13 @@ export function ChatbotPage() {
     setChildren(nextChildren);
     setIsNewChildFlow(nextSkipChildMatch);
     setAwaitingChildSelection(nextAwaitingChildSelection);
+    setShowChildPicker(nextAwaitingChildSelection);
     if (nextAwaitingChildSelection) {
-      setShowChildPicker(true);
       setIsDobEditing(false);
       setIsGenderEditing(false);
       setIsGenderManualMode(false);
       setIsPhoneEditing(false);
       setPhoneConfirm(null);
-    } else if (nextSkipChildMatch || nextChildren.length === 0 || hasStudentProgress) {
-      setShowChildPicker(false);
     }
     setMissingMandatory(res.missing_mandatory || []);
     setAwaitingField(nextAwaitingChildSelection ? null : (res.awaiting_field ?? null));

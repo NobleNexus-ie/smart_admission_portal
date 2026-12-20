@@ -180,7 +180,9 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
     ),
     "new_child_tool_hint": (
         "If the parent chooses to add a new child instead of a saved child, "
-        "call propose_fields with fields={}, new_child=true, and their quote as evidence."
+        "call propose_fields with fields={}, new_child=true, and their quote as evidence. "
+        "If they give a child name not in the saved list (even a single word), "
+        "call propose_fields with fields={'student_full_name': '<name>'}, new_child=true, and their quote as evidence."
     ),
 }
 
@@ -373,14 +375,9 @@ def _state_prompt(ctx: AgentContext):
                 snap["topic"] in {"student_details", "academic_history", "additional_info"}
                 or bool(snap.get("filled_in_topic"))
             ):
-                awaiting_label = (
-                    "none"
-                    if snap.get("awaiting_child_selection")
-                    else (snap.get("awaiting_field") or next_field or "none")
-                )
                 parts.append(
                     STATE_PROMPT_TEMPLATES["topic_context_strict"].format(
-                        awaiting_field=awaiting_label,
+                        awaiting_field=snap.get("awaiting_field") or next_field or "none",
                         topic=snap["topic"],
                         filled_in_topic=snap.get("filled_in_topic") or {},
                     )
@@ -411,7 +408,6 @@ def _state_prompt(ctx: AgentContext):
             and snap["topic"] in {"welcome", "student_details"}
             and not snap["fields"].get("student_full_name")
             and not ctx.pending_confirmation
-            and not snap.get("awaiting_child_selection")
         ):
             parts.append(STATE_PROMPT_TEMPLATES["single_word_name_hint"])
         active_edit_field = (

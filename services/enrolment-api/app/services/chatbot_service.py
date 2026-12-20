@@ -234,6 +234,14 @@ def _is_awaiting_child_selection(topic: str, app_data: dict | None) -> bool:
     raw = app_data or {}
     if raw.get("_skip_child_match"):
         return False
+    pending = raw.get("_pending_confirmation")
+    if (
+        isinstance(pending, dict)
+        and pending.get("field") == "student_full_name"
+        and pending.get("reason") == "single_word_name"
+        and pending.get("value")
+    ):
+        return False
     children = raw.get("_children") or []
     has_saved_children = any(
         isinstance(c, dict) and str(c.get("name") or "").strip()
@@ -3542,7 +3550,6 @@ class ChatbotService:
             and session.current_topic in {"welcome", "student_details"}
             and ctx.topic in {"welcome", "student_details"}
             and not app_data.get("student_full_name")
-            and not _is_awaiting_child_selection(session.current_topic, app_data)
             and not diff
             and not getattr(ctx, "propose_fields_called", False)
             and getattr(ctx, "awaiting_field", None) in {None, "student_full_name"}
@@ -3566,6 +3573,11 @@ class ChatbotService:
                     in {"needs_more_name", "possible_existing_child"}
                 )
             )
+            awaiting_child_sel = _is_awaiting_child_selection(session.current_topic, app_data)
+            zero_tool_name_ok = (
+                not awaiting_child_sel
+                or (bool(reply) and cleaned_single.casefold() in reply.casefold())
+            )
             if (
                 not skip_for_turn_signal
                 and not same_as_prior_candidate
@@ -3573,6 +3585,8 @@ class ChatbotService:
                 and not is_greeting_or_chitchat_only(user_message)
                 and not is_decline_marker(user_message)
                 and cleaned_single.casefold() not in _NON_NAME_SINGLE_WORDS
+                and not _is_skip_or_ack_phrase(user_message)
+                and zero_tool_name_ok
             ):
                 vr = _deterministic_validate_field("student_full_name", cleaned_single)
                 if vr.valid and vr.value:

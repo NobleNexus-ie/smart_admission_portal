@@ -1045,8 +1045,6 @@ def test_welcome_helo_then_yes_keeps_child_selection_and_never_opens_dob_picker(
     sys_t2 = next(str(m.content) for m in fake_t2.seen[0] if isinstance(m, SystemMessage))
     assert "Awaiting child selection (2 saved: Aarav Sharma, Meera Sharma)." in sys_t2
     assert "yes" in sys_t2.lower()
-    assert "AWAITING FIELD: none" in sys_t2
-    assert STATE_PROMPT_TEMPLATES["single_word_name_hint"] not in sys_t2
 
     # Adversarial check: model tries to propose "Yes" as student_full_name -> rejected
     fake_adv = _FakeModel(
@@ -1062,6 +1060,31 @@ def test_welcome_helo_then_yes_keeps_child_selection_and_never_opens_dob_picker(
     assert "_pending_confirmation" not in s.application_data
     assert r_adv["completeness"] == 0
     assert r_adv["awaiting_field"] is None
+
+    # Adversarial check: model tries new_child=True on ambiguous "yes" -> rejected
+    fake_adv_new = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Yes"}, "new_child": True, "evidence": "yes"}),
+            _say(yes_reply),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_adv_new)
+    r_adv_new = _respond(s, "yes")
+    assert r_adv_new["skip_child_match"] is False
+    assert r_adv_new["awaiting_child_selection"] is True
+    assert r_adv_new["application_data"] == {}
+    assert "_pending_confirmation" not in s.application_data
+    assert r_adv_new["completeness"] == 0
+    assert r_adv_new["awaiting_field"] is None
+
+    # Unlisted greeting typo ("heloo") when bot replies with saved-child list must not stage
+    fake_heloo = _FakeModel(script=[_say(helo_reply)])
+    _use_fake_agent(monkeypatch, fake_heloo)
+    r_heloo = _respond(s, "heloo")
+    assert r_heloo["awaiting_child_selection"] is True
+    assert "_pending_confirmation" not in s.application_data
+    assert r_heloo["completeness"] == 0
+    assert r_heloo["awaiting_field"] is None
 
     # Confirming "new child" exits child selection -> awaiting_field is student_full_name (not DOB)
     fake_new = _FakeModel(script=[_say("Sure! What is your new child's full name?")])
@@ -1084,4 +1107,144 @@ def test_welcome_helo_then_yes_keeps_child_selection_and_never_opens_dob_picker(
     assert r_name["application_data"]["student_full_name"] == "Aarav Patel"
     assert r_name["awaiting_child_selection"] is False
     assert r_name["awaiting_field"] == "date_of_birth"
+
+
+def test_welcome_hello_then_ahaan_stages_and_confirms_new_child_opening_dob_picker(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    saved_children = [
+        {"id": "c1", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"},
+        {"id": "c2", "name": "Hema", "dob": "2017-08-19", "gender": "Female"},
+        {"id": "c3", "name": "Arjun", "dob": "2016-01-10", "gender": "Male"},
+    ]
+
+    def _new_session():
+        return _Session(
+            topic="student_details",
+            data={"_children": list(saved_children), "_awaiting_field": "student_full_name"},
+            history=[{"role": "assistant", "content": "Hi! Which child would you like to apply for?"}],
+        )
+
+    # Sub-scenario A: LLM calls propose_fields(fields={"student_full_name": "Ahaan"}, new_child=True)
+    s_a = _new_session()
+    hello_reply = "Hello! Would you like to apply for Aarav Sharma, Hema, Arjun, or add a new child?"
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say(hello_reply)]))
+    r1_a = _respond(s_a, "hello")
+    assert r1_a["awaiting_child_selection"] is True
+    assert r1_a["awaiting_field"] is None
+    assert r1_a["completeness"] == 0
+    assert "_pending_confirmation" not in s_a.application_data
+
+    memory.reset_checkpointer()
+    fake_a2 = _FakeModel(
+        script=[
+            _call(
+                "propose_fields",
+                {"fields": {"student_full_name": "Ahaan"}, "new_child": True, "evidence": "ahaan"},
+            ),
+            _say("Got it, we'll add Ahaan as a new child! Is Ahaan their full name, or is there a surname?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_a2)
+    r2_a = _respond(s_a, "ahaan")
+    sys_a2 = next(str(m.content) for m in fake_a2.seen[0] if isinstance(m, SystemMessage))
+    assert STATE_PROMPT_TEMPLATES["new_child_tool_hint"] in sys_a2
+    assert STATE_PROMPT_TEMPLATES["single_word_name_hint"] in sys_a2
+    assert r2_a["pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Ahaan",
+        "reason": "single_word_name",
+    }
+    assert r2_a["skip_child_match"] is True
+    assert r2_a["awaiting_child_selection"] is False
+    assert r2_a["children"] == []
+    assert r2_a["awaiting_field"] == "student_full_name"
+
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Ahaan"}, "evidence": "yes, new child"}),
+                _say("Great! What is Ahaan's date of birth?"),
+            ]
+        ),
+    )
+    r3_a = _respond(s_a, "yes, new child")
+    assert r3_a["application_data"]["student_full_name"] == "Ahaan"
+    assert r3_a["completeness"] == 5
+    assert r3_a["awaiting_child_selection"] is False
+    assert r3_a["children"] == []
+    assert r3_a["awaiting_field"] == "date_of_birth"
+
+    # Sub-scenario B: LLM calls propose_fields(fields={"student_full_name": "Ahaan"}) WITHOUT new_child=True
+    memory.reset_checkpointer()
+    s_b = _new_session()
+    fake_b2 = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Ahaan"}, "evidence": "ahaan"}),
+            _say("I'd be happy to add Ahaan! Is Ahaan their full name, or is there a surname or middle name?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_b2)
+    r2_b = _respond(s_b, "ahaan")
+    assert len(fake_b2.seen) >= 2
+    sys_b2_post = next(str(m.content) for m in fake_b2.seen[1] if isinstance(m, SystemMessage))
+    assert "Awaiting child selection" not in sys_b2_post
+    assert "Resolve child selection first" not in sys_b2_post
+    assert r2_b["pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Ahaan",
+        "reason": "single_word_name",
+    }
+    assert r2_b["awaiting_child_selection"] is False
+    assert r2_b["awaiting_field"] == "student_full_name"
+
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Ahaan"}, "evidence": "yes"}),
+                _say("Thanks! What is Ahaan's date of birth?"),
+            ]
+        ),
+    )
+    r3_b = _respond(s_b, "yes")
+    assert r3_b["application_data"]["student_full_name"] == "Ahaan"
+    assert r3_b["completeness"] == 5
+    assert r3_b["awaiting_child_selection"] is False
+    assert r3_b["children"] == []
+    assert r3_b["awaiting_field"] == "date_of_birth"
+
+    # Sub-scenario C: zero-tool-call fallback when LLM echoes "Ahaan" in its clarification reply
+    memory.reset_checkpointer()
+    s_c = _new_session()
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[_say("Would you like to add Ahaan as a new child, and is Ahaan their full name?")]),
+    )
+    r2_c = _respond(s_c, "ahaan")
+    assert r2_c["pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Ahaan",
+        "reason": "single_word_name",
+    }
+    assert r2_c["awaiting_child_selection"] is False
+    assert r2_c["awaiting_field"] == "student_full_name"
+
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Ahaan"}, "evidence": "yes"}),
+                _say("Thanks! What is Ahaan's date of birth?"),
+            ]
+        ),
+    )
+    r3_c = _respond(s_c, "yes")
+    assert r3_c["application_data"]["student_full_name"] == "Ahaan"
+    assert r3_c["completeness"] == 5
+    assert r3_c["awaiting_child_selection"] is False
+    assert r3_c["children"] == []
+    assert r3_c["awaiting_field"] == "date_of_birth"
 

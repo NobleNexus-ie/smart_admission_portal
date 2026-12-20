@@ -367,11 +367,18 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
     )
     saved_names = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
+    has_pending_single_word_name = (
+        isinstance(ctx.pending_confirmation, dict)
+        and ctx.pending_confirmation.get("field") == "student_full_name"
+        and ctx.pending_confirmation.get("reason") == "single_word_name"
+        and bool(ctx.pending_confirmation.get("value"))
+    )
     awaiting_child_selection = (
         ctx.topic in {"welcome", "student_details"}
         and bool(saved_names)
         and not ctx.skip_child_match
         and not has_student_progress
+        and not has_pending_single_word_name
     )
     if awaiting_child_selection:
         snap["awaiting_child_selection"] = True
@@ -413,8 +420,10 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             )
         elif awaiting_child_selection:
             snap["ask_next_instruction"] = (
-                "Resolve child selection first: ask the parent to pick one of the saved "
-                "children or confirm adding a new child before asking for other application fields."
+                "Resolve child selection first: if the parent named a new child not in "
+                f"saved_children ({', '.join(saved_names)}), call propose_fields with "
+                "student_full_name and new_child=true; otherwise ask them to pick a saved "
+                "child or add a new child before asking for other fields."
             )
         elif topic_next_field is not None:
             snap["next_field_required_before_advancing"] = topic_next_field
@@ -462,7 +471,8 @@ class ProposeFieldsArgs(BaseModel):
         default=False,
         description=(
             "Set true when the parent chooses to add/enroll a new child instead of selecting a saved child "
-            "(pass fields={} with their quote as evidence so the saved-child selector is dismissed)."
+            "(pass fields={'student_full_name': '<name>'} when they stated an unmatched child name, or "
+            "fields={} when no name is given yet, with their quote as evidence so the saved-child selector is dismissed)."
         ),
     )
 
@@ -623,6 +633,21 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 else ""
             )
             if new_child:
+                msg_cleaned_new = ctx.user_message.strip().rstrip(".!?").strip()
+                if (
+                    msg_cleaned_new.casefold() in _svc()._NON_NAME_SINGLE_WORDS
+                    or _svc()._is_skip_or_ack_phrase(msg_cleaned_new)
+                ):
+                    return {
+                        "ok": False,
+                        "accepted": {},
+                        "rejected": {"student_full_name": "ambiguous_child_selection"},
+                        "error": {
+                            "code": "ambiguous_child_selection",
+                            "message": "Clarify whether to select a saved child or add a new child before continuing.",
+                        },
+                        **_state_snapshot(ctx),
+                    }
                 ctx.skip_child_match = True
                 if ctx.topic == "welcome":
                     ctx.topic = "student_details"
@@ -646,11 +671,18 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 ctx.fields.get(f)
                 for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
             )
+            has_pending_single_word_name = (
+                isinstance(ctx.pending_confirmation, dict)
+                and ctx.pending_confirmation.get("field") == "student_full_name"
+                and ctx.pending_confirmation.get("reason") == "single_word_name"
+                and bool(ctx.pending_confirmation.get("value"))
+            )
             awaiting_child_selection = (
                 ctx.topic in {"welcome", "student_details"}
                 and bool(saved_names)
                 and not ctx.skip_child_match
                 and not has_student_progress
+                and not has_pending_single_word_name
             )
             if not proposed_fields and edit_field is not None:
                 if awaiting_child_selection:

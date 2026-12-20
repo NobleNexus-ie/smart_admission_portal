@@ -387,7 +387,7 @@ _CONFIRM_FILLER_WORDS = frozenset({
     "my", "his", "her", "their", "our", "he", "she", "they",
     "child", "childs", "child's", "kid", "kids", "kid's",
     "son", "sons", "son's", "daughter", "daughters", "daughter's",
-    "full", "name", "fullname", "only", "just", "all", "single", "first",
+    "full", "name", "fullname", "only", "just", "all", "single", "first", "new", "as",
     "no", "surname", "last", "middle", "family", "other", "please",
     "has", "have", "does", "doesn't", "doesnt", "don't", "dont", "not",
     "ama", "aama", "aamam", "thaan", "haan", "ha", "ji", "sahi", "bas", "sirf",
