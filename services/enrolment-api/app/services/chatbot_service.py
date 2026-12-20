@@ -32,6 +32,7 @@ from app.services.chatbot_validation import (
     classify_single_word_name_reply,
     date_of_birth_issue_from_message,
     extract_and_validate_intl_phone,
+    extract_self_intro_name,
     format_spelled_date,
     grade_input_issue_from_message,
     has_conflicting_date_mentions,
@@ -985,7 +986,7 @@ def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[st
         r"(?<!my\s)\bname\s+is\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
         r"\b(?:called|named)\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
     ]
-    parent_intro = re.search(r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]m|this\s+is)\b", raw_text)
+    parent_intro = re.search(r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]?m|this\s+is)\b", raw_text)
     has_awaiting_marker, awaiting_field = _parse_awaiting_field(system_msg)
     if not has_awaiting_marker and _previous_assistant_question(messages):
         awaiting_field = next(
@@ -2867,6 +2868,19 @@ class ChatbotService:
                         turn_signal_subject = f"candidate='{existing_candidate['value']}'"
                         suppress_pre_model = True
 
+            if (
+                turn_signal is None
+                and session.current_topic in {"welcome", "student_details"}
+                and awaiting_field == "student_full_name"
+                and not before.get("student_full_name")
+            ):
+                self_intro_name = extract_self_intro_name(message)
+                if self_intro_name is not None:
+                    turn_signal = "confirm_child_vs_parent_name"
+                    turn_signal_subject = self_intro_name
+                    existing_pending = None
+                    suppress_pre_model = True
+
             pre_model_finding = (
                 _compute_pre_model_finding(
                     message,
@@ -3344,7 +3358,12 @@ class ChatbotService:
         _clear_resolved_rejected_corrections(app_data, user_message, trackable_attempts)
 
         suppress_legacy_suffix = bool(
-            (getattr(ctx, "strict_field_validation", False) or intl_on) and (reply or "").strip()
+            (
+                getattr(ctx, "strict_field_validation", False)
+                or intl_on
+                or getattr(ctx, "turn_signal", None) == "confirm_child_vs_parent_name"
+            )
+            and (reply or "").strip()
         )
         legacy_suffix_attempts = (
             {}
@@ -3414,10 +3433,14 @@ class ChatbotService:
                 and isinstance(prior_candidate, dict)
                 and _name_key(prior_candidate.get("value")) == _name_key(cleaned_single)
             )
-            skip_for_turn_signal = strict_on and getattr(ctx, "turn_signal", None) in {
-                "needs_more_name",
-                "possible_existing_child",
-            }
+            skip_for_turn_signal = (
+                getattr(ctx, "turn_signal", None) == "confirm_child_vs_parent_name"
+                or (
+                    strict_on
+                    and getattr(ctx, "turn_signal", None)
+                    in {"needs_more_name", "possible_existing_child"}
+                )
+            )
             if (
                 not skip_for_turn_signal
                 and not same_as_prior_candidate
@@ -3555,6 +3578,11 @@ class ChatbotService:
                 app_data,
                 str(app_data["_pending_confirmation"].get("field") or "student_full_name"),
             )
+        elif (
+            getattr(ctx, "turn_signal", None) == "confirm_child_vs_parent_name"
+            and not app_data.get("student_full_name")
+        ):
+            _set_awaiting_field(app_data, "student_full_name")
         elif len(trackable_attempts) == 1:
             only_rejected = next(iter(trackable_attempts))
             keep_topic_awaiting = only_rejected in newly_rejected_corrections or (

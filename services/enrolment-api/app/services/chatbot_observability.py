@@ -96,6 +96,7 @@ _SAFE_CODES = frozenset({
     "pending_confirmation_declined", "pending_confirmation_active",
     "message_contains_field_value", "needs_more_name",
     "possible_existing_child",
+    "confirm_child_vs_parent_name",
 })
 _SAFE_OPERATIONS = frozenset({
     "chatbot_session_flush", "chatbot_session_commit", "db_commit",

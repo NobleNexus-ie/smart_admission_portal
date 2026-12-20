@@ -154,6 +154,12 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "For possible_existing_child, ask whether this is the same saved child or a new child; "
         "do not save or pre-fill yet."
     ),
+    "turn_signal_confirm_child_vs_parent": (
+        "TURN SIGNAL (confirm_child_vs_parent_name): name='{subject}' is not saved. "
+        "Warmly ask whether '{subject}' is the parent/guardian's name or the child's name—"
+        "and if it's the child's, whether there is a surname or middle name. "
+        "Do not save student_full_name until the parent confirms it belongs to the child."
+    ),
 }
 
 
@@ -198,6 +204,12 @@ def _state_prompt(ctx: AgentContext):
             parts.append(
                 STATE_PROMPT_TEMPLATES["turn_signal_greeting"].format(
                     next_field=next_field or "the next missing detail"
+                )
+            )
+        elif ctx.turn_signal == "confirm_child_vs_parent_name":
+            parts.append(
+                STATE_PROMPT_TEMPLATES["turn_signal_confirm_child_vs_parent"].format(
+                    subject=ctx.turn_signal_subject,
                 )
             )
         elif ctx.strict_field_validation and ctx.turn_signal in {"needs_more_name", "possible_existing_child"}:

@@ -526,12 +526,49 @@ def classify_child_match_reply(
     return "other"
 
 
+_SELF_INTRO_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:(?:hi|hello|hey|namaste|vanakkam)[,!.\s]+)*"
+    r"(?:i['’]?m|i\s+am|my\s+name\s+is)\s+(.+?)\s*[.!?]*$"
+)
+_CHILD_REFERENT_RE = re.compile(
+    r"(?i)\b(?:my\s+(?:child|son|daughter|kid)|(?:the|this)\s+(?:child|student)|"
+    r"(?:child|student|son|daughter|his|her)(?:['’]?s)?\s+name\s+is)\b"
+)
+_SELF_INTRO_NON_NAME_FIRST_WORDS = frozenset({
+    "applying", "looking", "trying", "here", "calling", "writing", "asking",
+    "not", "fine", "good", "okay", "ok", "sorry", "sure", "ready", "done",
+    "from", "in", "a", "an", "the",
+})
+
+
+def extract_self_intro_name(raw_input: object) -> str | None:
+    """Return the normalized name if raw_input starts with a self-introduction
+    ('im ', 'i'm ', 'i am ', 'my name is ') without an explicit child referent."""
+    if raw_input is None:
+        return None
+    raw = str(raw_input).strip()
+    if not raw or "?" in raw or _CHILD_REFERENT_RE.search(raw):
+        return None
+    match = _SELF_INTRO_PREFIX_RE.match(raw)
+    if not match:
+        return None
+    candidate = match.group(1).strip().rstrip(".!?").strip()
+    if not candidate or re.search(r"\d", candidate) or not re.search(r"[A-Za-z]", candidate):
+        return None
+    words = candidate.split()
+    if len(words) > 4 or words[0].casefold() in _SELF_INTRO_NON_NAME_FIRST_WORDS:
+        return None
+    return _normalize_name(candidate)
+
+
 def extract_typed_name_for_child_match(message: str) -> str:
     """Extract a bare or lightly wrapped child name from a turn message, or ''."""
     if not message or not message.strip():
         return ""
     raw = message.strip()
     if "?" in raw or is_greeting_or_chitchat_only(raw) or is_decline_marker(raw):
+        return ""
+    if extract_self_intro_name(raw) is not None:
         return ""
     norm = _normalize_confirm_text(raw)
     if (
@@ -2029,7 +2066,7 @@ def merge_validated_fields(
                 # trigger a name conflict or block other valid fields.
                 continue
             has_parent_intro = bool(re.search(
-                r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]m|this\s+is)\b",
+                r"(?i)\b(?:my\s+name\s+is|i\s+am|i['’]?m|this\s+is)\b",
                 raw_input,
             ))
             has_child_referent = bool(re.search(

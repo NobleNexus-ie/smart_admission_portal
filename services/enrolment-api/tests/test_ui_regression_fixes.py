@@ -29,6 +29,7 @@ from app.agent.tools import AgentContext, build_agent_tools  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_observability, chatbot_service  # noqa: E402
 from app.services.chatbot_validation import (  # noqa: E402
+    extract_self_intro_name,
     is_bare_numeric_value,
     merge_validated_fields,
     validate_field,
@@ -258,3 +259,73 @@ def test_single_word_name_confirmation_template_clarity_and_budget():
 
 def test_invalid_school_name_in_observability_safe_codes():
     assert "invalid_school_name" in chatbot_observability._SAFE_CODES
+
+
+def test_extract_self_intro_name_patterns():
+    assert extract_self_intro_name("im hazel") == "Hazel"
+    assert extract_self_intro_name("I'm Hazel") == "Hazel"
+    assert extract_self_intro_name("I am Hazel") == "Hazel"
+    assert extract_self_intro_name("my name is Hazel") == "Hazel"
+    assert extract_self_intro_name("hi im hazel") == "Hazel"
+    assert extract_self_intro_name("My name is Priya Sharma") == "Priya Sharma"
+
+    for non_intro in (
+        "Hazel",
+        "I am applying for Grade 5",
+        "I'm here for admission",
+        "I'm Ravi, my son's name is Aarav",
+        "im fine",
+    ):
+        assert extract_self_intro_name(non_intro) is None, non_intro
+
+
+@pytest.mark.parametrize("topic", ["welcome", "student_details"])
+def test_im_hazel_triggers_confirm_child_vs_parent_and_does_not_save(monkeypatch, topic):
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+
+    base_data = {"_awaiting_field": "student_full_name"}
+    init_history = [{"role": "assistant", "content": "What is your child's full name?"}]
+
+    # Case 1: zero tool calls -> turn_signal rendered, nothing saved or staged as single_word_name
+    fake_zero = _FakeModel(script=[_say("Is Hazel your name or your child's name?")])
+    _use_fake_agent(monkeypatch, fake_zero)
+    s1 = _Session(topic=topic, data=base_data, history=init_history)
+    r1 = _respond(s1, "im hazel")
+    sys1 = next(str(m.content) for m in fake_zero.seen[0] if isinstance(m, SystemMessage))
+    assert "TURN SIGNAL (confirm_child_vs_parent_name): name='Hazel' is not saved." in sys1
+    assert "student_full_name" not in r1["application_data"]
+    assert "_pending_confirmation" not in s1.application_data
+    assert s1.application_data["_awaiting_field"] == "student_full_name"
+
+    # Case 2: model erroneously proposes student_full_name="Hazel" -> rejected as parent_name_not_student_name
+    memory.reset_checkpointer()
+    seen_rejections: dict[str, str] = {}
+    orig_run = agent_mod.run_agent_turn
+
+    async def capture_run(ctx, sid, hist, **kw):
+        res = await orig_run(ctx, sid, hist, **kw)
+        seen_rejections.update(ctx.rejections)
+        return res
+
+    monkeypatch.setattr(agent_mod, "run_agent_turn", capture_run)
+    fake_err = _FakeModel(script=[
+        _call("propose_fields", {"fields": {"student_full_name": "Hazel"}, "evidence": "im hazel"}),
+        _say("Is Hazel your name or your child's name? If it's your child's, is there a surname?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_err)
+    s2 = _Session(topic=topic, data=base_data, history=init_history)
+    r2 = _respond(s2, "im hazel")
+    sys2 = next(str(m.content) for m in fake_err.seen[0] if isinstance(m, SystemMessage))
+    assert "TURN SIGNAL (confirm_child_vs_parent_name): name='Hazel' is not saved." in sys2
+    assert seen_rejections.get("student_full_name") == "parent_name_not_student_name"
+    assert "student_full_name" not in r2["application_data"]
+    assert "_pending_confirmation" not in s2.application_data
+    assert s2.application_data["_awaiting_field"] == "student_full_name"
+
+
+def test_confirm_child_vs_parent_template_budget_and_safe_code():
+    tpl = STATE_PROMPT_TEMPLATES["turn_signal_confirm_child_vs_parent"]
+    assert len(tpl.split()) < 60, f"Template too long: {len(tpl.split())} words"
+    assert "confirm_child_vs_parent_name" not in SYSTEM_PROMPT
+    assert "confirm_child_vs_parent_name" in chatbot_observability._SAFE_CODES
