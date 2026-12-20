@@ -31,6 +31,8 @@ import {
 } from '@/components/chatbot/DatePickerBar';
 import { GenderPickerBar } from '@/components/chatbot/GenderPickerBar';
 import { AgeMismatchBar } from '@/components/chatbot/AgeMismatchBar';
+import { EnrollmentMascot } from '@/components/theme/EnrollmentMascot';
+import { NatureMotionToggle } from '@/components/theme/NatureMotionToggle';
 import {
   formatInternationalDisplay,
   normalizeNationalDigits,
@@ -1342,26 +1344,27 @@ export function ChatbotPage() {
   if (view === 'list') {
     return (
       <div className="page-container max-w-3xl space-y-6">
-        <div className="flex items-center gap-3">
-          <Link
-            to="/dashboard"
-            className="text-slate-400 transition hover:text-brand-600"
-          >
-            <ArrowLeft className="h-5 w-5" />
-          </Link>
-          <div className="flex items-center gap-2">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-purple-500 shadow-glow">
-              <Bot className="h-5 w-5 text-white" />
-            </div>
-            <div>
-              <h1 className="text-lg font-bold text-slate-900">
-                Enrollment Assistant
-              </h1>
-              <p className="text-sm text-slate-500">
-                Chat with our AI assistant to fill your application
-              </p>
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Link
+              to="/dashboard"
+              className="text-slate-400 transition hover:text-brand-600"
+            >
+              <ArrowLeft className="h-5 w-5" />
+            </Link>
+            <div className="flex items-center gap-2">
+              <EnrollmentMascot size="md" />
+              <div>
+                <h1 className="text-lg font-bold text-slate-900">
+                  Enrollment Assistant
+                </h1>
+                <p className="text-sm text-slate-500">
+                  Chat with our AI assistant to fill your application
+                </p>
+              </div>
             </div>
           </div>
+          <NatureMotionToggle compact />
         </div>
 
         <Button onClick={startNewChat} className="w-full shadow-glow">
@@ -1565,9 +1568,13 @@ export function ChatbotPage() {
               <ArrowLeft className="h-5 w-5" />
             </button>
             <div className="flex items-center gap-2">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-purple-500 shadow-glow">
-                <Bot className="h-4 w-4 text-white" />
-              </div>
+              <EnrollmentMascot
+                size="sm"
+                isSending={isSending}
+                messageCount={messages.length}
+                completeness={completeness}
+                isSubmitted={isSubmitted}
+              />
               <div>
                 <h1 className="text-sm font-bold text-slate-900">
                   Enrollment Assistant
@@ -1578,17 +1585,20 @@ export function ChatbotPage() {
               </div>
             </div>
           </div>
-          {!isSubmitted && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleSwitchToForm}
-              disabled={!sessionId}
-            >
-              <FileText className="h-3.5 w-3.5" />
-              Switch to form
-            </Button>
-          )}
+          <div className="flex items-center gap-2">
+            <NatureMotionToggle compact />
+            {!isSubmitted && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleSwitchToForm}
+                disabled={!sessionId}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                Switch to form
+              </Button>
+            )}
+          </div>
         </div>
 
         <div className="mx-auto mt-2 max-w-3xl">
@@ -2101,7 +2111,10 @@ export function ChatbotPage() {
       )}
 
       {!hideTextInput && (
-        <div className="border-t border-slate-200/60 bg-white/80 px-4 py-3 backdrop-blur-lg">
+        <div
+          data-nature-quiet="true"
+          className="border-t border-slate-200/60 bg-white/80 px-4 py-3 backdrop-blur-lg"
+        >
           {!isChildSelectionPending && activePicker === 'phone' && (
             <PhoneInputBar
               countryIso={phoneCountryIso}

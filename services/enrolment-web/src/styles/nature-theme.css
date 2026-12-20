@@ -1,0 +1,337 @@
+/* Isolated kids-friendly ambient nature theme (GPU-friendly transform/opacity only). */
+
+body {
+  background-color: #f6fbf8;
+  background-image:
+    radial-gradient(ellipse 85% 45% at 15% -10%, rgba(186, 230, 253, 0.36), transparent 65%),
+    radial-gradient(ellipse 70% 45% at 92% 0%, rgba(254, 243, 199, 0.32), transparent 62%),
+    radial-gradient(ellipse 75% 40% at 50% 105%, rgba(167, 243, 208, 0.28), transparent 65%);
+  background-attachment: fixed;
+}
+
+.nature-layer-far {
+  transform: translate3d(
+    calc(var(--nature-px, 0px) * 0.35),
+    calc(var(--nature-py, 0px) * 0.35),
+    0
+  );
+  will-change: transform;
+}
+
+.nature-layer-mid {
+  transform: translate3d(
+    calc(var(--nature-px, 0px) * 0.65),
+    calc(var(--nature-py, 0px) * 0.65),
+    0
+  );
+  will-change: transform;
+}
+
+.nature-layer-near {
+  transform: translate3d(
+    var(--nature-px, 0px),
+    var(--nature-py, 0px),
+    0
+  );
+  will-change: transform;
+}
+
+/* Keyframes (transform & opacity only) */
+
+@keyframes nature-sun-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nature-cloud-drift {
+  0% {
+    transform: translate3d(-18vw, 0, 0);
+    opacity: 0;
+  }
+  8% {
+    opacity: 0.72;
+  }
+  92% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(118vw, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-bird-glide {
+  0% {
+    transform: translate3d(-12vw, 0px, 0) scale(0.95);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.78;
+  }
+  35% {
+    transform: translate3d(28vw, -10px, 0) scale(1);
+  }
+  65% {
+    transform: translate3d(68vw, 6px, 0) scale(0.97);
+  }
+  90% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(112vw, -8px, 0) scale(0.92);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-bird-wing {
+  0%, 100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(-0.55);
+  }
+}
+
+@keyframes nature-bird-bob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  30% {
+    transform: translate3d(0, -2.5px, 0) rotate(-2deg);
+  }
+  60% {
+    transform: translate3d(0, 0, 0) rotate(1.5deg);
+  }
+  80% {
+    transform: translate3d(0, -1px, 0) rotate(-1deg);
+  }
+}
+
+@keyframes nature-tree-sway {
+  0%, 100% {
+    transform: rotate(-1.2deg);
+  }
+  50% {
+    transform: rotate(1.2deg);
+  }
+}
+
+@keyframes nature-leaf-drift {
+  0% {
+    transform: translate3d(0px, -24px, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.78;
+  }
+  35% {
+    transform: translate3d(28px, 28vh, 0) rotate(85deg);
+  }
+  65% {
+    transform: translate3d(-18px, 60vh, 0) rotate(190deg);
+  }
+  88% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(22px, 96vh, 0) rotate(290deg);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-bunny-ear {
+  0%, 72%, 100% {
+    transform: rotate(0deg);
+  }
+  78% {
+    transform: rotate(-8deg);
+  }
+  84% {
+    transform: rotate(4deg);
+  }
+  90% {
+    transform: rotate(-4deg);
+  }
+}
+
+@keyframes nature-fox-tail {
+  0%, 100% {
+    transform: rotate(-4deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+
+/* Mascot micro-reactions */
+
+@keyframes nature-mascot-idle {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -1.5px, 0);
+  }
+}
+
+@keyframes nature-wing-left-flutter {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-22deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+  75% {
+    transform: rotate(-16deg);
+  }
+}
+
+@keyframes nature-wing-right-flutter {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(22deg);
+  }
+  50% {
+    transform: rotate(-6deg);
+  }
+  75% {
+    transform: rotate(16deg);
+  }
+}
+
+@keyframes nature-mascot-hop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  30% {
+    transform: translate3d(0, -5px, 0) scale(1.06);
+  }
+  60% {
+    transform: translate3d(0, 0.5px, 0) scale(0.98);
+  }
+  80% {
+    transform: translate3d(0, -2px, 0) scale(1.02);
+  }
+}
+
+@keyframes nature-sparkle-burst {
+  0% {
+    transform: translate3d(0, 2px, 0) scale(0.35);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--sp-x, 0px), var(--sp-y, -14px), 0) scale(1.1);
+    opacity: 0;
+  }
+}
+
+/* Helper classes */
+
+.nature-sun-rays {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-sun-spin 45s linear infinite;
+}
+
+.nature-cloud {
+  animation: nature-cloud-drift var(--cloud-duration, 56s) linear var(--cloud-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-bird-glide {
+  animation: nature-bird-glide var(--bird-duration, 24s) linear var(--bird-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-bird-wing {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-bird-wing 0.55s ease-in-out infinite;
+}
+
+.nature-bird-bob {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-bird-bob 3.8s ease-in-out infinite;
+}
+
+.nature-tree-sway {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: nature-tree-sway var(--sway-duration, 6.5s) ease-in-out var(--sway-delay, 0s) infinite;
+}
+
+.nature-leaf {
+  animation: nature-leaf-drift var(--leaf-duration, 16s) ease-in-out var(--leaf-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-bunny-ear {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: nature-bunny-ear 4.6s ease-in-out infinite;
+}
+
+.nature-fox-tail {
+  transform-box: fill-box;
+  transform-origin: left bottom;
+  animation: nature-fox-tail 3.6s ease-in-out infinite;
+}
+
+.nature-mascot-idle {
+  animation: nature-mascot-idle 3.4s ease-in-out infinite;
+}
+
+.nature-mascot-hop {
+  animation: nature-mascot-hop 0.72s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-wing-left {
+  transform-box: fill-box;
+  transform-origin: right center;
+}
+
+.nature-wing-right {
+  transform-box: fill-box;
+  transform-origin: left center;
+}
+
+.nature-wing-left-active {
+  animation: nature-wing-left-flutter 0.65s ease-in-out 1;
+}
+
+.nature-wing-right-active {
+  animation: nature-wing-right-flutter 0.65s ease-in-out 1;
+}
+
+.nature-sparkle {
+  animation: nature-sparkle-burst 0.9s ease-out forwards;
+}
+
+/* Pause & OS reduced motion support */
+
+.nature-paused,
+.nature-paused * {
+  animation-play-state: paused !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nature-animated,
+  .nature-animated * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -3,6 +3,9 @@ import { Routes, Route, Navigate } from 'react-router-dom';
 
 import { ParentAuthGuard, ParentLayout } from '@/components/layout/ParentLayout';
 import { StaffAuthGuard, StaffLayout } from '@/components/layout/StaffLayout';
+import { NatureThemeProvider } from '@/components/theme/NatureThemeContext';
+import { NatureBackdrop } from '@/components/theme/NatureBackdrop';
+import { NatureCursorTrail } from '@/components/theme/NatureCursorTrail';
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
   state = { hasError: false };
@@ -71,7 +74,10 @@ import { StaffSetupPage } from '@/pages/staff/StaffSetupPage';
 export function App() {
   return (
     <ErrorBoundary>
-    <Routes>
+      <NatureThemeProvider>
+        <NatureBackdrop />
+        <div className="relative z-10 min-h-screen">
+          <Routes>
       {/* Public */}
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginPage />} />
@@ -125,7 +131,10 @@ export function App() {
 
       {/* Fallback */}
       <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+          </Routes>
+        </div>
+        <NatureCursorTrail />
+      </NatureThemeProvider>
     </ErrorBoundary>
   );
 }
