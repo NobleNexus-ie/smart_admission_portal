@@ -187,6 +187,7 @@ export function ChatbotPage() {
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showChildPicker, setShowChildPicker] = useState(false);
+  const [isNewChildFlow, setIsNewChildFlow] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [phoneCountryIso, setPhoneCountryIso] = useState('IN');
   const [phoneCountryTouched, setPhoneCountryTouched] = useState(false);
@@ -199,6 +200,7 @@ export function ChatbotPage() {
   const [isDobEditing, setIsDobEditing] = useState(false);
   const [dobErrorHint, setDobErrorHint] = useState<string | null>(null);
   const [isGenderEditing, setIsGenderEditing] = useState(false);
+  const [isGenderManualMode, setIsGenderManualMode] = useState(false);
   const [genderErrorHint, setGenderErrorHint] = useState<string | null>(null);
   const [useManualTextFallback, setUseManualTextFallback] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -284,10 +286,14 @@ export function ChatbotPage() {
               : passivePhoneFallback
                 ? 'phone'
                 : null;
-  const pickerLocksTextInput = activePicker !== null && !useManualTextFallback;
+  const pickerLocksTextInput =
+    activePicker !== null && (isGenderManualMode || !useManualTextFallback);
 
   useEffect(() => {
     setUseManualTextFallback(false);
+    if (activePicker !== 'gender') {
+      setIsGenderManualMode(false);
+    }
   }, [activePicker]);
 
   useEffect(() => {
@@ -352,6 +358,7 @@ export function ChatbotPage() {
     setIsDobEditing(false);
     setDobErrorHint(null);
     setIsGenderEditing(false);
+    setIsGenderManualMode(false);
     setGenderErrorHint(null);
     setUseManualTextFallback(false);
   }
@@ -379,6 +386,7 @@ export function ChatbotPage() {
     setAlreadySubmittedSchoolIds(new Set());
     setInput('');
     setShowChildPicker(false);
+    setIsNewChildFlow(false);
     setIsEditing(false);
     resetPickerStates();
     setError(null);
@@ -401,7 +409,12 @@ export function ChatbotPage() {
       const res = await chatbotApi.resume(id);
       applyResponse(res);
       setShowChildPicker(
-        Boolean(res.children && res.children.length > 0 && res.status === 'active'),
+        Boolean(
+          !res.skip_child_match &&
+            res.children &&
+            res.children.length > 0 &&
+            res.status === 'active',
+        ),
       );
       if ((res.current_topic === 'schools' || res.current_topic === 'documents') && res.schools === undefined) {
         await loadSchools(id);
@@ -422,7 +435,9 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.start();
       applyResponse(res);
-      setShowChildPicker(Boolean(res.children && res.children.length > 0));
+      setShowChildPicker(
+        Boolean(!res.skip_child_match && res.children && res.children.length > 0),
+      );
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
@@ -454,8 +469,10 @@ export function ChatbotPage() {
     setRejectedCorrections(nextRejected);
     setSessionStatus(res.status);
     const nextChildren = res.children || [];
+    const nextSkipChildMatch = Boolean(res.skip_child_match);
     setChildren(nextChildren);
-    if (nextChildren.length === 0) {
+    setIsNewChildFlow(nextSkipChildMatch);
+    if (nextSkipChildMatch || nextChildren.length === 0) {
       setShowChildPicker(false);
     }
     setMissingMandatory(res.missing_mandatory || []);
@@ -539,10 +556,11 @@ export function ChatbotPage() {
 
     if (nextGender && nextGender !== prevGender) {
       setIsGenderEditing(false);
+      setIsGenderManualMode(false);
       setGenderErrorHint(null);
     } else if (genderRejectionChanged) {
       setIsGenderEditing(true);
-      setGenderErrorHint('Please choose Male, Female, or Other.');
+      setGenderErrorHint('Please choose a valid gender option or enter a custom label under Other.');
     }
 
     prevAppDataRef.current = res.application_data;
@@ -613,6 +631,7 @@ export function ChatbotPage() {
 
   async function handleNewChildInstead() {
     if (!sessionId) return;
+    setIsNewChildFlow(true);
     setShowChildPicker(false);
     setIsEditing(false);
     resetPickerStates();
@@ -773,6 +792,7 @@ export function ChatbotPage() {
         res.edit_field !== 'gender';
       if (wasAccepted) {
         setIsGenderEditing(false);
+        setIsGenderManualMode(false);
         setEditField((prev) => (prev === 'gender' ? null : prev));
         setGenderErrorHint(null);
         setUseManualTextFallback(false);
@@ -786,7 +806,7 @@ export function ChatbotPage() {
         }
       } else {
         setIsGenderEditing(true);
-        setGenderErrorHint('Please choose a valid option (Male, Female, Other, Non-binary, or Prefer not to say).');
+        setGenderErrorHint('Please choose a valid gender option or enter a custom label under Other.');
       }
     } catch (err) {
       setError(getErrorMessage(err));
@@ -1469,7 +1489,7 @@ export function ChatbotPage() {
           ))}
 
           {/* Child picker card */}
-          {showChildPicker && children.length > 0 && (
+          {showChildPicker && !isNewChildFlow && children.length > 0 && (
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -1987,11 +2007,16 @@ export function ChatbotPage() {
             <GenderPickerBar
               currentValue={appData.gender}
               onSelect={handleGenderSelect}
+              onManualModeChange={(isManual) => {
+                setIsGenderManualMode(isManual);
+                if (isManual) setUseManualTextFallback(false);
+              }}
               onCancelEdit={
                 (isGenderEditing && awaitingField !== 'gender') ||
                 (editField === 'gender' && Boolean(appData.gender))
                   ? () => {
                       setIsGenderEditing(false);
+                      setIsGenderManualMode(false);
                       setGenderErrorHint(null);
                       setEditField((prev) => (prev === 'gender' ? null : prev));
                       setUseManualTextFallback(false);
@@ -2037,7 +2062,9 @@ export function ChatbotPage() {
                         : 'Use the phone input above to enter the number...'
                       : activePicker === 'dob'
                         ? 'Use the calendar above to select date of birth...'
-                        : 'Use the buttons above to choose gender...'
+                        : isGenderManualMode
+                          ? 'Use the custom gender input above...'
+                          : 'Use the buttons above to choose gender...'
                     : isGradeEditing
                       ? 'Enter the corrected grade (e.g. Grade 8, Nursery, LKG)...'
                       : isEditing
@@ -2058,7 +2085,8 @@ export function ChatbotPage() {
               <SendHorizontal className="h-4 w-4" />
             </button>
           </form>
-          {activePicker !== null && (
+          {activePicker !== null &&
+            !(activePicker === 'gender' && isGenderManualMode) && (
             <div className="mx-auto mt-1.5 flex max-w-3xl justify-end">
               <button
                 type="button"

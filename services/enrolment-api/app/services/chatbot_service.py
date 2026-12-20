@@ -997,6 +997,12 @@ def _extract_student_details_fallback(messages: list[dict[str, str]]) -> dict[st
             if g in words:
                 fields["gender"] = {"boy": "Male", "girl": "Female"}.get(g, g.capitalize())
                 break
+        if "gender" not in fields:
+            gender_vr = _deterministic_validate_field(
+                "gender", raw_text.strip(), raw_input=raw_text
+            )
+            if gender_vr.valid and gender_vr.value:
+                fields["gender"] = gender_vr.value
 
     name_patterns = [
         r"(?:my\s+child(?:['’]s)?|my\s+(?:son|daughter)|the\s+child)['’]?s?\s+name\s+is\s+([A-Za-z][\w.'’\-]*(?:\s+[A-Za-z][\w.'’\-]*){0,3})",
@@ -1796,7 +1802,7 @@ _LABELED_SAFETY_NET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)^\s*(?:(?:actually[,\s]+)?(?:sorry[,\s]+)?(?:change\s+|update\s+|set\s+|correct\s+)?"
             r"(?:the\s+|child['’]?s\s+|student['’]?s\s+)?)?gender\s*(?:is|should\s+be|to|:|=|-)\s*"
-            r"([a-z][a-z\s'\-]{0,24})[.!]*\s*$"
+            r"([a-z][a-z\s'\-:()]{0,47})[.!]*\s*$"
         ),
     ),
     (
@@ -1906,7 +1912,12 @@ def _detect_message_field_value(
     if calling_code_for_nationality(remainder) is not None:
         return "nationality", remainder
 
-    if remainder.casefold() in _EXPLICIT_GENDER_WORDS or has_negated_gender_mention(remainder):
+    if (
+        remainder.casefold() in _EXPLICIT_GENDER_WORDS
+        or remainder.casefold() in VALID_GENDERS
+        or has_negated_gender_mention(remainder)
+        or _deterministic_validate_field("gender", remainder, raw_input=user_message).valid
+    ):
         return "gender", remainder
 
     return None
@@ -1979,6 +1990,12 @@ def _detect_awaiting_field_candidate(
             return "emergency_contact_phone", cleaned
         return None
     if not words or len(words) > 4 or len(cleaned) > 40:
+        if (
+            awaiting_field == "gender"
+            and len(cleaned) <= 50
+            and (cleaned.casefold().startswith("other:") or message_has_gender_content(cleaned))
+        ):
+            return "gender", cleaned
         return None
 
     if awaiting_field == "date_of_birth":
@@ -2217,6 +2234,16 @@ _COMMAND_MESSAGES = frozenset({
     "__application_submitted__",
     "__apply_more_schools__",
 })
+
+
+_BARE_NEW_CHILD_NEGATIVES = frozenset({"no", "nope", "nah", "illa", "illai", "nahi", "nahin"})
+
+
+def _is_explicit_new_child_choice(message: str) -> bool:
+    """Return True when message explicitly chooses a new child (excluding bare 'no')."""
+    if classify_child_match_reply(message, "", "") != "new_child":
+        return False
+    return message.strip().lower().rstrip(".!?") not in _BARE_NEW_CHILD_NEGATIVES
 
 
 def _is_chatbot_command_message(message: str) -> bool:
@@ -2884,6 +2911,23 @@ class ChatbotService:
                         turn_signal = "needs_more_name"
                         turn_signal_subject = f"candidate='{existing_candidate['value']}'"
                         suppress_pre_model = True
+
+            if (
+                not skip_child_match
+                and session.current_topic in {"welcome", "student_details"}
+                and bool(app_data.get("_children"))
+                and not app_data.get("_skip_child_match")
+                and not before.get("student_full_name")
+                and possible_existing_child is None
+                and not (
+                    isinstance(existing_pending, dict)
+                    and existing_pending.get("reason") == "possible_existing_child"
+                )
+                and _is_explicit_new_child_choice(message)
+            ):
+                skip_child_match = True
+                if staged_topic == "welcome":
+                    staged_topic = "student_details"
 
             if (
                 turn_signal is None
@@ -4591,6 +4635,14 @@ class ChatbotService:
 
         app_data = dict(session.application_data or {})
         fields_before_turn = _app_fields(app_data)
+        if (
+            session.current_topic in {"welcome", "student_details"}
+            and bool(app_data.get("_children"))
+            and not app_data.get("_skip_child_match")
+            and not fields_before_turn.get("student_full_name")
+            and _is_explicit_new_child_choice(message)
+        ):
+            app_data["_skip_child_match"] = True
         extracted_candidates = dict(llm_result.get("extracted_fields") or {})
         if (
             awaiting_field == "previous_marks"
@@ -5168,9 +5220,10 @@ class ChatbotService:
             fields.get(field)
             for field in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
         )
+        skip_child_match = bool(raw_data.get("_skip_child_match"))
         children = (
             []
-            if raw_data.get("_skip_child_match") or has_student_progress
+            if skip_child_match or has_student_progress
             else (raw_data.get("_children") or [])
         )
         selected_school_ids = raw_data.get("_selected_school_ids") or []
@@ -5190,6 +5243,7 @@ class ChatbotService:
                 if session.status == "submitted"
                 else _resolve_awaiting_field(session.current_topic, raw_data)
             ),
+            "skip_child_match": skip_child_match,
             "children": children,
             "selected_school_ids": selected_school_ids,
             "already_submitted_school_ids": already_submitted_school_ids,

@@ -806,3 +806,184 @@ def test_welcome_greeting_includes_child_selection_context_and_hint(monkeypatch)
     assert "Awaiting child selection (2 saved: Aarav Sharma, Meera Sharma)." in sys_e2e
     assert resp["application_data"] == {}
     assert resp["message"] == reply
+
+
+def test_new_child_persists_skip_child_match_and_hides_children_before_name_saved(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    saved_children = [
+        {"id": "c1", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"},
+        {"id": "c2", "name": "Meera Sharma", "dob": "2017-08-19", "gender": "Female"},
+    ]
+    s = _Session(
+        topic="welcome",
+        data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Hi! Would you like to select a saved child or add a new child?"}],
+    )
+    svc = chatbot_service.ChatbotService(_DB(s))
+    init_resp = svc._session_to_response(s)
+    assert len(init_resp["children"]) == 2
+    assert init_resp["skip_child_match"] is False
+
+    # Turn 1: parent types "new child" -> skip_child_match persisted, children cleared, reply verbatim
+    new_child_reply = "Sure! Let's add a new child. What is your child's full name?"
+    fake_t1 = _FakeModel(script=[_say(new_child_reply)])
+    _use_fake_agent(monkeypatch, fake_t1)
+    r1 = _respond(s, "new child")
+    sys_t1 = next(str(m.content) for m in fake_t1.seen[0] if isinstance(m, SystemMessage))
+    assert "Awaiting child selection" not in sys_t1
+    assert s.application_data["_skip_child_match"] is True
+    assert r1["skip_child_match"] is True
+    assert r1["children"] == []
+    assert r1["current_topic"] == "student_details"
+    assert r1["awaiting_field"] == "student_full_name"
+    assert r1["message"] == new_child_reply
+
+    # Turn 2: parent enters single-word name "jenner" -> still unsaved, card stays hidden
+    fake_t2 = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Jenner"}, "evidence": "jenner"}),
+            _say("Is Jenner your child's full name, or is there a surname or middle name?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_t2)
+    r2 = _respond(s, "jenner")
+    assert "student_full_name" not in r2["application_data"]
+    assert s.application_data["_skip_child_match"] is True
+    assert r2["skip_child_match"] is True
+    assert r2["children"] == []
+
+    # Turn 3: parent confirms "yes" -> name saved, card remains hidden
+    fake_t3 = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Jenner"}, "evidence": "yes"}),
+            _say("Great! What is Jenner's date of birth?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_t3)
+    r3 = _respond(s, "yes")
+    assert r3["application_data"]["student_full_name"] == "Jenner"
+    assert r3["skip_child_match"] is True
+    assert r3["children"] == []
+    assert r3["awaiting_field"] == "date_of_birth"
+
+
+def test_structured_new_child_tool_call_and_limit_hit_rollback(monkeypatch):
+    saved_children = [{"id": "c1", "name": "Aarav Sharma"}]
+    s = _Session(
+        topic="welcome",
+        data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Would you like to apply for a saved child or someone new?"}],
+    )
+    reply = "Of course! What is the new child's full name?"
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {}, "new_child": True, "evidence": "someone else today"}),
+                _say(reply),
+            ]
+        ),
+    )
+    resp = _respond(s, "someone else today")
+    assert s.application_data["_skip_child_match"] is True
+    assert resp["skip_child_match"] is True
+    assert resp["children"] == []
+    assert resp["current_topic"] == "student_details"
+    assert resp["message"] == reply
+
+    # Verify limit-hit rolls back ctx.skip_child_match
+    monkeypatch.setattr(get_settings(), "AGENT_MAX_TOOL_CALLS", 1)
+    ctx_rb = AgentContext(
+        topic="welcome",
+        saved_children=["Aarav Sharma"],
+        user_message="someone else today",
+        skip_child_match=False,
+    )
+    fake_rb = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {}, "new_child": True, "evidence": "someone else today"}),
+            _call("get_application_state", {}),
+            _say("Done."),
+        ]
+    )
+    res_rb = asyncio.run(run_agent_turn(ctx_rb, uuid4(), [], model=fake_rb))
+    assert res_rb.limit_hit is True
+    assert ctx_rb.skip_child_match is False
+
+
+def test_new_child_command_resume_and_bare_no_behavior(monkeypatch):
+    saved_children = [{"id": "c1", "name": "Aarav Sharma"}]
+
+    # __new_child__ sets skip_child_match and persists across resume_session
+    s_cmd = _Session(
+        topic="welcome",
+        data={
+            "_parent_context": {"name": "Test Parent"},
+            "_children": saved_children,
+            "_awaiting_field": "student_full_name",
+        },
+    )
+    r_cmd = _respond(s_cmd, "__new_child__")
+    assert s_cmd.application_data["_skip_child_match"] is True
+    assert r_cmd["skip_child_match"] is True
+    assert r_cmd["children"] == []
+
+    svc = chatbot_service.ChatbotService(_DB(s_cmd))
+    r_resume = asyncio.run(svc._resume_session(s_cmd.id, s_cmd.parent_id))
+    assert r_resume["skip_child_match"] is True
+    assert r_resume["children"] == []
+
+    # Bare "no" must NOT falsely set _skip_child_match
+    memory.reset_checkpointer()
+    s_no = _Session(
+        topic="welcome",
+        data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Would you like to select Aarav Sharma or add a new child?"}],
+    )
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say("Would you like to add a new child instead?")]))
+    r_no = _respond(s_no, "no")
+    assert not s_no.application_data.get("_skip_child_match")
+    assert r_no["skip_child_match"] is False
+    assert len(r_no["children"]) == 1
+
+
+def test_new_child_tool_hint_not_in_system_prompt_and_conditional():
+    tpl = STATE_PROMPT_TEMPLATES["new_child_tool_hint"]
+    assert tpl not in SYSTEM_PROMPT
+    assert "new_child" not in SYSTEM_PROMPT
+
+    fake_on = _FakeModel(script=[_say("ok")])
+    asyncio.run(
+        run_agent_turn(
+            AgentContext(
+                topic="welcome",
+                user_message="hi",
+                saved_children=["Aarav Sharma"],
+                skip_child_match=False,
+            ),
+            uuid4(),
+            [],
+            model=fake_on,
+        )
+    )
+    sys_on = next(str(m.content) for m in fake_on.seen[0] if isinstance(m, SystemMessage))
+    assert tpl in sys_on
+
+    fake_off = _FakeModel(script=[_say("ok")])
+    asyncio.run(
+        run_agent_turn(
+            AgentContext(
+                topic="welcome",
+                user_message="hi",
+                saved_children=["Aarav Sharma"],
+                skip_child_match=True,
+            ),
+            uuid4(),
+            [],
+            model=fake_off,
+        )
+    )
+    sys_off = next(str(m.content) for m in fake_off.seen[0] if isinstance(m, SystemMessage))
+    assert tpl not in sys_off

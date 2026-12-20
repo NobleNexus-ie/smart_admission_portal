@@ -174,6 +174,10 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "On a greeting (e.g. 'hi', 'helo'), greet warmly and guide them to pick a saved child "
         "or add a new child—don't ask 'How can I assist you today?'."
     ),
+    "new_child_tool_hint": (
+        "If the parent chooses to add a new child instead of a saved child, "
+        "call propose_fields with fields={}, new_child=true, and their quote as evidence."
+    ),
 }
 
 
@@ -214,6 +218,7 @@ def _state_prompt(ctx: AgentContext):
                     names=", ".join(saved_list),
                 )
             )
+            parts.append(STATE_PROMPT_TEMPLATES["new_child_tool_hint"])
         parts.append(STATE_PROMPT_TEMPLATES["corrections_and_validation"])
         parts.append(STATE_PROMPT_TEMPLATES["natural_conversation"])
         if ctx.last_assistant_message.strip():
@@ -343,6 +348,12 @@ def _state_prompt(ctx: AgentContext):
                 )
             elif pf_details.get("possible_reason"):
                 details_part = f" [possible_reason={pf_details.get('possible_reason')}]"
+            elif (
+                pre_finding.get("status") == "accepted"
+                and pre_finding.get("field") == "gender"
+                and pre_finding.get("value")
+            ):
+                details_part = f" [value={pre_finding.get('value')}]"
             else:
                 details_part = ""
             parts.append(

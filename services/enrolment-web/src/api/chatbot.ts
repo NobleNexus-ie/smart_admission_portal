@@ -73,6 +73,7 @@ export interface ChatbotResponse {
   edit_field?: string | null;
   age_grade_warning?: AgeGradeWarning | null;
   pending_confirmation?: PendingConfirmation | null;
+  skip_child_match?: boolean;
   children: ChildOption[];
   selected_school_ids: string[];
   already_submitted_school_ids: string[];

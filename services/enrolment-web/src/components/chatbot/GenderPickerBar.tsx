@@ -9,8 +9,41 @@ export const GENDER_OPTIONS: readonly GenderOption[] = ['Male', 'Female', 'Other
 export const OTHER_GENDER_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
   { label: 'Non-binary', value: 'Non-binary' },
   { label: 'Prefer not to say', value: 'Prefer not to say' },
+  { label: 'Transgender', value: 'Transgender' },
+  { label: 'Genderfluid', value: 'Genderfluid' },
+  { label: 'Genderqueer', value: 'Genderqueer' },
+  { label: 'Agender', value: 'Agender' },
+  { label: 'Intersex', value: 'Intersex' },
+  { label: 'Third gender', value: 'Third gender' },
   { label: 'Keep as Other', value: 'Other' },
 ];
+
+const CANONICAL_GENDER_MAP: Readonly<Record<string, string>> = {
+  male: 'Male',
+  female: 'Female',
+  other: 'Other',
+  'non-binary': 'Non-binary',
+  nonbinary: 'Non-binary',
+  'non binary': 'Non-binary',
+  'prefer not to say': 'Prefer not to say',
+  transgender: 'Transgender',
+  trans: 'Transgender',
+  genderfluid: 'Genderfluid',
+  'gender fluid': 'Genderfluid',
+  genderqueer: 'Genderqueer',
+  agender: 'Agender',
+  intersex: 'Intersex',
+  'third gender': 'Third gender',
+};
+
+export function formatManualGenderValue(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (/^other\s*[:(]/i.test(cleaned)) return cleaned;
+  const canonical = CANONICAL_GENDER_MAP[cleaned.toLowerCase()];
+  if (canonical) return canonical;
+  return `Other: ${cleaned}`;
+}
 
 type PickerMode = 'primary' | 'other' | 'manual';
 
@@ -18,6 +51,7 @@ interface GenderPickerBarProps {
   currentValue?: string;
   onSelect: (gender: string) => void;
   onCancelEdit?: () => void;
+  onManualModeChange?: (isManual: boolean) => void;
   disabled: boolean;
   errorHint?: string | null;
 }
@@ -26,12 +60,20 @@ export function GenderPickerBar({
   currentValue,
   onSelect,
   onCancelEdit,
+  onManualModeChange,
   disabled,
   errorHint,
 }: GenderPickerBarProps) {
   const [mode, setMode] = useState<PickerMode>('primary');
   const [customValue, setCustomValue] = useState('');
   const manualInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    onManualModeChange?.(mode === 'manual');
+    return () => {
+      onManualModeChange?.(false);
+    };
+  }, [mode, onManualModeChange]);
 
   useEffect(() => {
     if (mode === 'manual') {
@@ -53,9 +95,9 @@ export function GenderPickerBar({
 
   function handleManualSubmit(e: FormEvent) {
     e.preventDefault();
-    const trimmed = customValue.trim();
-    if (disabled || !trimmed) return;
-    onSelect(trimmed);
+    const formatted = formatManualGenderValue(customValue);
+    if (disabled || !formatted) return;
+    onSelect(formatted);
   }
 
   return (
@@ -65,7 +107,7 @@ export function GenderPickerBar({
           {mode !== 'primary' ? (
             <button
               type="button"
-              onClick={() => setMode('primary')}
+              onClick={() => setMode(mode === 'manual' ? 'other' : 'primary')}
               disabled={disabled}
               className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 transition hover:text-brand-600 disabled:opacity-50"
             >
@@ -129,7 +171,7 @@ export function GenderPickerBar({
       )}
 
       {mode === 'other' && (
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {OTHER_GENDER_PRESETS.map((preset) => {
             const isCurrent = currentValue === preset.value;
             return (
@@ -170,7 +212,7 @@ export function GenderPickerBar({
             aria-label="Custom gender"
             value={customValue}
             onChange={(e) => setCustomValue(e.target.value)}
-            placeholder="Enter gender (e.g. Non-binary, Third gender)..."
+            placeholder="Enter gender (e.g. Two-Spirit, Demiboy)..."
             disabled={disabled}
             className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 disabled:opacity-50"
           />
@@ -181,6 +223,15 @@ export function GenderPickerBar({
           >
             <SendHorizontal className="h-3.5 w-3.5" />
             Send
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setMode('other')}
+            disabled={disabled}
+          >
+            Back
           </Button>
         </form>
       )}

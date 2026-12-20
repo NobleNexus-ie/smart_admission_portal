@@ -750,3 +750,174 @@ def test_gender_prefer_not_to_say_zero_tool_call_safety_net(monkeypatch):
     resp = _respond(s, "Prefer not to say")
     assert resp["application_data"]["gender"] == "Prefer not to say"
     assert resp["awaiting_field"] == "nationality"
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "Non-binary",
+        "Prefer not to say",
+        "Transgender",
+        "Genderfluid",
+        "Genderqueer",
+        "Agender",
+        "Intersex",
+        "Third gender",
+    ],
+)
+def test_all_eight_gender_presets_validate_and_pass_form_validation(preset):
+    from app.services.chatbot_validation import validate_application_form, validate_field
+
+    res = validate_field("gender", preset, raw_input=preset)
+    assert res.valid, (preset, res.reason)
+    assert res.value == preset
+
+    normalized, errors = validate_application_form({**_COMPLETE_FIELDS, "gender": preset}, require_required=True)
+    assert errors == {}
+    assert normalized["gender"] == preset
+
+
+def test_gender_prefer_not_to_say_e2e_and_model_decline_guard(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+
+    base_data = {
+        "student_full_name": "Aarav Verma",
+        "date_of_birth": "2016-04-12",
+        "_awaiting_field": "gender",
+    }
+
+    # Direct propose_fields("Prefer not to say")
+    s_direct = _Session(
+        topic="student_details",
+        data=dict(base_data),
+        history=[{"role": "assistant", "content": "What is your child's gender?"}],
+    )
+    fake_direct = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"gender": "Prefer not to say"}, "evidence": "Prefer not to say"}),
+            _say("Thanks, noted Prefer not to say. What is your child's nationality?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_direct)
+    r_direct = _respond(s_direct, "Prefer not to say")
+    sys_direct = next(str(m.content) for m in fake_direct.seen[0] if isinstance(m, SystemMessage))
+    assert "This turn the backend found: gender accepted [value=Prefer not to say]." in sys_direct
+    assert "Prefer not to say" not in SYSTEM_PROMPT
+    assert r_direct["application_data"]["gender"] == "Prefer not to say"
+    assert r_direct["awaiting_field"] == "nationality"
+
+    # Model erroneously proposes "skip" or "None" when parent explicitly sent "Prefer not to say"
+    for bad_marker in ("skip", "None"):
+        memory.reset_checkpointer()
+        s_bad_map = _Session(
+            topic="student_details",
+            data=dict(base_data),
+            history=[{"role": "assistant", "content": "What is your child's gender?"}],
+        )
+        _use_fake_agent(
+            monkeypatch,
+            _FakeModel(
+                script=[
+                    _call("propose_fields", {"fields": {"gender": bad_marker}, "evidence": "Prefer not to say"}),
+                    _say("Got it! What is your child's nationality?"),
+                ]
+            ),
+        )
+        r_bad_map = _respond(s_bad_map, "Prefer not to say")
+        assert r_bad_map["application_data"]["gender"] == "Prefer not to say"
+        assert r_bad_map["awaiting_field"] == "nationality"
+
+    # Genuine "skip" / "none" must STILL reject with required_field_cannot_be_declined
+    for genuine_skip in ("skip", "none"):
+        memory.reset_checkpointer()
+        seen_rej: dict[str, str] = {}
+        orig_run = agent_mod.run_agent_turn
+
+        async def capture_run(ctx, sid, hist, **kw):
+            res = await orig_run(ctx, sid, hist, **kw)
+            seen_rej.update(ctx.rejections)
+            return res
+
+        monkeypatch.setattr(agent_mod, "run_agent_turn", capture_run)
+        s_skip = _Session(
+            topic="student_details",
+            data=dict(base_data),
+            history=[{"role": "assistant", "content": "What is your child's gender?"}],
+        )
+        _use_fake_agent(
+            monkeypatch,
+            _FakeModel(
+                script=[
+                    _call("propose_fields", {"fields": {"gender": genuine_skip}, "evidence": genuine_skip}),
+                    _say("Gender is required and cannot be skipped."),
+                ]
+            ),
+        )
+        r_skip = _respond(s_skip, genuine_skip)
+        assert seen_rej.get("gender") == "required_field_cannot_be_declined"
+        assert "gender" not in r_skip["application_data"]
+        assert r_skip["awaiting_field"] == "gender"
+        monkeypatch.setattr(agent_mod, "run_agent_turn", orig_run)
+
+
+def test_gender_custom_other_label_and_updates_e2e(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+
+    base_data = {
+        "student_full_name": "Aarav Verma",
+        "date_of_birth": "2016-04-12",
+        "_awaiting_field": "gender",
+    }
+
+    # A: propose_fields with full "Other: Two-Spirit"
+    s1 = _Session(topic="student_details", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"gender": "Other: Two-Spirit"}, "evidence": "Other: Two-Spirit"}),
+                _say("Noted Other: Two-Spirit. What is the nationality?"),
+            ]
+        ),
+    )
+    r1 = _respond(s1, "Other: Two-Spirit")
+    assert r1["application_data"]["gender"] == "Other: Two-Spirit"
+    assert r1["awaiting_field"] == "nationality"
+
+    # B: LLM strips "Other: " prefix and proposes "Two-Spirit"
+    memory.reset_checkpointer()
+    s2 = _Session(topic="student_details", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"gender": "Two-Spirit"}, "evidence": "Two-Spirit"}),
+                _say("Noted Other: Two-Spirit. What is the nationality?"),
+            ]
+        ),
+    )
+    r2 = _respond(s2, "Other: Two-Spirit")
+    assert r2["application_data"]["gender"] == "Other: Two-Spirit"
+    assert r2["awaiting_field"] == "nationality"
+
+    # C: zero-tool-call safety net for "Other: Two-Spirit"
+    memory.reset_checkpointer()
+    s3 = _Session(topic="student_details", data=dict(base_data))
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say("Saved! What is the nationality?")]))
+    r3 = _respond(s3, "Other: Two-Spirit")
+    assert r3["application_data"]["gender"] == "Other: Two-Spirit"
+    assert r3["awaiting_field"] == "nationality"
+
+    # D: zero-tool-call update commands
+    for update_msg, expected_gender in (
+        ("Update gender to Other: Two-Spirit", "Other: Two-Spirit"),
+        ("Update gender to Prefer not to say", "Prefer not to say"),
+    ):
+        memory.reset_checkpointer()
+        s_upd = _Session(
+            topic="review",
+            data={**_COMPLETE_FIELDS, "gender": "Male", "_awaiting_field": None},
+        )
+        _use_fake_agent(monkeypatch, _FakeModel(script=[_say(f"Updated gender to {expected_gender}.")]))
+        r_upd = _respond(s_upd, update_msg)
+        assert r_upd["application_data"]["gender"] == expected_gender

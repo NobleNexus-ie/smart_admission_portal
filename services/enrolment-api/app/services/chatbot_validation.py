@@ -934,6 +934,11 @@ def _normalize_custom_other_gender(text: str) -> str | None:
     return f"Other: {label}"
 
 
+def _raw_input_explicit_prefer_not_to_say(raw_input: str) -> bool:
+    """Return True when the parent explicitly stated 'prefer not to say'."""
+    return bool(raw_input and "prefer not to say" in " ".join(raw_input.split()).casefold())
+
+
 def has_negated_gender_mention(raw_input: str) -> bool:
     """Return True when the user's message explicitly negates a gender term."""
     return bool(raw_input and _NEGATED_GENDER_RE.search(raw_input))
@@ -1932,22 +1937,29 @@ def validate_field(
     if not text:
         return FieldValidation(None, "empty_value")
     if key in APPLICATION_REQUIRED_FIELDS and is_decline_marker(text):
-        return FieldValidation(None, "required_field_cannot_be_declined")
+        if key == "gender" and _raw_input_explicit_prefer_not_to_say(raw_input):
+            text = "Prefer not to say"
+        else:
+            return FieldValidation(None, "required_field_cannot_be_declined")
 
     if key == "gender":
         if has_negated_gender_mention(raw_input):
             return FieldValidation(None, "negated_gender_mention")
         cf = " ".join(text.split()).casefold()
+        raw_cf = " ".join(raw_input.split()).casefold() if raw_input else ""
         normalized = (
             VALID_GENDERS.get(cf)
             or GENDER_ALIASES.get(cf)
             or _normalize_custom_other_gender(text)
         )
+        if not normalized and raw_cf and (
+            f"other: {cf}" in raw_cf or f"other ({cf})" in raw_cf
+        ):
+            normalized = _normalize_custom_other_gender(f"Other: {text}")
         if not normalized:
             return FieldValidation(None, "unsupported_gender")
         # Relationship words are not treated as an explicit gender answer.
         explicit = re.search(r"(?i)(?<![a-z])(male|female|other|boy|girl)(?![a-z])", raw_input)
-        raw_cf = " ".join(raw_input.split()).casefold() if raw_input else ""
         explicit_preset = bool(
             raw_cf and (cf in raw_cf or normalized.casefold() in raw_cf)
         )
@@ -2110,8 +2122,9 @@ def merge_validated_fields(
         if value is None or value == "":
             continue
         if key in APPLICATION_REQUIRED_FIELDS and is_decline_marker(value):
-            _record_rejection(key, value, "required_field_cannot_be_declined")
-            continue
+            if not (key == "gender" and _raw_input_explicit_prefer_not_to_say(raw_input)):
+                _record_rejection(key, value, "required_field_cannot_be_declined")
+                continue
         if key == "gender" and updated.get("gender") and raw_input and not message_has_gender_content(raw_input):
             # Drop empty/stale/unsupported gender candidates silently when a
             # valid gender is already stored and the message has no gender content.

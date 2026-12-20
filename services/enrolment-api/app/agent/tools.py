@@ -406,7 +406,9 @@ class ProposeFieldsArgs(BaseModel):
             "Map class/std/grade/pre-primary phrasings to canonical grade_applying_for immediately, even during another topic. "
             "Pass out-of-range grades verbatim; never substitute. "
             "Pass date_of_birth exactly as the parent wrote it (code parses the date; do not convert or reformat it). "
-            "Pass gender and other fields as the parent said them. "
+            "Pass gender and other fields as the parent said them — including 'Prefer not to say', "
+            "presets (e.g. 'Non-binary', 'Transgender', 'Third gender'), and custom 'Other: <label>' values; "
+            "never map them to skip/None. "
             "When confirming a pending single-word student_full_name, pass that pending name and the parent's confirmation words as evidence."
         ),
     )
@@ -423,6 +425,13 @@ class ProposeFieldsArgs(BaseModel):
             "Optional field name the parent asked to change or re-enter without giving the new value yet "
             "(e.g. date_of_birth, gender, emergency_contact_phone). Pass fields={} with their request "
             "quote as evidence so the UI re-opens that field's picker."
+        ),
+    )
+    new_child: bool = Field(
+        default=False,
+        description=(
+            "Set true when the parent chooses to add/enroll a new child instead of selecting a saved child "
+            "(pass fields={} with their quote as evidence so the saved-child selector is dismissed)."
         ),
     )
 
@@ -505,11 +514,18 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             return _err("internal_error", "Could not read the application state.")
 
     @tool("propose_fields", args_schema=ProposeFieldsArgs)
-    def propose_fields(fields: dict | None = None, evidence: str = "", edit_field: str | None = None) -> dict:
+    def propose_fields(
+        fields: dict | None = None,
+        evidence: str = "",
+        edit_field: str | None = None,
+        new_child: bool = False,
+    ) -> dict:
         """Record student field values the parent just stated. Use canonical format for
         grade_applying_for: Nursery, LKG, UKG, or "Grade 1" to "Grade 12".
         Pass date_of_birth exactly as the parent wrote it (code parses the date; do not
-        convert or reformat it), and pass gender and other fields as the parent said them.
+        convert or reformat it), and pass gender and other fields as the parent said them —
+        "Prefer not to say", presets (e.g. "Non-binary", "Transgender", "Third gender"), and
+        custom "Other: <label>" are valid gender values and must never be mapped to skip/None.
         `evidence` stays the parent's exact words from their current message
         (for example "6th" or "6") while grade_applying_for in `fields` uses the canonical form.
         Code validates every value; rejected values are never stored and keep the
@@ -528,6 +544,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         warm explanation with a short example (e.g. 5 April 2015).
         Never extract fields from greeting_only turns. Call propose_fields even for a single-word child name.
         When the parent asks to change/re-enter a saved field without supplying the new value yet, call propose_fields(fields={}, edit_field="<field_name>", evidence="<quote>") so the UI re-opens its picker.
+        When the parent chooses to add a new child instead of selecting a saved child, call propose_fields(fields={}, new_child=True, evidence="<quote>").
         Never substitute nearby countries; handle possible_typo and phone_country_differs_from_nationality via needs_confirmation."""
         try:
             ctx.propose_fields_called = True
@@ -574,6 +591,25 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 if active_strict_pending is not None
                 else ""
             )
+            if new_child:
+                ctx.skip_child_match = True
+                if ctx.topic == "welcome":
+                    ctx.topic = "student_details"
+                if (
+                    isinstance(ctx.pending_confirmation, dict)
+                    and ctx.pending_confirmation.get("reason") == "possible_existing_child"
+                ):
+                    ctx.pending_confirmation = None
+                    ctx.needs_confirmation.pop("student_full_name", None)
+                if not proposed_fields and edit_field is None:
+                    return {
+                        "ok": True,
+                        "new_child": True,
+                        "skip_child_match": True,
+                        "accepted": {},
+                        "rejected": {},
+                        **_state_snapshot(ctx),
+                    }
             if not proposed_fields and edit_field is not None:
                 if edit_field not in CHATBOT_FIELDS:
                     return _err("unknown_field", f"'{edit_field}' is not a valid application field.")
