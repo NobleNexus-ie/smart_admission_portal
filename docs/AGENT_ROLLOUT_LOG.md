@@ -176,3 +176,11 @@ Initially observed `LLM_MODEL=gpt-4o-mini-does-not-exist` and `LLM_FALLBACK_MODE
 - Suite 511 passed, 1 skipped; baseline 39/39. Prompt hash 70106a76eb74ab0c.
 - Live (gpt-4o-mini, 5 repeats): 46-case strict off 230/230, strict on 0 failures, natural single 0 failures, natural multi-turn 40/40; hard gates 100 percent and fallbacks 0 in all; total cost about $0.29.
 - Decision for product owner: enable strict validation by default only after school-owner approval of the nationality, phone and marks rules.
+
+
+## 2026-12-20: Module 1 — International phone extraction, E.164 normalization, and validation
+- Flag `AGENT_INTL_PHONE_VALIDATION` (default `False`; `DEFAULT_PHONE_REGION="IN"`). `phonenumbers==9.0.45` already pinned and installed. `SYSTEM_PROMPT`, existing datasets, existing baselines, and `EVALUATOR_VERSION` (`1.1.0`) unchanged.
+- Suite: 600 passed, 1 skipped; mocked baseline 39/39 (`baseline OK`). Prompt hash `861f40863f1b0e4d`.
+- Live single-turn (`evals/agent_intl_phone_dataset.jsonl`, `PH001`–`PH010`, `--intl-phone-validation --repeats 5`, model `gpt-4o-mini-2024-07-18`, reports `evals/out/intl_phone_single_r5.{json,txt}`): 50/50 across all 14 pass/fail metrics and hard gates (informational metrics 50/50), matched legacy 9, beat legacy 1 (`PH010`), 0 failures, 0 agent fallbacks to legacy, 45 tool calls, 186,737 tokens (183,250 in / 3,487 out), cost $0.029580.
+- Live multi-turn (`evals/agent_intl_phone_multiturn_dataset.jsonl`, `PHM001`–`PHM003`, `--intl-phone-validation --repeats 5`, model `gpt-4o-mini-2024-07-18`, reports `evals/out/intl_phone_multiturn_r5.{json,txt}`): 15/15 runs passed (`final_state_match` 15/15), 35/35 across all per-turn pass/fail metrics and hard gates (informational metrics 35/35), 0 failures, 0 agent fallbacks to legacy, 30 tool calls, 144,915 tokens (142,443 in / 2,472 out), cost $0.022850.
+- Combined live cost: $0.052430. Decision for product owner: keep `AGENT_INTL_PHONE_VALIDATION=False` by default until approved for rollout.
