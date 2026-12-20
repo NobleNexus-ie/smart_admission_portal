@@ -175,8 +175,8 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
     ),
     "welcome_child_selection": (
         "Awaiting child selection ({count} saved: {names}). "
-        "On a greeting (e.g. 'hi', 'helo'), greet warmly and guide them to pick a saved child "
-        "or add a new child—don't ask 'How can I assist you today?'."
+        "On a greeting ('hi', 'helo') or ambiguous reply ('yes'), "
+        "warmly clarify: pick one of the saved children or add a new child—don't ask 'How can I assist you today?'."
     ),
     "new_child_tool_hint": (
         "If the parent chooses to add a new child instead of a saved child, "
@@ -373,9 +373,14 @@ def _state_prompt(ctx: AgentContext):
                 snap["topic"] in {"student_details", "academic_history", "additional_info"}
                 or bool(snap.get("filled_in_topic"))
             ):
+                awaiting_label = (
+                    "none"
+                    if snap.get("awaiting_child_selection")
+                    else (snap.get("awaiting_field") or next_field or "none")
+                )
                 parts.append(
                     STATE_PROMPT_TEMPLATES["topic_context_strict"].format(
-                        awaiting_field=snap.get("awaiting_field") or next_field or "none",
+                        awaiting_field=awaiting_label,
                         topic=snap["topic"],
                         filled_in_topic=snap.get("filled_in_topic") or {},
                     )
@@ -406,6 +411,7 @@ def _state_prompt(ctx: AgentContext):
             and snap["topic"] in {"welcome", "student_details"}
             and not snap["fields"].get("student_full_name")
             and not ctx.pending_confirmation
+            and not snap.get("awaiting_child_selection")
         ):
             parts.append(STATE_PROMPT_TEMPLATES["single_word_name_hint"])
         active_edit_field = (

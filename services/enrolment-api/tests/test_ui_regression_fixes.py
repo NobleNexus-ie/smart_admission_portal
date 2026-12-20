@@ -987,3 +987,101 @@ def test_new_child_tool_hint_not_in_system_prompt_and_conditional():
     )
     sys_off = next(str(m.content) for m in fake_off.seen[0] if isinstance(m, SystemMessage))
     assert tpl not in sys_off
+
+
+def test_welcome_helo_then_yes_keeps_child_selection_and_never_opens_dob_picker(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    tpl = STATE_PROMPT_TEMPLATES["welcome_child_selection"]
+    assert len(tpl.split()) < 40, f"Template too long: {len(tpl.split())} words"
+    assert "yes" in tpl.lower()
+    assert tpl not in SYSTEM_PROMPT
+    assert "welcome_child_selection" not in SYSTEM_PROMPT
+
+    saved_children = [
+        {"id": "c1", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"},
+        {"id": "c2", "name": "Meera Sharma", "dob": "2017-08-19", "gender": "Female"},
+    ]
+    s = _Session(
+        topic="student_details",
+        data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Hi! Would you like to select a saved child or add a new child?"}],
+    )
+    svc = chatbot_service.ChatbotService(_DB(s))
+    init_resp = svc._session_to_response(s)
+    assert init_resp["awaiting_child_selection"] is True
+    assert init_resp["awaiting_field"] is None
+    assert init_resp["completeness"] == 0
+    assert len(init_resp["children"]) == 2
+
+    # Turn 1: "helo" (zero tool calls) must not stage a single-word name confirmation
+    helo_reply = "Hello! Would you like to apply for Aarav Sharma, Meera Sharma, or add a new child?"
+    fake_t1 = _FakeModel(script=[_say(helo_reply)])
+    _use_fake_agent(monkeypatch, fake_t1)
+    r1 = _respond(s, "helo")
+    assert r1["awaiting_child_selection"] is True
+    assert r1["application_data"] == {}
+    assert "_pending_confirmation" not in s.application_data
+    assert r1["completeness"] == 0
+    assert r1["awaiting_field"] is None
+    assert len(r1["children"]) == 2
+    assert r1["skip_child_match"] is False
+    assert r1["message"] == helo_reply
+
+    # Turn 2: ambiguous "yes" right after "helo" (zero tool calls) keeps awaiting_child_selection
+    yes_reply = "Could you please clarify — would you like to select Aarav Sharma, Meera Sharma, or add a new child?"
+    fake_t2 = _FakeModel(script=[_say(yes_reply)])
+    _use_fake_agent(monkeypatch, fake_t2)
+    r2 = _respond(s, "yes")
+    assert r2["awaiting_child_selection"] is True
+    assert "student_full_name" not in r2["application_data"]
+    assert "_pending_confirmation" not in s.application_data
+    assert r2["completeness"] == 0
+    assert r2["awaiting_field"] is None
+    assert len(r2["children"]) == 2
+    assert r2["skip_child_match"] is False
+    assert r2["message"] == yes_reply
+    sys_t2 = next(str(m.content) for m in fake_t2.seen[0] if isinstance(m, SystemMessage))
+    assert "Awaiting child selection (2 saved: Aarav Sharma, Meera Sharma)." in sys_t2
+    assert "yes" in sys_t2.lower()
+    assert "AWAITING FIELD: none" in sys_t2
+    assert STATE_PROMPT_TEMPLATES["single_word_name_hint"] not in sys_t2
+
+    # Adversarial check: model tries to propose "Yes" as student_full_name -> rejected
+    fake_adv = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Yes"}, "evidence": "yes"}),
+            _say(yes_reply),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_adv)
+    r_adv = _respond(s, "yes")
+    assert r_adv["awaiting_child_selection"] is True
+    assert r_adv["application_data"] == {}
+    assert "_pending_confirmation" not in s.application_data
+    assert r_adv["completeness"] == 0
+    assert r_adv["awaiting_field"] is None
+
+    # Confirming "new child" exits child selection -> awaiting_field is student_full_name (not DOB)
+    fake_new = _FakeModel(script=[_say("Sure! What is your new child's full name?")])
+    _use_fake_agent(monkeypatch, fake_new)
+    r_new = _respond(s, "new child")
+    assert r_new["skip_child_match"] is True
+    assert r_new["awaiting_child_selection"] is False
+    assert r_new["children"] == []
+    assert r_new["awaiting_field"] == "student_full_name"
+
+    # Only after student_full_name is saved does awaiting_field become date_of_birth
+    fake_name = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Aarav Patel"}, "evidence": "Aarav Patel"}),
+            _say("Great! What is Aarav Patel's date of birth?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_name)
+    r_name = _respond(s, "Aarav Patel")
+    assert r_name["application_data"]["student_full_name"] == "Aarav Patel"
+    assert r_name["awaiting_child_selection"] is False
+    assert r_name["awaiting_field"] == "date_of_birth"
+

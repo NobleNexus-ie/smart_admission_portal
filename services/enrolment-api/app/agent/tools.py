@@ -367,12 +367,13 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
     )
     saved_names = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
-    if (
+    awaiting_child_selection = (
         ctx.topic in {"welcome", "student_details"}
-        and saved_names
+        and bool(saved_names)
         and not ctx.skip_child_match
         and not has_student_progress
-    ):
+    )
+    if awaiting_child_selection:
         snap["awaiting_child_selection"] = True
         snap["saved_children_count"] = len(saved_names)
         snap["saved_children"] = saved_names
@@ -383,7 +384,7 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             if f in svc.REQUIRED_FIELDS and f not in topic_fields and not filled.get(f)
         ]
         snap["current_topic"] = ctx.topic
-        if has_unacknowledged_age_mismatch and not active_edit_field:
+        if (has_unacknowledged_age_mismatch and not active_edit_field) or awaiting_child_selection:
             snap["awaiting_field"] = None
         else:
             snap["awaiting_field"] = active_edit_field or ctx.awaiting_field or topic_next_field
@@ -409,6 +410,11 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             snap["ask_next_instruction"] = (
                 "Resolve the age_grade_warning first: ask the parent whether to update "
                 "'date_of_birth' or 'grade_applying_for' before asking for any other field."
+            )
+        elif awaiting_child_selection:
+            snap["ask_next_instruction"] = (
+                "Resolve child selection first: ask the parent to pick one of the saved "
+                "children or confirm adding a new child before asking for other application fields."
             )
         elif topic_next_field is not None:
             snap["next_field_required_before_advancing"] = topic_next_field
@@ -635,7 +641,29 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         "rejected": {},
                         **_state_snapshot(ctx),
                     }
+            saved_names = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
+            has_student_progress = any(
+                ctx.fields.get(f)
+                for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
+            )
+            awaiting_child_selection = (
+                ctx.topic in {"welcome", "student_details"}
+                and bool(saved_names)
+                and not ctx.skip_child_match
+                and not has_student_progress
+            )
             if not proposed_fields and edit_field is not None:
+                if awaiting_child_selection:
+                    return {
+                        "ok": False,
+                        "accepted": {},
+                        "rejected": {edit_field: "ambiguous_child_selection"},
+                        "error": {
+                            "code": "ambiguous_child_selection",
+                            "message": "Select a saved child or confirm adding a new child first.",
+                        },
+                        **_state_snapshot(ctx),
+                    }
                 if edit_field not in CHATBOT_FIELDS:
                     return _err("unknown_field", f"'{edit_field}' is not a valid application field.")
                 if active_strict_pending is not None and edit_field != strict_pending_field:
@@ -754,6 +782,19 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         ctx.rejected_attempts[name] = str(value)
                         continue
                 confirmed_val = _confirming_pending_value(ctx, name, str(value))
+                if name == "student_full_name" and confirmed_val is None:
+                    val_cleaned = str(value).strip().rstrip(".!?").strip()
+                    if (
+                        val_cleaned.casefold() in _svc()._NON_NAME_SINGLE_WORDS
+                        or _svc()._is_skip_or_ack_phrase(val_cleaned)
+                    ):
+                        rejected[name] = (
+                            "ambiguous_child_selection"
+                            if awaiting_child_selection
+                            else "ambiguous_student_name"
+                        )
+                        ctx.rejected_attempts[name] = str(value)
+                        continue
                 if (
                     ctx.strict_field_validation
                     and name == "date_of_birth"

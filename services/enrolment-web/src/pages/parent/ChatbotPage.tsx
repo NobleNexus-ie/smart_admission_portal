@@ -187,6 +187,7 @@ export function ChatbotPage() {
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showChildPicker, setShowChildPicker] = useState(false);
+  const [awaitingChildSelection, setAwaitingChildSelection] = useState(false);
   const [isNewChildFlow, setIsNewChildFlow] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [phoneCountryIso, setPhoneCountryIso] = useState('IN');
@@ -261,19 +262,34 @@ export function ChatbotPage() {
   const isDocuments = currentTopic === 'documents';
   const isSubmitted = sessionStatus === 'submitted';
   const hideTextInput = isReview || isDocuments || isSubmitted;
+  const hasSelectedChild = Boolean(
+    appData.student_full_name ||
+      appData.date_of_birth ||
+      appData.gender ||
+      appData.grade_applying_for,
+  );
+  const isChildSelectionCardActive =
+    !isSubmitted &&
+    !isNewChildFlow &&
+    !hasSelectedChild &&
+    children.length > 0 &&
+    (showChildPicker || awaitingChildSelection);
+  const isChildSelectionPending =
+    isChildSelectionCardActive ||
+    (!isSubmitted && awaitingChildSelection && !isNewChildFlow && !hasSelectedChild);
   const passivePhoneFallback =
     !hideTextInput &&
-    !showChildPicker &&
+    !isChildSelectionPending &&
     !isEditing &&
     currentTopic === 'additional_info' &&
     Boolean(appData.emergency_contact_name) &&
     !appData.emergency_contact_phone;
   const awaitingPhone =
     !hideTextInput &&
-    !showChildPicker &&
+    !isChildSelectionPending &&
     (awaitingField === 'emergency_contact_phone' || passivePhoneFallback);
   const activePicker: 'phone' | 'dob' | 'gender' | null =
-    hideTextInput || isSubmitted
+    hideTextInput || isSubmitted || isChildSelectionPending
       ? null
       : phoneConfirm !== null || isPhoneEditing
         ? 'phone'
@@ -281,7 +297,7 @@ export function ChatbotPage() {
           ? 'dob'
           : isGenderEditing
             ? 'gender'
-            : !showChildPicker && backendPicker !== null
+            : backendPicker !== null
               ? backendPicker
               : passivePhoneFallback
                 ? 'phone'
@@ -386,6 +402,7 @@ export function ChatbotPage() {
     setAlreadySubmittedSchoolIds(new Set());
     setInput('');
     setShowChildPicker(false);
+    setAwaitingChildSelection(false);
     setIsNewChildFlow(false);
     setIsEditing(false);
     resetPickerStates();
@@ -408,13 +425,22 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.resume(id);
       applyResponse(res);
+      const hasStudentProgress = Boolean(
+        res.application_data.student_full_name ||
+          res.application_data.date_of_birth ||
+          res.application_data.gender ||
+          res.application_data.grade_applying_for,
+      );
       setShowChildPicker(
-        Boolean(
-          !res.skip_child_match &&
-            res.children &&
-            res.children.length > 0 &&
-            res.status === 'active',
-        ),
+        res.awaiting_child_selection !== undefined
+          ? Boolean(res.awaiting_child_selection)
+          : Boolean(
+              !res.skip_child_match &&
+                !hasStudentProgress &&
+                res.children &&
+                res.children.length > 0 &&
+                res.status === 'active',
+            ),
       );
       if ((res.current_topic === 'schools' || res.current_topic === 'documents') && res.schools === undefined) {
         await loadSchools(id);
@@ -435,8 +461,21 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.start();
       applyResponse(res);
+      const hasStudentProgress = Boolean(
+        res.application_data.student_full_name ||
+          res.application_data.date_of_birth ||
+          res.application_data.gender ||
+          res.application_data.grade_applying_for,
+      );
       setShowChildPicker(
-        Boolean(!res.skip_child_match && res.children && res.children.length > 0),
+        res.awaiting_child_selection !== undefined
+          ? Boolean(res.awaiting_child_selection)
+          : Boolean(
+              !res.skip_child_match &&
+                !hasStudentProgress &&
+                res.children &&
+                res.children.length > 0,
+            ),
       );
     } catch (e) {
       setError(getErrorMessage(e));
@@ -475,107 +514,131 @@ export function ChatbotPage() {
     setSessionStatus(res.status);
     const nextChildren = res.children || [];
     const nextSkipChildMatch = Boolean(res.skip_child_match);
+    const hasStudentProgress = Boolean(
+      res.application_data.student_full_name ||
+        res.application_data.date_of_birth ||
+        res.application_data.gender ||
+        res.application_data.grade_applying_for,
+    );
+    const nextAwaitingChildSelection =
+      res.awaiting_child_selection !== undefined
+        ? Boolean(res.awaiting_child_selection)
+        : !nextSkipChildMatch &&
+          nextChildren.length > 0 &&
+          !hasStudentProgress &&
+          (res.current_topic === 'welcome' || res.current_topic === 'student_details') &&
+          res.status === 'active';
     setChildren(nextChildren);
     setIsNewChildFlow(nextSkipChildMatch);
-    if (nextSkipChildMatch || nextChildren.length === 0) {
+    setAwaitingChildSelection(nextAwaitingChildSelection);
+    if (nextAwaitingChildSelection) {
+      setShowChildPicker(true);
+      setIsDobEditing(false);
+      setIsGenderEditing(false);
+      setIsGenderManualMode(false);
+      setIsPhoneEditing(false);
+      setPhoneConfirm(null);
+    } else if (nextSkipChildMatch || nextChildren.length === 0 || hasStudentProgress) {
       setShowChildPicker(false);
     }
     setMissingMandatory(res.missing_mandatory || []);
-    setAwaitingField(res.awaiting_field ?? null);
-    setEditField(res.edit_field ?? null);
+    setAwaitingField(nextAwaitingChildSelection ? null : (res.awaiting_field ?? null));
+    setEditField(nextAwaitingChildSelection ? null : (res.edit_field ?? null));
     setAgeGradeWarning(res.age_grade_warning ?? null);
 
-    // Phone confirmation sync
-    const pendingPhone = res.pending_confirmation
-      ? buildPhoneConfirmFromPending(
-          res.pending_confirmation,
-          resolveCountryFromNationality(res.application_data.nationality).iso,
-        )
-      : null;
-    const savedPhone = res.application_data.emergency_contact_phone || '';
-    const phoneEditRequested =
-      res.edit_field === 'emergency_contact_phone' ||
-      res.awaiting_field === 'emergency_contact_phone';
-    if (pendingPhone) {
-      setPhoneConfirm(pendingPhone);
-      setPhoneCountryIso(pendingPhone.countryIso);
-      setPhoneCountryTouched(true);
-      setPhoneDigits(pendingPhone.digits);
-      setIsPhoneEditing(false);
-    } else if (
-      options?.submittedPhone &&
-      savedPhone !== options.submittedPhone.e164
-    ) {
-      setPhoneCountryIso(options.submittedPhone.countryIso);
-      setPhoneCountryTouched(true);
-      setPhoneDigits(options.submittedPhone.digits);
-    } else if (phoneEditRequested && savedPhone) {
-      setPhoneConfirm(null);
-      setPhoneErrorHint(null);
-      prefillPhoneFromSaved(savedPhone, res.application_data.nationality);
-    } else if (savedPhone) {
-      setPhoneConfirm((prev) => (prev?.needsBackendConfirm ? null : prev));
-      setIsPhoneEditing(false);
-      setPhoneErrorHint(null);
-      setUseManualTextFallback(false);
-    }
-
-    // DOB sync
-    const nextDob = res.application_data.date_of_birth || '';
-    const prevDob = prevApp.date_of_birth || '';
-    const nextDobRejected = nextRejected.date_of_birth;
-    const prevDobRejected = prevRejected.date_of_birth;
-    const dobRejectionChanged =
-      Boolean(nextDobRejected) &&
-      (!prevDobRejected ||
-        prevDobRejected.attempted_value !== nextDobRejected.attempted_value ||
-        prevDobRejected.reason !== nextDobRejected.reason);
-
-    if (nextDob && nextDob !== prevDob) {
-      setLastSelectedDob(nextDob);
-      lastSelectedDobRef.current = nextDob;
-      setDobValue(nextDob);
-      setIsDobEditing(false);
-      setDobErrorHint(null);
-    } else if (
-      res.pending_confirmation?.field === 'date_of_birth' &&
-      isValidIsoDate(res.pending_confirmation.value)
-    ) {
-      setDobValue(res.pending_confirmation.value);
-    } else if (dobRejectionChanged) {
-      setIsDobEditing(true);
-      setDobValue((prev) => prev || lastSelectedDobRef.current || nextDob || '');
-      setDobErrorHint('That date was not accepted. Please pick a valid date of birth.');
-    } else if (res.edit_field === 'date_of_birth') {
-      const prefill = nextDob || lastSelectedDobRef.current || '';
-      if (prefill) {
-        setDobValue(prefill);
+    if (!nextAwaitingChildSelection) {
+      // Phone confirmation sync
+      const pendingPhone = res.pending_confirmation
+        ? buildPhoneConfirmFromPending(
+            res.pending_confirmation,
+            resolveCountryFromNationality(res.application_data.nationality).iso,
+          )
+        : null;
+      const savedPhone = res.application_data.emergency_contact_phone || '';
+      const phoneEditRequested =
+        res.edit_field === 'emergency_contact_phone' ||
+        res.awaiting_field === 'emergency_contact_phone';
+      if (pendingPhone) {
+        setPhoneConfirm(pendingPhone);
+        setPhoneCountryIso(pendingPhone.countryIso);
+        setPhoneCountryTouched(true);
+        setPhoneDigits(pendingPhone.digits);
+        setIsPhoneEditing(false);
+      } else if (
+        options?.submittedPhone &&
+        savedPhone !== options.submittedPhone.e164
+      ) {
+        setPhoneCountryIso(options.submittedPhone.countryIso);
+        setPhoneCountryTouched(true);
+        setPhoneDigits(options.submittedPhone.digits);
+      } else if (phoneEditRequested && savedPhone) {
+        setPhoneConfirm(null);
+        setPhoneErrorHint(null);
+        prefillPhoneFromSaved(savedPhone, res.application_data.nationality);
+      } else if (savedPhone) {
+        setPhoneConfirm((prev) => (prev?.needsBackendConfirm ? null : prev));
+        setIsPhoneEditing(false);
+        setPhoneErrorHint(null);
+        setUseManualTextFallback(false);
       }
-    } else if (res.awaiting_field === 'date_of_birth') {
-      const prefill = lastSelectedDobRef.current || nextDob;
-      if (prefill) {
-        setDobValue(prefill);
+
+      // DOB sync
+      const nextDob = res.application_data.date_of_birth || '';
+      const prevDob = prevApp.date_of_birth || '';
+      const nextDobRejected = nextRejected.date_of_birth;
+      const prevDobRejected = prevRejected.date_of_birth;
+      const dobRejectionChanged =
+        Boolean(nextDobRejected) &&
+        (!prevDobRejected ||
+          prevDobRejected.attempted_value !== nextDobRejected.attempted_value ||
+          prevDobRejected.reason !== nextDobRejected.reason);
+
+      if (nextDob && nextDob !== prevDob) {
+        setLastSelectedDob(nextDob);
+        lastSelectedDobRef.current = nextDob;
+        setDobValue(nextDob);
+        setIsDobEditing(false);
+        setDobErrorHint(null);
+      } else if (
+        res.pending_confirmation?.field === 'date_of_birth' &&
+        isValidIsoDate(res.pending_confirmation.value)
+      ) {
+        setDobValue(res.pending_confirmation.value);
+      } else if (dobRejectionChanged) {
+        setIsDobEditing(true);
+        setDobValue((prev) => prev || lastSelectedDobRef.current || nextDob || '');
+        setDobErrorHint('That date was not accepted. Please pick a valid date of birth.');
+      } else if (res.edit_field === 'date_of_birth') {
+        const prefill = nextDob || lastSelectedDobRef.current || '';
+        if (prefill) {
+          setDobValue(prefill);
+        }
+      } else if (res.awaiting_field === 'date_of_birth') {
+        const prefill = lastSelectedDobRef.current || nextDob;
+        if (prefill) {
+          setDobValue(prefill);
+        }
       }
-    }
 
-    // Gender sync
-    const nextGender = res.application_data.gender || '';
-    const prevGender = prevApp.gender || '';
-    const nextGenderRejected = nextRejected.gender;
-    const prevGenderRejected = prevRejected.gender;
-    const genderRejectionChanged =
-      Boolean(nextGenderRejected) &&
-      (!prevGenderRejected ||
-        prevGenderRejected.attempted_value !== nextGenderRejected.attempted_value ||
-        prevGenderRejected.reason !== nextGenderRejected.reason);
+      // Gender sync
+      const nextGender = res.application_data.gender || '';
+      const prevGender = prevApp.gender || '';
+      const nextGenderRejected = nextRejected.gender;
+      const prevGenderRejected = prevRejected.gender;
+      const genderRejectionChanged =
+        Boolean(nextGenderRejected) &&
+        (!prevGenderRejected ||
+          prevGenderRejected.attempted_value !== nextGenderRejected.attempted_value ||
+          prevGenderRejected.reason !== nextGenderRejected.reason);
 
-    if (nextGender && nextGender !== prevGender) {
-      setIsGenderEditing(false);
-      setIsGenderManualMode(false);
-      setGenderErrorHint(null);
-    } else if (genderRejectionChanged) {
-      setIsGenderEditing(true);
-      setGenderErrorHint('Please choose a valid gender option or enter a custom label under Other.');
+      if (nextGender && nextGender !== prevGender) {
+        setIsGenderEditing(false);
+        setIsGenderManualMode(false);
+        setGenderErrorHint(null);
+      } else if (genderRejectionChanged) {
+        setIsGenderEditing(true);
+        setGenderErrorHint('Please choose a valid gender option or enter a custom label under Other.');
+      }
     }
 
     prevAppDataRef.current = res.application_data;
@@ -631,6 +694,7 @@ export function ChatbotPage() {
   async function handleSelectChild(child: ChildOption) {
     if (!sessionId) return;
     setShowChildPicker(false);
+    setAwaitingChildSelection(false);
     resetPickerStates();
     setIsSending(true);
     setError(null);
@@ -648,6 +712,7 @@ export function ChatbotPage() {
     if (!sessionId) return;
     setIsNewChildFlow(true);
     setShowChildPicker(false);
+    setAwaitingChildSelection(false);
     setIsEditing(false);
     resetPickerStates();
     setDocError(null);
@@ -1553,7 +1618,7 @@ export function ChatbotPage() {
           ))}
 
           {/* Child picker card */}
-          {showChildPicker && !isNewChildFlow && children.length > 0 && (
+          {isChildSelectionCardActive && (
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -1993,7 +2058,7 @@ export function ChatbotPage() {
 
       {!hideTextInput && (
         <div className="border-t border-slate-200/60 bg-white/80 px-4 py-3 backdrop-blur-lg">
-          {activePicker === 'phone' && (
+          {!isChildSelectionPending && activePicker === 'phone' && (
             <PhoneInputBar
               countryIso={phoneCountryIso}
               digits={phoneDigits}
@@ -2035,7 +2100,7 @@ export function ChatbotPage() {
               inputRef={phoneInputRef}
             />
           )}
-          {activePicker === 'dob' && (
+          {!isChildSelectionPending && activePicker === 'dob' && (
             <DatePickerBar
               value={dobValue}
               onChange={(iso) => {
@@ -2067,7 +2132,7 @@ export function ChatbotPage() {
               errorHint={dobErrorHint}
             />
           )}
-          {activePicker === 'gender' && (
+          {!isChildSelectionPending && activePicker === 'gender' && (
             <GenderPickerBar
               currentValue={appData.gender}
               onSelect={handleGenderSelect}

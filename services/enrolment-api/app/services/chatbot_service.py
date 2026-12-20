@@ -227,6 +227,28 @@ def _resolve_awaiting_field(
     return _next_missing_field_for_topic(derived_topic, app_data or {})
 
 
+def _is_awaiting_child_selection(topic: str, app_data: dict | None) -> bool:
+    """Return True while saved children exist and no child or new-child flow is active."""
+    if topic not in {"welcome", "student_details"}:
+        return False
+    raw = app_data or {}
+    if raw.get("_skip_child_match"):
+        return False
+    children = raw.get("_children") or []
+    has_saved_children = any(
+        isinstance(c, dict) and str(c.get("name") or "").strip()
+        for c in children
+    )
+    if not has_saved_children:
+        return False
+    fields = _app_fields(raw)
+    has_student_progress = any(
+        fields.get(f)
+        for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
+    )
+    return not has_student_progress
+
+
 def _format_saved_acknowledgement(
     before_fields: dict[str, Any],
     after_fields: dict[str, Any],
@@ -1688,6 +1710,7 @@ _AGENT_NATIVE_REJECTION_CODES = frozenset({
     "unsupported_gender", "gender_inference_requires_confirmation", "negated_gender_mention",
     "invalid_phone_characters", "invalid_phone_length",
     "pending_confirmation_declined", "pending_confirmation_active",
+    "ambiguous_child_selection",
 })
 _DOB_MENTION_RE = re.compile(
     r"(?i)\b(?:date\s+of\s+birth|d\.?o\.?b\.?|birth\s*date|birthday|born)\b"
@@ -3437,7 +3460,7 @@ class ChatbotService:
                                 ctx.needs_confirmation.pop(sn_field, None)
         trackable_attempts = {
             k: v for k, v in rejected_attempts.items()
-            if rejected_reasons.get(k) != "greeting_only"
+            if rejected_reasons.get(k) not in {"greeting_only", "ambiguous_child_selection"}
         }
         reply = reply_text
         age_message, _warned, _blocked = _apply_age_grade_check(
@@ -3519,6 +3542,7 @@ class ChatbotService:
             and session.current_topic in {"welcome", "student_details"}
             and ctx.topic in {"welcome", "student_details"}
             and not app_data.get("student_full_name")
+            and not _is_awaiting_child_selection(session.current_topic, app_data)
             and not diff
             and not getattr(ctx, "propose_fields_called", False)
             and getattr(ctx, "awaiting_field", None) in {None, "student_full_name"}
@@ -4267,6 +4291,9 @@ class ChatbotService:
             "skip all", "skip optional", "skip optionals",
         }
         msg_lower_stripped = message.strip().lower().rstrip(".!")
+        awaiting_child_selection_turn = _is_awaiting_child_selection(
+            session.current_topic, session.application_data
+        )
         pending_age_warning = _has_pending_age_grade_warning(session.application_data)
         has_pending_confirmation = bool(
             (session.application_data or {}).get("_pending_confirmation")
@@ -4306,7 +4333,13 @@ class ChatbotService:
                     await trace_persistence(self.db, "chatbot_session_flush")
                     return self._session_to_response(session)
 
-        if not pending_age_warning and not has_pending_confirmation and msg_lower_stripped in ack_only_replies and session.current_topic in TOPIC_FIELDS:
+        if (
+            not pending_age_warning
+            and not has_pending_confirmation
+            and not awaiting_child_selection_turn
+            and msg_lower_stripped in ack_only_replies
+            and session.current_topic in TOPIC_FIELDS
+        ):
             app_data = dict(session.application_data or {})
             validated_fields = _app_fields(app_data)
             first_missing = next(
@@ -4670,6 +4703,16 @@ class ChatbotService:
         ):
             app_data["_skip_child_match"] = True
         extracted_candidates = dict(llm_result.get("extracted_fields") or {})
+        if (
+            _is_awaiting_child_selection(session.current_topic, app_data)
+            and "student_full_name" in extracted_candidates
+        ):
+            raw_cand = str(extracted_candidates.get("student_full_name") or "").strip().rstrip(".!?").strip()
+            if (
+                raw_cand.casefold() in _NON_NAME_SINGLE_WORDS
+                or _is_skip_or_ack_phrase(raw_cand)
+            ):
+                extracted_candidates.pop("student_full_name", None)
         if (
             awaiting_field == "previous_marks"
             and "previous_school_name" in extracted_candidates
@@ -5247,6 +5290,9 @@ class ChatbotService:
             for field in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
         )
         skip_child_match = bool(raw_data.get("_skip_child_match"))
+        awaiting_child_selection = _is_awaiting_child_selection(
+            session.current_topic, raw_data
+        )
         children = (
             []
             if skip_child_match or has_student_progress
@@ -5266,15 +5312,20 @@ class ChatbotService:
             "missing_optional": missing_o,
             "awaiting_field": (
                 None
-                if session.status == "submitted"
+                if session.status == "submitted" or awaiting_child_selection
                 else _resolve_awaiting_field(session.current_topic, raw_data)
             ),
+            "awaiting_child_selection": awaiting_child_selection,
             "skip_child_match": skip_child_match,
             "children": children,
             "selected_school_ids": selected_school_ids,
             "already_submitted_school_ids": already_submitted_school_ids,
         }
-        if session.status != "submitted" and raw_data.get("_edit_field") in ALL_FIELDS:
+        if (
+            session.status != "submitted"
+            and not awaiting_child_selection
+            and raw_data.get("_edit_field") in ALL_FIELDS
+        ):
             response["edit_field"] = raw_data["_edit_field"]
         if session.current_topic == "schools" or "_school_filters" in raw_data:
             response["school_filters"] = _normalize_school_filters(raw_data.get("_school_filters"))

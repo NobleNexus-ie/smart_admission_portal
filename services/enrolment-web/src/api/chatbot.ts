@@ -70,6 +70,7 @@ export interface ChatbotResponse {
   missing_mandatory: string[];
   missing_optional: string[];
   awaiting_field?: string | null;
+  awaiting_child_selection?: boolean;
   edit_field?: string | null;
   age_grade_warning?: AgeGradeWarning | null;
   pending_confirmation?: PendingConfirmation | null;

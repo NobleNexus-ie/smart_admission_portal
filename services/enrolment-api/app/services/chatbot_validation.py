@@ -335,7 +335,7 @@ def _name_key(value: object) -> str:
 
 
 _GREETING_ONLY_PHRASES = frozenset({
-    "hi", "hii", "hiii", "hai", "hello", "hey",
+    "hi", "hii", "hiii", "hai", "helo", "hello", "hey",
     "hi there", "hello there", "hey there",
     "good morning", "good afternoon", "good evening",
     "thanks", "thank you", "thank u", "thx", "ty",
