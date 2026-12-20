@@ -92,6 +92,7 @@ class AgentContext:
     turn_signal_subject: str = ""
     skip_child_match: bool = False
     saved_children: list[str] = field(default_factory=list)
+    age_grade_acknowledged: bool = False
 
 
 def _enrich_typo_candidates(field_name: str, cands: list[str]) -> list[str]:
@@ -317,16 +318,25 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         },
     }
     dob, grade = filled.get("date_of_birth"), filled.get("grade_applying_for")
+    has_unacknowledged_age_mismatch = False
     if dob and grade:
         try:
             check = check_grade_age_fit(dob, grade)
         except ValueError:
             check = None
         if check is not None and not check.fits:
+            age_label = svc._format_age_years_months(check.age_years, check.age_months)
             snap["age_grade_warning"] = {
-                "grade": check.grade, "min_age_years": check.min_age_years,
-                "age_years": check.age_years, "age_months": check.age_months,
+                "dob": check.dob,
+                "grade": check.grade,
+                "cutoff_date": check.cutoff_date,
+                "age_years": check.age_years,
+                "age_months": check.age_months,
+                "min_age_years": check.min_age_years,
+                "min_age": check.min_age_years,
+                "age_label": age_label,
             }
+            has_unacknowledged_age_mismatch = not ctx.age_grade_acknowledged
     if ctx.pending_confirmation:
         snap["pending_confirmation"] = dict(ctx.pending_confirmation)
     if ctx.needs_confirmation:
@@ -363,11 +373,19 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             if f in svc.REQUIRED_FIELDS and f not in topic_fields and not filled.get(f)
         ]
         snap["current_topic"] = ctx.topic
-        snap["awaiting_field"] = ctx.edit_field or ctx.awaiting_field or next_field
+        if has_unacknowledged_age_mismatch and not ctx.edit_field:
+            snap["awaiting_field"] = None
+        else:
+            snap["awaiting_field"] = ctx.edit_field or ctx.awaiting_field or next_field
         snap["filled_in_topic"] = {f: filled[f] for f in topic_fields if f in filled}
         snap["current_topic_remaining"] = list(missing_in_topic)
         snap["future_topic_missing_required"] = future_topic_missing_required
-        if next_field is not None:
+        if has_unacknowledged_age_mismatch and not ctx.edit_field:
+            snap["ask_next_instruction"] = (
+                "Resolve the age_grade_warning first: ask the parent whether to update "
+                "'date_of_birth' or 'grade_applying_for' before asking for any other field."
+            )
+        elif next_field is not None:
             snap["next_field_required_before_advancing"] = next_field
             snap["ask_next_instruction"] = (
                 f"Ask for '{next_field}' next (remaining in current topic '{ctx.topic}': {missing_in_topic}); "

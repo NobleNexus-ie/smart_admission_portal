@@ -1,12 +1,22 @@
-import { Check, Users } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { ArrowLeft, Check, Pencil, SendHorizontal, Users } from 'lucide-react';
+import { Button } from '@/components/ui/Button';
 
 export type GenderOption = 'Male' | 'Female' | 'Other';
 
 export const GENDER_OPTIONS: readonly GenderOption[] = ['Male', 'Female', 'Other'];
 
+export const OTHER_GENDER_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: 'Non-binary', value: 'Non-binary' },
+  { label: 'Prefer not to say', value: 'Prefer not to say' },
+  { label: 'Keep as Other', value: 'Other' },
+];
+
+type PickerMode = 'primary' | 'other' | 'manual';
+
 interface GenderPickerBarProps {
   currentValue?: string;
-  onSelect: (gender: GenderOption) => void;
+  onSelect: (gender: string) => void;
   onCancelEdit?: () => void;
   disabled: boolean;
   errorHint?: string | null;
@@ -19,12 +29,59 @@ export function GenderPickerBar({
   disabled,
   errorHint,
 }: GenderPickerBarProps) {
+  const [mode, setMode] = useState<PickerMode>('primary');
+  const [customValue, setCustomValue] = useState('');
+  const manualInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (mode === 'manual') {
+      setTimeout(() => manualInputRef.current?.focus(), 0);
+    }
+  }, [mode]);
+
+  const isOtherCurrent =
+    Boolean(currentValue) && currentValue !== 'Male' && currentValue !== 'Female';
+
+  function handlePrimaryClick(option: GenderOption) {
+    if (disabled) return;
+    if (option === 'Other') {
+      setMode('other');
+      return;
+    }
+    onSelect(option);
+  }
+
+  function handleManualSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = customValue.trim();
+    if (disabled || !trimmed) return;
+    onSelect(trimmed);
+  }
+
   return (
     <div className="mx-auto mb-2.5 max-w-3xl rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 shadow-sm backdrop-blur-sm">
       <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-1.5 font-medium text-slate-700">
-          <Users className="h-3.5 w-3.5 text-brand-500" />
-          <span>Gender</span>
+        <div className="flex items-center gap-2 font-medium text-slate-700">
+          {mode !== 'primary' ? (
+            <button
+              type="button"
+              onClick={() => setMode('primary')}
+              disabled={disabled}
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 transition hover:text-brand-600 disabled:opacity-50"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back
+            </button>
+          ) : (
+            <Users className="h-3.5 w-3.5 text-brand-500" />
+          )}
+          <span>
+            {mode === 'primary'
+              ? 'Gender'
+              : mode === 'other'
+                ? 'Choose an option under Other'
+                : 'Enter gender manually'}
+          </span>
         </div>
         <div className="flex items-center gap-2.5">
           {currentValue && (
@@ -45,28 +102,88 @@ export function GenderPickerBar({
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-2">
-        {GENDER_OPTIONS.map((option) => {
-          const isCurrent = currentValue === option;
-          return (
-            <button
-              key={option}
-              type="button"
-              onClick={() => onSelect(option)}
-              disabled={disabled}
-              aria-pressed={isCurrent}
-              className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-sm font-medium shadow-sm transition active:scale-[0.98] disabled:opacity-50 ${
-                isCurrent
-                  ? 'border-brand-500 bg-brand-50 text-brand-700 ring-1 ring-brand-500/30'
-                  : 'border-slate-200 bg-white text-slate-700 hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700'
-              }`}
-            >
-              {isCurrent && <Check className="h-3.5 w-3.5" />}
-              {option}
-            </button>
-          );
-        })}
-      </div>
+      {mode === 'primary' && (
+        <div className="grid grid-cols-3 gap-2">
+          {GENDER_OPTIONS.map((option) => {
+            const isCurrent =
+              option === 'Other' ? isOtherCurrent : currentValue === option;
+            return (
+              <button
+                key={option}
+                type="button"
+                onClick={() => handlePrimaryClick(option)}
+                disabled={disabled}
+                aria-pressed={isCurrent}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-sm font-medium shadow-sm transition active:scale-[0.98] disabled:opacity-50 ${
+                  isCurrent
+                    ? 'border-brand-500 bg-brand-50 text-brand-700 ring-1 ring-brand-500/30'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700'
+                }`}
+              >
+                {isCurrent && <Check className="h-3.5 w-3.5" />}
+                {option}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {mode === 'other' && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {OTHER_GENDER_PRESETS.map((preset) => {
+            const isCurrent = currentValue === preset.value;
+            return (
+              <button
+                key={preset.value}
+                type="button"
+                onClick={() => onSelect(preset.value)}
+                disabled={disabled}
+                aria-pressed={isCurrent}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium shadow-sm transition active:scale-[0.98] disabled:opacity-50 sm:text-sm ${
+                  isCurrent
+                    ? 'border-brand-500 bg-brand-50 text-brand-700 ring-1 ring-brand-500/30'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700'
+                }`}
+              >
+                {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                <span className="truncate">{preset.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMode('manual')}
+            disabled={disabled}
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-sm transition hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700 active:scale-[0.98] disabled:opacity-50 sm:text-sm"
+          >
+            <Pencil className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Type manually</span>
+          </button>
+        </div>
+      )}
+
+      {mode === 'manual' && (
+        <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
+          <input
+            ref={manualInputRef}
+            type="text"
+            aria-label="Custom gender"
+            value={customValue}
+            onChange={(e) => setCustomValue(e.target.value)}
+            placeholder="Enter gender (e.g. Non-binary, Third gender)..."
+            disabled={disabled}
+            className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 disabled:opacity-50"
+          />
+          <Button
+            type="submit"
+            size="sm"
+            disabled={disabled || !customValue.trim()}
+          >
+            <SendHorizontal className="h-3.5 w-3.5" />
+            Send
+          </Button>
+        </form>
+      )}
 
       {errorHint && (
         <p className="mt-1.5 text-xs text-amber-700">{errorHint}</p>

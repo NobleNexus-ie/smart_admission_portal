@@ -28,10 +28,8 @@ import {
   DatePickerBar,
   isValidIsoDate,
 } from '@/components/chatbot/DatePickerBar';
-import {
-  GenderPickerBar,
-  type GenderOption,
-} from '@/components/chatbot/GenderPickerBar';
+import { GenderPickerBar } from '@/components/chatbot/GenderPickerBar';
+import { AgeMismatchBar } from '@/components/chatbot/AgeMismatchBar';
 import {
   formatInternationalDisplay,
   normalizeNationalDigits,
@@ -44,6 +42,7 @@ import { applicationsApi } from '@/api/applications';
 import apiClient from '@/api/client';
 import {
   chatbotApi,
+  type AgeGradeWarning,
   type ChatbotResponse,
   type ChatMessage,
   type ChildOption,
@@ -179,6 +178,8 @@ export function ChatbotPage() {
   const [missingMandatory, setMissingMandatory] = useState<string[]>([]);
   const [awaitingField, setAwaitingField] = useState<string | null>(null);
   const [editField, setEditField] = useState<string | null>(null);
+  const [ageGradeWarning, setAgeGradeWarning] = useState<AgeGradeWarning | null>(null);
+  const [isGradeEditing, setIsGradeEditing] = useState(false);
   const [selectedSchoolIds, setSelectedSchoolIds] = useState<Set<string>>(new Set());
   const [alreadySubmittedSchoolIds, setAlreadySubmittedSchoolIds] = useState<Set<string>>(new Set());
   const [input, setInput] = useState('');
@@ -241,12 +242,15 @@ export function ChatbotPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading, currentTopic]);
 
+  const hasPendingAgeMismatch = ageGradeWarning?.status === 'pending';
   const backendPicker = fieldToPicker(editField) ?? fieldToPicker(awaitingField);
   const isReview =
     currentTopic === 'review' &&
     missingMandatory.length === 0 &&
     !isEditing &&
     backendPicker === null &&
+    !hasPendingAgeMismatch &&
+    !isGradeEditing &&
     !isDobEditing &&
     !isGenderEditing &&
     !isPhoneEditing &&
@@ -335,6 +339,7 @@ export function ChatbotPage() {
 
   function resetPickerStates() {
     setEditField(null);
+    setIsGradeEditing(false);
     setPhoneCountryIso('IN');
     setPhoneCountryTouched(false);
     setPhoneDigits('');
@@ -369,6 +374,7 @@ export function ChatbotPage() {
     setChildren([]);
     setMissingMandatory([]);
     setAwaitingField(null);
+    setAgeGradeWarning(null);
     setSelectedSchoolIds(new Set());
     setAlreadySubmittedSchoolIds(new Set());
     setInput('');
@@ -455,6 +461,7 @@ export function ChatbotPage() {
     setMissingMandatory(res.missing_mandatory || []);
     setAwaitingField(res.awaiting_field ?? null);
     setEditField(res.edit_field ?? null);
+    setAgeGradeWarning(res.age_grade_warning ?? null);
 
     // Phone confirmation sync
     const pendingPhone = res.pending_confirmation
@@ -628,19 +635,59 @@ export function ChatbotPage() {
     }
   }
 
+  function handleAgeMismatchChangeDob() {
+    setIsGradeEditing(false);
+    const prefill =
+      ageGradeWarning?.dob ||
+      appData.date_of_birth ||
+      lastSelectedDobRef.current ||
+      '';
+    if (prefill) {
+      setDobValue(prefill);
+    }
+    setDobErrorHint(null);
+    setUseManualTextFallback(false);
+    setIsDobEditing(true);
+  }
+
+  function handleAgeMismatchChangeGrade() {
+    setIsDobEditing(false);
+    setIsGradeEditing(true);
+    setUseManualTextFallback(false);
+    setTimeout(() => inputRef.current?.focus(), 0);
+  }
+
   async function sendMessage(e: React.FormEvent) {
     e.preventDefault();
     const text = input.trim();
     if (!text || !sessionId || isSending) return;
 
+    const lower = text.toLowerCase();
+    const hasEditVerb =
+      lower.startsWith('update ') ||
+      lower.startsWith('change ') ||
+      lower.startsWith('set ') ||
+      lower.startsWith('correct ');
+    const payload =
+      isGradeEditing && !hasEditVerb
+        ? `Update grade applying for to ${text}`
+        : text;
+
     setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: text }]);
+    setMessages((prev) => [...prev, { role: 'user', content: payload }]);
     setIsSending(true);
     setError(null);
 
     try {
-      const res = await chatbotApi.respond(sessionId, text);
+      const res = await chatbotApi.respond(sessionId, payload);
       applyResponse(res);
+      if (
+        isGradeEditing &&
+        (res.application_data.grade_applying_for !== appData.grade_applying_for ||
+          res.age_grade_warning?.status !== 'pending')
+      ) {
+        setIsGradeEditing(false);
+      }
       if (
         isEditing &&
         !res.awaiting_field &&
@@ -704,7 +751,7 @@ export function ChatbotPage() {
     }
   }
 
-  async function handleGenderSelect(selected: GenderOption) {
+  async function handleGenderSelect(selected: string) {
     if (!sessionId || isSending) return;
     const payload = appData.gender
       ? `Update gender to ${selected}`
@@ -718,7 +765,13 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.respond(sessionId, payload);
       applyResponse(res);
-      if (res.application_data.gender === selected) {
+      const nextGender = res.application_data.gender || '';
+      const wasAccepted =
+        Boolean(nextGender) &&
+        !res.rejected_corrections?.gender &&
+        res.awaiting_field !== 'gender' &&
+        res.edit_field !== 'gender';
+      if (wasAccepted) {
         setIsGenderEditing(false);
         setEditField((prev) => (prev === 'gender' ? null : prev));
         setGenderErrorHint(null);
@@ -733,7 +786,7 @@ export function ChatbotPage() {
         }
       } else {
         setIsGenderEditing(true);
-        setGenderErrorHint('Please choose Male, Female, or Other.');
+        setGenderErrorHint('Please choose a valid option (Male, Female, Other, Non-binary, or Prefer not to say).');
       }
     } catch (err) {
       setError(getErrorMessage(err));
@@ -1955,6 +2008,16 @@ export function ChatbotPage() {
               errorHint={genderErrorHint}
             />
           )}
+          {hasPendingAgeMismatch && activePicker === null && ageGradeWarning && (
+            <AgeMismatchBar
+              warning={ageGradeWarning}
+              isEditingGrade={isGradeEditing}
+              onChangeDob={handleAgeMismatchChangeDob}
+              onChangeGrade={handleAgeMismatchChangeGrade}
+              onCancelGradeEdit={() => setIsGradeEditing(false)}
+              disabled={isSending || !sessionId}
+            />
+          )}
           <form
             onSubmit={sendMessage}
             className="mx-auto flex max-w-3xl items-center gap-2"
@@ -1975,11 +2038,13 @@ export function ChatbotPage() {
                       : activePicker === 'dob'
                         ? 'Use the calendar above to select date of birth...'
                         : 'Use the buttons above to choose gender...'
-                    : isEditing
-                      ? 'e.g. "change the name to Ravi" or "update DOB to 2015-03-10"...'
-                      : isSchools
-                        ? 'Filter schools, e.g. "Show CBSE schools in Noida"...'
-                        : 'Type your message...'
+                    : isGradeEditing
+                      ? 'Enter the corrected grade (e.g. Grade 8, Nursery, LKG)...'
+                      : isEditing
+                        ? 'e.g. "change the name to Ravi" or "update DOB to 2015-03-10"...'
+                        : isSchools
+                          ? 'Filter schools, e.g. "Show CBSE schools in Noida"...'
+                          : 'Type your message...'
               }
               disabled={isSending || !sessionId || pickerLocksTextInput}
               className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-2.5 text-sm shadow-sm backdrop-blur-sm transition-all focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 focus:shadow-glow disabled:opacity-50"

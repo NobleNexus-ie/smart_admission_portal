@@ -250,7 +250,15 @@ def _parse_awaiting_field(system_msg: str) -> tuple[bool, str | None]:
         return True, raw_field
     return True, None
 
-VALID_GENDERS = {"male", "female", "other"}
+VALID_GENDERS = {
+    "male", "female", "other",
+    "non-binary", "nonbinary", "non binary",
+    "prefer not to say",
+    "transgender", "trans",
+    "genderfluid", "gender fluid",
+    "genderqueer", "agender", "intersex",
+    "third gender",
+}
 _GENDER_INDICATORS = {
     "male", "female", "other", "boy", "girl", "son", "daughter",
     "man", "woman", "m", "f", "he", "she", "his", "her",
@@ -1557,6 +1565,8 @@ def _apply_age_grade_check(
     fields_before_turn: dict,
     rejected_fields: dict[str, str],
     rejected_reasons: dict[str, str],
+    *,
+    keep_pending: bool = False,
 ) -> tuple[str | None, bool, str | None]:
     """Run Layer 2 grade-age fit check whenever both DOB and grade exist.
 
@@ -1599,7 +1609,7 @@ def _apply_age_grade_check(
         and existing.get("dob") == check.dob
         and existing.get("grade") == check.grade
     ):
-        if existing.get("status") == "pending":
+        if existing.get("status") == "pending" and not keep_pending:
             updated_warning = dict(existing)
             updated_warning["status"] = "acknowledged"
             app_data["_age_grade_warning"] = updated_warning
@@ -1612,6 +1622,8 @@ def _apply_age_grade_check(
         "age_years": check.age_years,
         "age_months": check.age_months,
         "min_age_years": check.min_age_years,
+        "min_age": check.min_age_years,
+        "age_label": _format_age_years_months(check.age_years, check.age_months),
         "status": "pending",
     }
     return _format_age_grade_warning_message(check), True, None
@@ -1981,12 +1993,12 @@ def _detect_awaiting_field_candidate(
             return "date_of_birth", cleaned
         return None
 
-    if len(words) > 3 or len(cleaned) > 30:
-        return None
-
     if awaiting_field == "gender":
         if len(words) == 1 or message_has_gender_content(cleaned):
             return "gender", cleaned
+        return None
+
+    if len(words) > 3 or len(cleaned) > 30:
         return None
 
     if awaiting_field == "nationality":
@@ -2945,6 +2957,10 @@ class ChatbotService:
                 turn_signal_subject=turn_signal_subject,
                 skip_child_match=bool(app_data.get("_skip_child_match")) or skip_child_match,
                 saved_children=saved_children_names,
+                age_grade_acknowledged=(
+                    isinstance(app_data.get("_age_grade_warning"), dict)
+                    and app_data["_age_grade_warning"].get("status") == "acknowledged"
+                ),
             )
             result = await run_agent_turn(
                 ctx,
@@ -3364,7 +3380,13 @@ class ChatbotService:
         }
         reply = reply_text
         age_message, _warned, _blocked = _apply_age_grade_check(
-            app_data, before, trackable_attempts, rejected_reasons
+            app_data,
+            before,
+            trackable_attempts,
+            rejected_reasons,
+            keep_pending=(
+                getattr(ctx, "edit_field", None) in {"date_of_birth", "grade_applying_for"}
+            ),
         )
 
         newly_rejected_corrections = _record_rejected_corrections(
@@ -3627,6 +3649,8 @@ class ChatbotService:
         elif requested_edit_field is not None:
             app_data["_edit_field"] = requested_edit_field
             _set_awaiting_field(app_data, requested_edit_field)
+        elif _has_pending_age_grade_warning(app_data):
+            _set_awaiting_field(app_data, None, topic=session.current_topic)
         else:
             _set_awaiting_field(
                 app_data, _next_missing_field_for_topic(session.current_topic, app_data)
@@ -5174,8 +5198,19 @@ class ChatbotService:
             response["edit_field"] = raw_data["_edit_field"]
         if session.current_topic == "schools" or "_school_filters" in raw_data:
             response["school_filters"] = _normalize_school_filters(raw_data.get("_school_filters"))
-        if raw_data.get("_age_grade_warning"):
-            response["age_grade_warning"] = dict(raw_data["_age_grade_warning"])
+        if session.status != "submitted" and isinstance(raw_data.get("_age_grade_warning"), dict):
+            warn = dict(raw_data["_age_grade_warning"])
+            if "min_age" not in warn and warn.get("min_age_years") is not None:
+                warn["min_age"] = warn["min_age_years"]
+            if (
+                "age_label" not in warn
+                and isinstance(warn.get("age_years"), int)
+                and isinstance(warn.get("age_months"), int)
+            ):
+                warn["age_label"] = _format_age_years_months(
+                    warn["age_years"], warn["age_months"]
+                )
+            response["age_grade_warning"] = warn
         if isinstance(raw_data.get("_pending_confirmation"), dict):
             response["pending_confirmation"] = dict(raw_data["_pending_confirmation"])
         if raw_data.get("_rejected_corrections"):

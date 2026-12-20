@@ -608,3 +608,145 @@ def test_edit_field_hint_template_not_in_system_prompt_and_flag_gated():
     )
     sys_on = next(str(m.content) for m in fake_on.seen[0] if isinstance(m, SystemMessage))
     assert tpl in sys_on
+
+
+def test_age_grade_warning_exposes_structured_fields_keeps_awaiting_clear_and_clears_on_fix(monkeypatch):
+    from app.agent.tools import _state_snapshot
+    from app.services import chatbot_validation
+
+    monkeypatch.setattr(chatbot_validation, "_now_utc", lambda: datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGE_GRADE_MODE", "warn")
+
+    base_data = {
+        "student_full_name": "Riya Verma",
+        "date_of_birth": "2013-01-11",
+        "gender": "Female",
+        "nationality": "Indian",
+        "_awaiting_field": "grade_applying_for",
+    }
+
+    # Path A: Fix by updating DOB to 2010-01-11
+    s_dob = _Session(topic="academic_history", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"grade_applying_for": "Grade 11"}, "evidence": "Grade 11"}),
+                _say("Please check the date of birth or grade."),
+                _call("propose_fields", {"fields": {"date_of_birth": "2010-01-11"}, "evidence": "2010-01-11"}),
+                _say("Updated DOB! Did your child attend a previous school?"),
+            ]
+        ),
+    )
+
+    r1 = _respond(s_dob, "Grade 11")
+    warn = r1["age_grade_warning"]
+    assert warn["dob"] == "2013-01-11"
+    assert warn["grade"] == "Grade 11"
+    assert warn["min_age"] == warn["min_age_years"] == 16
+    assert warn["cutoff_date"] == "2027-03-31"
+    assert warn["age_label"] == "14 years and 2 months"
+    assert warn["status"] == "pending"
+    assert r1["awaiting_field"] is None
+
+    snap = _state_snapshot(
+        AgentContext(
+            topic="academic_history",
+            fields=dict(r1["application_data"]),
+            strict_field_validation=True,
+            age_grade_acknowledged=False,
+        )
+    )
+    assert snap["awaiting_field"] is None
+    assert "age_grade_warning" in snap
+    assert snap["age_grade_warning"]["age_label"] == "14 years and 2 months"
+    assert "previous_school_name" not in snap["ask_next_instruction"]
+
+    r2 = _respond(s_dob, "Update date of birth to 2010-01-11")
+    assert r2["application_data"]["date_of_birth"] == "2010-01-11"
+    assert "age_grade_warning" not in r2
+    assert r2["awaiting_field"] == "previous_school_name"
+
+    # Path B: Fix by updating grade to Grade 8
+    memory.reset_checkpointer()
+    s_grade = _Session(topic="academic_history", data=dict(base_data))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"grade_applying_for": "Grade 11"}, "evidence": "Grade 11"}),
+                _say("Please check the date of birth or grade."),
+                _call("propose_fields", {"fields": {"grade_applying_for": "Grade 8"}, "evidence": "Grade 8"}),
+                _say("Updated grade to Grade 8! Did your child attend a previous school?"),
+            ]
+        ),
+    )
+    r3 = _respond(s_grade, "Grade 11")
+    assert r3["age_grade_warning"]["status"] == "pending"
+    assert r3["awaiting_field"] is None
+
+    r4 = _respond(s_grade, "Update grade applying for to Grade 8")
+    assert r4["application_data"]["grade_applying_for"] == "Grade 8"
+    assert "age_grade_warning" not in r4
+    assert r4["awaiting_field"] == "previous_school_name"
+
+
+@pytest.mark.parametrize(
+    ("raw_input", "expected"),
+    [
+        ("Non-binary", "Non-binary"),
+        ("non-binary", "Non-binary"),
+        ("Prefer not to say", "Prefer not to say"),
+        ("Other", "Other"),
+        ("Third gender", "Third gender"),
+        ("Other: Two-Spirit", "Other: Two-Spirit"),
+        ("Other (Genderqueer)", "Genderqueer"),
+    ],
+)
+def test_gender_other_presets_and_custom_values_accepted(raw_input, expected):
+    from app.services.chatbot_validation import validate_field
+
+    res = validate_field("gender", raw_input, raw_input=raw_input)
+    assert res.valid, (raw_input, res.reason)
+    assert res.value == expected
+
+    res_update = validate_field("gender", raw_input, raw_input=f"Update gender to {raw_input}")
+    assert res_update.valid, (raw_input, res_update.reason)
+    assert res_update.value == expected
+
+
+@pytest.mark.parametrize(
+    ("candidate", "raw_input", "expected_reason"),
+    [
+        ("mixed", "Gender is mixed.", "unsupported_gender"),
+        ("unknown", "Gender: unknown.", "unsupported_gender"),
+        ("Other: mixed", "Other: mixed", "unsupported_gender"),
+        ("Other: 12345", "Other: 12345", "unsupported_gender"),
+        ("Male", "not a boy", "negated_gender_mention"),
+        ("Male", "My son is Arjun.", "gender_inference_requires_confirmation"),
+    ],
+)
+def test_gender_existing_rejections_preserved(candidate, raw_input, expected_reason):
+    from app.services.chatbot_validation import validate_field
+
+    res = validate_field("gender", candidate, raw_input=raw_input)
+    assert not res.valid
+    assert res.reason == expected_reason
+
+
+def test_gender_prefer_not_to_say_zero_tool_call_safety_net(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    s = _Session(
+        topic="student_details",
+        data={
+            "student_full_name": "Aarav Verma",
+            "date_of_birth": "2016-04-12",
+            "_awaiting_field": "gender",
+        },
+        history=[{"role": "assistant", "content": "What is your child's gender?"}],
+    )
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say("Noted! What is the nationality?")]))
+    resp = _respond(s, "Prefer not to say")
+    assert resp["application_data"]["gender"] == "Prefer not to say"
+    assert resp["awaiting_field"] == "nationality"

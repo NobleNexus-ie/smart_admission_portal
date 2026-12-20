@@ -36,13 +36,40 @@ CHATBOT_FIELDS = frozenset({
     "medical_conditions", "special_needs",
 })
 
-VALID_GENDERS = {"male": "Male", "female": "Female", "other": "Other"}
+VALID_GENDERS = {
+    "male": "Male",
+    "female": "Female",
+    "other": "Other",
+    "non-binary": "Non-binary",
+    "nonbinary": "Non-binary",
+    "non binary": "Non-binary",
+    "prefer not to say": "Prefer not to say",
+    "transgender": "Transgender",
+    "trans": "Transgender",
+    "genderfluid": "Genderfluid",
+    "gender fluid": "Genderfluid",
+    "genderqueer": "Genderqueer",
+    "agender": "Agender",
+    "intersex": "Intersex",
+    "third gender": "Third gender",
+}
 GENDER_ALIASES = {"boy": "Male", "girl": "Female"}
 _GENDER_CONTENT_WORDS = frozenset({
     "gender", "sex", "male", "female", "other", "boy", "girl",
     "son", "daughter", "he", "she", "him", "her", "his",
     "man", "woman", "ladka", "ladki", "beta", "beti",
     "mixed", "nonbinary", "trans", "transgender",
+    "genderfluid", "genderqueer", "agender", "intersex",
+})
+_GENDER_CONTENT_PHRASES = (
+    "non-binary",
+    "non binary",
+    "prefer not to say",
+    "third gender",
+    "gender fluid",
+)
+_DISALLOWED_CUSTOM_GENDERS = frozenset({
+    "mixed", "unknown", "none", "skip", "n/a", "na", "invalid", "test",
 })
 _NEGATED_GENDER_RE = re.compile(
     r"(?i)(?<![a-z])(?:not|no|isn['’]t|is\s+not|ain['’]t|aren['’]t|are\s+not|wasn['’]t|was\s+not|never)"
@@ -875,8 +902,36 @@ def message_has_gender_content(raw_input: str) -> bool:
     """Return True when the user's message mentions gender or gender-related terms."""
     if not raw_input:
         return False
-    words = set(re.findall(r"[a-zA-Z]+", raw_input.casefold()))
-    return bool(words & _GENDER_CONTENT_WORDS) or "non-binary" in raw_input.casefold()
+    lowered = " ".join(raw_input.split()).casefold()
+    words = set(re.findall(r"[a-zA-Z]+", lowered))
+    return bool(words & _GENDER_CONTENT_WORDS) or any(
+        phrase in lowered for phrase in _GENDER_CONTENT_PHRASES
+    )
+
+
+def _normalize_custom_other_gender(text: str) -> str | None:
+    """Accept explicit custom 'Other: <label>' or 'Other (<label>)' self-descriptions."""
+    stripped = " ".join(text.split()).strip()
+    lowered = stripped.casefold()
+    label = ""
+    if lowered.startswith("other:"):
+        label = stripped[6:].strip()
+    elif lowered.startswith("other (") and stripped.endswith(")"):
+        label = stripped[7:-1].strip()
+    else:
+        return None
+    if not (2 <= len(label) <= 40):
+        return None
+    if not all(ch.isalpha() or ch in {" ", "-"} for ch in label):
+        return None
+    if sum(1 for ch in label if ch.isalpha()) < 2:
+        return None
+    label_cf = " ".join(label.split()).casefold()
+    if label_cf in _DISALLOWED_CUSTOM_GENDERS:
+        return None
+    if label_cf in VALID_GENDERS:
+        return VALID_GENDERS[label_cf]
+    return f"Other: {label}"
 
 
 def has_negated_gender_mention(raw_input: str) -> bool:
@@ -1882,13 +1937,21 @@ def validate_field(
     if key == "gender":
         if has_negated_gender_mention(raw_input):
             return FieldValidation(None, "negated_gender_mention")
-        cf = text.casefold()
-        normalized = VALID_GENDERS.get(cf) or GENDER_ALIASES.get(cf)
+        cf = " ".join(text.split()).casefold()
+        normalized = (
+            VALID_GENDERS.get(cf)
+            or GENDER_ALIASES.get(cf)
+            or _normalize_custom_other_gender(text)
+        )
         if not normalized:
             return FieldValidation(None, "unsupported_gender")
         # Relationship words are not treated as an explicit gender answer.
         explicit = re.search(r"(?i)(?<![a-z])(male|female|other|boy|girl)(?![a-z])", raw_input)
-        if raw_input and not explicit:
+        raw_cf = " ".join(raw_input.split()).casefold() if raw_input else ""
+        explicit_preset = bool(
+            raw_cf and (cf in raw_cf or normalized.casefold() in raw_cf)
+        )
+        if raw_input and not explicit and not explicit_preset:
             return FieldValidation(None, "gender_inference_requires_confirmation")
         return FieldValidation(normalized)
 

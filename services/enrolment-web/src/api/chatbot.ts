@@ -47,6 +47,18 @@ export interface PendingConfirmation {
   nationality_country_code?: string;
 }
 
+export interface AgeGradeWarning {
+  dob: string;
+  grade: string;
+  cutoff_date: string;
+  age_years: number;
+  age_months: number;
+  min_age_years: number;
+  min_age?: number;
+  age_label?: string;
+  status: 'pending' | 'acknowledged';
+}
+
 export interface ChatbotResponse {
   session_id: string;
   message: string;
@@ -59,6 +71,7 @@ export interface ChatbotResponse {
   missing_optional: string[];
   awaiting_field?: string | null;
   edit_field?: string | null;
+  age_grade_warning?: AgeGradeWarning | null;
   pending_confirmation?: PendingConfirmation | null;
   children: ChildOption[];
   selected_school_ids: string[];
