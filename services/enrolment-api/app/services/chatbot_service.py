@@ -257,6 +257,42 @@ def _is_awaiting_child_selection(topic: str, app_data: dict | None) -> bool:
     return not has_student_progress
 
 
+def _has_no_saved_children(
+    topic: str, app_data: dict | None, *, status: str = "active"
+) -> bool:
+    """Return True when starting with zero saved children and no student progress yet."""
+    if status == "submitted":
+        return False
+    if topic not in {"welcome", "student_details"}:
+        return False
+    raw = app_data or {}
+    if "_children" not in raw:
+        return False
+    if raw.get("_skip_child_match"):
+        return False
+    pending = raw.get("_pending_confirmation")
+    if (
+        isinstance(pending, dict)
+        and pending.get("field") == "student_full_name"
+        and pending.get("reason") == "single_word_name"
+        and pending.get("value")
+    ):
+        return False
+    children = raw.get("_children") or []
+    has_saved_children = any(
+        isinstance(c, dict) and str(c.get("name") or "").strip()
+        for c in children
+    )
+    if has_saved_children:
+        return False
+    fields = _app_fields(raw)
+    has_student_progress = any(
+        fields.get(f)
+        for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
+    )
+    return not has_student_progress
+
+
 def _format_saved_acknowledgement(
     before_fields: dict[str, Any],
     after_fields: dict[str, Any],
@@ -642,6 +678,13 @@ def _build_system_prompt(session: ChatbotSession) -> str:
         for c in children_ctx:
             child_lines.append(f"  - {c['name']} (DOB: {c.get('dob', 'N/A')}, Gender: {c.get('gender', 'N/A')})")
         children_info = "\nSAVED CHILDREN:\n" + "\n".join(child_lines)
+    elif topic == "welcome" and _has_no_saved_children(topic, collected, status=session.status):
+        from app.agent.agent import STATE_PROMPT_TEMPLATES
+
+        children_info = (
+            "\nSAVED CHILDREN: None (0 saved)\n"
+            f"{STATE_PROMPT_TEMPLATES['welcome_no_saved_children']}"
+        )
 
     app_fields = {k: v for k, v in collected.items() if k not in _INTERNAL_KEYS and v}
     collected_summary = ""
@@ -3043,6 +3086,7 @@ class ChatbotService:
                 turn_signal_subject=turn_signal_subject,
                 skip_child_match=bool(app_data.get("_skip_child_match")) or skip_child_match,
                 saved_children=saved_children_names,
+                saved_children_checked=("_children" in app_data),
                 age_grade_acknowledged=(
                     isinstance(app_data.get("_age_grade_warning"), dict)
                     and app_data["_age_grade_warning"].get("status") == "acknowledged"
@@ -5317,13 +5361,21 @@ class ChatbotService:
             for field in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
         )
         skip_child_match = bool(raw_data.get("_skip_child_match"))
+        raw_children = raw_data.get("_children") or []
+        saved_children_count = sum(
+            1 for c in raw_children
+            if isinstance(c, dict) and str(c.get("name") or "").strip()
+        )
         awaiting_child_selection = _is_awaiting_child_selection(
             session.current_topic, raw_data
+        )
+        no_saved_children = _has_no_saved_children(
+            session.current_topic, raw_data, status=session.status
         )
         children = (
             []
             if skip_child_match or has_student_progress
-            else (raw_data.get("_children") or [])
+            else raw_children
         )
         selected_school_ids = raw_data.get("_selected_school_ids") or []
         already_submitted_school_ids = raw_data.get("_already_submitted_school_ids") or []
@@ -5343,6 +5395,8 @@ class ChatbotService:
                 else _resolve_awaiting_field(session.current_topic, raw_data)
             ),
             "awaiting_child_selection": awaiting_child_selection,
+            "no_saved_children": no_saved_children,
+            "saved_children_count": saved_children_count,
             "skip_child_match": skip_child_match,
             "children": children,
             "selected_school_ids": selected_school_ids,

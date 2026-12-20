@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
   ArrowLeft,
+  ArrowRight,
   Bot,
   CheckCircle2,
   FileText,
@@ -188,6 +189,7 @@ export function ChatbotPage() {
   const [error, setError] = useState<string | null>(null);
   const [showChildPicker, setShowChildPicker] = useState(false);
   const [awaitingChildSelection, setAwaitingChildSelection] = useState(false);
+  const [noSavedChildren, setNoSavedChildren] = useState(false);
   const [isNewChildFlow, setIsNewChildFlow] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [phoneCountryIso, setPhoneCountryIso] = useState('IN');
@@ -277,6 +279,15 @@ export function ChatbotPage() {
   const isChildSelectionPending =
     isChildSelectionCardActive ||
     (!isSubmitted && awaitingChildSelection && !isNewChildFlow && !hasSelectedChild);
+  const hasAnyChildDetails =
+    hasSelectedChild || Object.values(appData).some((val) => Boolean(val));
+  const showNoSavedChildrenCue =
+    !isSubmitted &&
+    !isLoading &&
+    messages.length > 0 &&
+    noSavedChildren &&
+    !isChildSelectionCardActive &&
+    !hasAnyChildDetails;
   const passivePhoneFallback =
     !hideTextInput &&
     !isChildSelectionPending &&
@@ -403,6 +414,7 @@ export function ChatbotPage() {
     setInput('');
     setShowChildPicker(false);
     setAwaitingChildSelection(false);
+    setNoSavedChildren(false);
     setIsNewChildFlow(false);
     setIsEditing(false);
     resetPickerStates();
@@ -528,9 +540,21 @@ export function ChatbotPage() {
           !hasStudentProgress &&
           (res.current_topic === 'welcome' || res.current_topic === 'student_details') &&
           res.status === 'active';
+    const nextNoSavedChildren =
+      res.no_saved_children !== undefined
+        ? Boolean(res.no_saved_children)
+        : Boolean(
+            res.saved_children_count === 0 &&
+              !nextSkipChildMatch &&
+              !hasStudentProgress &&
+              !res.pending_confirmation &&
+              (res.current_topic === 'welcome' || res.current_topic === 'student_details') &&
+              res.status === 'active',
+          );
     setChildren(nextChildren);
     setIsNewChildFlow(nextSkipChildMatch);
     setAwaitingChildSelection(nextAwaitingChildSelection);
+    setNoSavedChildren(nextNoSavedChildren);
     setShowChildPicker(nextAwaitingChildSelection);
     if (nextAwaitingChildSelection) {
       setIsDobEditing(false);
@@ -1614,6 +1638,28 @@ export function ChatbotPage() {
               )}
             </motion.div>
           ))}
+
+          {showNoSavedChildrenCue && (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="ml-11 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-200/60 bg-brand-50/50 px-3.5 py-2.5 text-xs text-slate-600 backdrop-blur-sm"
+            >
+              <span className="flex items-center gap-2">
+                <UserCircle className="h-4 w-4 shrink-0 text-brand-600" />
+                <span>
+                  No saved children in your profile yet. Continue chatting below or add one in Children.
+                </span>
+              </span>
+              <Link
+                to="/profile/children"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-brand-200 bg-white px-2.5 py-1 text-xs font-medium text-brand-700 shadow-sm transition hover:border-brand-300 hover:bg-brand-50"
+              >
+                Go to Children
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </motion.div>
+          )}
 
           {/* Child picker card */}
           {isChildSelectionCardActive && (

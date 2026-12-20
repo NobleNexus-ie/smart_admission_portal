@@ -178,6 +178,11 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "On a greeting ('hi', 'helo') or ambiguous reply ('yes'), "
         "warmly clarify: pick one of the saved children or add a new child—don't ask 'How can I assist you today?'."
     ),
+    "welcome_no_saved_children": (
+        "No saved children in profile (0 saved): naturally note no saved children were found, "
+        "and mention they can either continue entering their child's details here in chat or "
+        "create child profiles in the Children section."
+    ),
     "new_child_tool_hint": (
         "If the parent explicitly chooses to add a new child instead of a saved child, "
         "call propose_fields with fields={}, new_child=true, and their quote as evidence. "
@@ -234,6 +239,8 @@ def _state_prompt(ctx: AgentContext):
                 )
             )
             parts.append(STATE_PROMPT_TEMPLATES["new_child_tool_hint"])
+        elif snap["topic"] == "welcome" and snap.get("no_saved_children"):
+            parts.append(STATE_PROMPT_TEMPLATES["welcome_no_saved_children"])
         parts.append(STATE_PROMPT_TEMPLATES["corrections_and_validation"])
         parts.append(STATE_PROMPT_TEMPLATES["natural_conversation"])
         if (

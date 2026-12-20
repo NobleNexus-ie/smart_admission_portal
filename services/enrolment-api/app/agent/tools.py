@@ -94,6 +94,7 @@ class AgentContext:
     turn_signal_subject: str = ""
     skip_child_match: bool = False
     saved_children: list[str] = field(default_factory=list)
+    saved_children_checked: bool = False
     age_grade_acknowledged: bool = False
 
 
@@ -387,10 +388,21 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         and not has_student_progress
         and not has_pending_single_word_name
     )
+    no_saved_children = (
+        ctx.topic in {"welcome", "student_details"}
+        and ctx.saved_children_checked
+        and not saved_names
+        and not ctx.skip_child_match
+        and not has_student_progress
+        and not has_pending_single_word_name
+    )
     if awaiting_child_selection:
         snap["awaiting_child_selection"] = True
         snap["saved_children_count"] = len(saved_names)
         snap["saved_children"] = saved_names
+    elif no_saved_children:
+        snap["no_saved_children"] = True
+        snap["saved_children_count"] = 0
     if ctx.strict_field_validation:
         future_topic_missing_required = [
             f

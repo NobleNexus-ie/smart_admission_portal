@@ -1421,3 +1421,250 @@ def test_opening_turn_casual_bro_uncommitted_no_dob_picker_and_privacy_guardrail
     assert raw_uuid not in redact_text(f"Internal record {raw_uuid}")
     assert "[ID]" in redact_text(f"Internal record {raw_uuid}")
 
+
+def test_zero_saved_children_snapshot_prompt_hint_and_no_forced_picker_lock(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    # 1. Template budget & SYSTEM_PROMPT / TOPIC_PROMPTS invariance
+    tpl = STATE_PROMPT_TEMPLATES["welcome_no_saved_children"]
+    assert len(tpl.split()) < 45, f"Template too long: {len(tpl.split())} words"
+    assert "chat" in tpl.lower()
+    assert "children section" in tpl.lower()
+    for forbidden in (tpl, "Children section", "welcome_no_saved_children", "no_saved_children"):
+        assert forbidden not in SYSTEM_PROMPT
+        assert forbidden not in chatbot_service.SYSTEM_PROMPT
+        assert forbidden not in chatbot_service.TOPIC_PROMPTS["welcome"]
+
+    # 2. _state_snapshot flags on welcome/student_details with zero saved children (when checked)
+    snap_unchecked = _state_snapshot(AgentContext(topic="welcome"))
+    assert "no_saved_children" not in snap_unchecked
+
+    snap_welcome = _state_snapshot(
+        AgentContext(topic="welcome", saved_children=[], saved_children_checked=True)
+    )
+    assert snap_welcome["no_saved_children"] is True
+    assert snap_welcome["saved_children_count"] == 0
+    assert "awaiting_child_selection" not in snap_welcome
+
+    snap_sd = _state_snapshot(
+        AgentContext(
+            topic="student_details",
+            saved_children=[],
+            saved_children_checked=True,
+            strict_field_validation=True,
+        )
+    )
+    assert snap_sd["no_saved_children"] is True
+    assert snap_sd["saved_children_count"] == 0
+    assert snap_sd["awaiting_field"] == "student_full_name"
+    assert "awaiting_child_selection" not in snap_sd
+
+    for inactive_ctx in (
+        AgentContext(topic="welcome", saved_children=[]),
+        AgentContext(topic="welcome", saved_children=["Aarav Sharma"], saved_children_checked=True),
+        AgentContext(
+            topic="welcome",
+            saved_children=[],
+            saved_children_checked=True,
+            fields={"student_full_name": "Rohan Singh"},
+        ),
+        AgentContext(
+            topic="student_details",
+            saved_children=[],
+            saved_children_checked=True,
+            pending_confirmation={"field": "student_full_name", "value": "Rohan", "reason": "single_word_name"},
+        ),
+        AgentContext(topic="welcome", saved_children=[], saved_children_checked=True, skip_child_match=True),
+        AgentContext(topic="academic_history", saved_children=[], saved_children_checked=True),
+    ):
+        assert "no_saved_children" not in _state_snapshot(inactive_ctx)
+
+    # 3. run_agent_turn injects hint ONLY on welcome with 0 saved children (checked) and no progress
+    fake_welcome_zero = _FakeModel(script=[_say("Hi! I don't see any saved children yet.")])
+    asyncio.run(
+        run_agent_turn(
+            AgentContext(topic="welcome", user_message="hi", saved_children=[], saved_children_checked=True),
+            uuid4(),
+            [],
+            model=fake_welcome_zero,
+        )
+    )
+    sys_welcome_zero = next(str(m.content) for m in fake_welcome_zero.seen[0] if isinstance(m, SystemMessage))
+    assert tpl in sys_welcome_zero
+
+    for label, ctx_no_hint in (
+        ("unchecked", AgentContext(topic="welcome", user_message="hi")),
+        ("has_children", AgentContext(topic="welcome", user_message="hi", saved_children=["Aarav Sharma"], saved_children_checked=True)),
+        ("student_details", AgentContext(topic="student_details", user_message="hi", saved_children=[], saved_children_checked=True)),
+        ("has_name", AgentContext(topic="welcome", user_message="hi", saved_children=[], saved_children_checked=True, fields={"student_full_name": "Rohan Singh"})),
+    ):
+        fake_no_hint = _FakeModel(script=[_say("ok")])
+        asyncio.run(run_agent_turn(ctx_no_hint, uuid4(), [], model=fake_no_hint))
+        sys_no_hint = next(str(m.content) for m in fake_no_hint.seen[0] if isinstance(m, SystemMessage))
+        assert tpl not in sys_no_hint, label
+
+    # End-to-end AGENT_MODE=on welcome turn with "_children": [] wires saved_children_checked=True
+    memory.reset_checkpointer()
+    s_welcome_agent = _Session(
+        topic="welcome",
+        data={"_children": [], "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Hi Amit!"}],
+    )
+    fake_welcome_agent = _FakeModel(
+        script=[_say("No saved children found yet — we can continue in chat or you can add one in Children.")]
+    )
+    _use_fake_agent(monkeypatch, fake_welcome_agent)
+    r_welcome_agent = _respond(s_welcome_agent, "hi")
+    sys_welcome_agent = next(str(m.content) for m in fake_welcome_agent.seen[0] if isinstance(m, SystemMessage))
+    assert tpl in sys_welcome_agent
+    assert r_welcome_agent["no_saved_children"] is True
+    assert r_welcome_agent["saved_children_count"] == 0
+
+    # 4. start_conversation & ChatbotResponse E2E (Amit Singh, zero saved children)
+    class _ScalarsResult:
+        def all(self):
+            return []
+
+    class _StartDB:
+        def __init__(self):
+            self.session = None
+
+        def add(self, obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = uuid4()
+            now = datetime.now(timezone.utc)
+            if getattr(obj, "created_at", None) is None:
+                obj.created_at = now
+            if getattr(obj, "updated_at", None) is None:
+                obj.updated_at = now
+            self.session = obj
+
+        async def scalar(self, statement):
+            if "count(" in str(statement).lower():
+                return 0
+            return self.session
+
+        async def scalars(self, _statement):
+            return _ScalarsResult()
+
+        async def flush(self):
+            return None
+
+    parent_id = uuid4()
+    start_db = _StartDB()
+    svc = chatbot_service.ChatbotService(start_db)
+
+    async def fake_load_zero(_pid):
+        return SimpleNamespace(full_name="Amit Singh", phone="9876543210", city="Delhi", state="Delhi"), []
+
+    monkeypatch.setattr(svc, "_load_parent_context", fake_load_zero)
+
+    seen_start_messages: list[list[dict[str, str]]] = []
+    opening_reply = (
+        "Hi Amit! I checked your profile and didn't find any saved children yet. "
+        "We can continue right here in chat — what is your child's full name? "
+        "You can also add them in the Children section."
+    )
+
+    async def fake_call_llm(messages, **_kw):
+        seen_start_messages.append(list(messages))
+        return {"message": opening_reply, "extracted_fields": {}, "topic_complete": True}
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_call_llm)
+
+    start_resp = asyncio.run(svc.start_conversation(parent_id))
+    assert len(seen_start_messages) == 1
+    assert tpl in seen_start_messages[0][0]["content"]
+    assert start_resp["message"] == opening_reply
+    assert start_resp["no_saved_children"] is True
+    assert start_resp["saved_children_count"] == 0
+    assert start_resp["awaiting_child_selection"] is False
+    assert start_resp["awaiting_field"] == "student_full_name"
+    assert start_resp["children"] == []
+
+    # Entering a full child name clears no_saved_children and advances to date_of_birth
+    memory.reset_checkpointer()
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Rohan Singh"}, "evidence": "Rohan Singh"}),
+                _say("Great! What is Rohan Singh's date of birth?"),
+            ]
+        ),
+    )
+    r_name = asyncio.run(svc._process_response(start_db.session.id, parent_id, "Rohan Singh"))
+    assert r_name["application_data"]["student_full_name"] == "Rohan Singh"
+    assert r_name["no_saved_children"] is False
+    assert r_name["saved_children_count"] == 0
+    assert r_name["awaiting_field"] == "date_of_birth"
+
+    # Staging a single-word name clears no_saved_children without locking a picker
+    memory.reset_checkpointer()
+    s_single = _Session(
+        topic="student_details",
+        data={"_children": [], "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "What is your child's full name?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Rohan"}, "evidence": "Rohan"}),
+                _say("Is Rohan your child's full name, or is there a surname?"),
+            ]
+        ),
+    )
+    r_single = _respond(s_single, "Rohan")
+    assert r_single["pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Rohan",
+        "reason": "single_word_name",
+    }
+    assert r_single["no_saved_children"] is False
+    assert r_single["saved_children_count"] == 0
+    assert r_single["awaiting_field"] == "student_full_name"
+
+    # Parent with saved children gets no_saved_children=False and NO zero-children welcome hint
+    saved_db = _StartDB()
+    svc_saved = chatbot_service.ChatbotService(saved_db)
+
+    async def fake_load_one(_pid):
+        return (
+            SimpleNamespace(full_name="Priya Verma", phone="9876543210", city="Pune", state="Maharashtra"),
+            [
+                SimpleNamespace(
+                    id=uuid4(),
+                    full_name="Aarav Verma",
+                    date_of_birth="2017-05-12",
+                    gender="Male",
+                    nationality="Indian",
+                    previous_school_name=None,
+                    previous_board=None,
+                    previous_grade=None,
+                    previous_marks=None,
+                    medical_conditions=None,
+                    special_needs=None,
+                )
+            ],
+        )
+
+    monkeypatch.setattr(svc_saved, "_load_parent_context", fake_load_one)
+    seen_saved_messages: list[list[dict[str, str]]] = []
+
+    async def fake_call_llm_saved(messages, **_kw):
+        seen_saved_messages.append(list(messages))
+        return {"message": "Hi Priya! Would you like to apply for Aarav?", "extracted_fields": {}, "topic_complete": True}
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_call_llm_saved)
+    saved_resp = asyncio.run(svc_saved.start_conversation(uuid4()))
+    assert len(seen_saved_messages) == 1
+    assert tpl not in seen_saved_messages[0][0]["content"]
+    assert saved_resp["no_saved_children"] is False
+    assert saved_resp["saved_children_count"] == 1
+    assert saved_resp["awaiting_child_selection"] is True
+
+
