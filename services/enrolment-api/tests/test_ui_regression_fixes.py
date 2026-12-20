@@ -25,7 +25,7 @@ if str(API_ROOT) not in sys.path:
 from app.agent import agent as agent_mod  # noqa: E402
 from app.agent import memory  # noqa: E402
 from app.agent.agent import STATE_PROMPT_TEMPLATES, SYSTEM_PROMPT, run_agent_turn  # noqa: E402
-from app.agent.tools import AgentContext, build_agent_tools  # noqa: E402
+from app.agent.tools import AgentContext, _state_snapshot, build_agent_tools  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_observability, chatbot_service  # noqa: E402
 from app.services.chatbot_validation import (  # noqa: E402
@@ -329,3 +329,217 @@ def test_confirm_child_vs_parent_template_budget_and_safe_code():
     assert len(tpl.split()) < 60, f"Template too long: {len(tpl.split())} words"
     assert "confirm_child_vs_parent_name" not in SYSTEM_PROMPT
     assert "confirm_child_vs_parent_name" in chatbot_observability._SAFE_CODES
+
+
+def test_resh_to_reshma_keeps_student_full_name_unsaved_with_structured_note(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    # Direct tool check: "my child name is resh" -> "reshma"
+    ctx = AgentContext(
+        fields={},
+        user_message="my child name is resh",
+        topic="student_details",
+        awaiting_field="student_full_name",
+        confirm_single_word_name=True,
+        strict_field_validation=True,
+    )
+    propose = next(t for t in build_agent_tools(ctx) if t.name == "propose_fields")
+    out1 = propose.invoke({"fields": {"student_full_name": "Resh"}, "evidence": "my child name is resh"})
+    assert out1["ok"] is True
+    assert out1["accepted"] == {}
+    assert out1["saved"] is False
+    assert "NOT SAVED YET" in out1["confirmation_required_note"]
+    assert "Resh" in out1["confirmation_required_note"]
+    assert ctx.pending_confirmation == {
+        "field": "student_full_name",
+        "value": "Resh",
+        "reason": "single_word_name",
+    }
+
+    ctx.user_message = "reshma"
+    ctx.needs_confirmation.clear()
+    out2 = propose.invoke({"fields": {"student_full_name": "Reshma"}, "evidence": "reshma"})
+    assert out2["ok"] is True
+    assert out2["accepted"] == {}
+    assert out2["saved"] is False
+    assert "NOT SAVED YET" in out2["confirmation_required_note"]
+    assert "Reshma" in out2["confirmation_required_note"]
+    assert "student_full_name" not in ctx.fields
+    assert ctx.pending_confirmation == {
+        "field": "student_full_name",
+        "value": "Reshma",
+        "reason": "single_word_name",
+    }
+
+    # End-to-end via _respond
+    memory.reset_checkpointer()
+    s = _Session(
+        topic="student_details",
+        data={"_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "What is your child's full name?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Resh"}, "evidence": "my child name is resh"}),
+            _say("Is Resh your child's full name or is there a surname?"),
+            _call("propose_fields", {"fields": {"student_full_name": "Reshma"}, "evidence": "reshma"}),
+            _say("Is Reshma your child's full name or is there a surname?"),
+        ]),
+    )
+    r1 = _respond(s, "my child name is resh")
+    assert "student_full_name" not in r1["application_data"]
+    assert s.application_data["_pending_confirmation"]["value"] == "Resh"
+
+    r2 = _respond(s, "reshma")
+    assert "student_full_name" not in r2["application_data"]
+    assert s.application_data["_pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Reshma",
+        "reason": "single_word_name",
+    }
+
+
+def test_no_bogus_single_word_name_staging_on_gender_or_emergency_contact(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+
+    s = _Session(
+        topic="student_details",
+        data={"date_of_birth": "2007-07-07", "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "What is your child's gender?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"gender": "female"}, "evidence": "female"}),
+            _say("I've recorded female. Could you confirm your child's full name?"),
+        ]),
+    )
+    r_gender = _respond(s, "female")
+    assert r_gender["application_data"]["gender"] == "Female"
+    assert "student_full_name" not in r_gender["application_data"]
+    assert "_pending_confirmation" not in s.application_data
+
+    memory.reset_checkpointer()
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"emergency_contact_name": "Sam"}, "evidence": "sam"}),
+            _say("I've noted Sam as the emergency contact. What is your child's full name?"),
+        ]),
+    )
+    r_ec = _respond(s, "sam")
+    assert r_ec["application_data"]["emergency_contact_name"] == "Sam"
+    assert "student_full_name" not in r_ec["application_data"]
+    assert "_pending_confirmation" not in s.application_data
+
+    # Zero-tool-call safety net still stages when awaiting_field is student_full_name.
+    memory.reset_checkpointer()
+    s_zero = _Session(
+        topic="student_details",
+        data={"_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "What is your child's full name?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[_say("Is Sam your child's full name?")]),
+    )
+    _respond(s_zero, "sam")
+    assert s_zero.application_data["_pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Sam",
+        "reason": "single_word_name",
+    }
+
+
+def test_state_snapshot_surfaces_nationality_after_gender():
+    ctx = AgentContext(
+        fields={"student_full_name": "Reshma Devi", "date_of_birth": "2007-07-07"},
+        user_message="female",
+        topic="student_details",
+        strict_field_validation=True,
+    )
+    propose = next(t for t in build_agent_tools(ctx) if t.name == "propose_fields")
+    out = propose.invoke({"fields": {"gender": "female"}, "evidence": "female"})
+    assert out["topic"] == "student_details"
+    assert out["missing_in_topic"] == ["nationality"]
+    assert out["current_topic_remaining"] == ["nationality"]
+    assert out["next_field"] == "nationality"
+    assert out["next_field_required_before_advancing"] == "nationality"
+    assert "grade_applying_for" in out["future_topic_missing_required"]
+    assert "nationality" not in out["future_topic_missing_required"]
+    assert "nationality" in out["ask_next_instruction"]
+
+
+def test_state_snapshot_surfaces_previous_school_name_after_grade_applying_for():
+    ctx = AgentContext(
+        fields={
+            "student_full_name": "Reshma Devi",
+            "date_of_birth": "2007-07-07",
+            "gender": "Female",
+            "nationality": "Indian",
+        },
+        user_message="5th grade",
+        topic="academic_history",
+        strict_field_validation=True,
+    )
+    propose = next(t for t in build_agent_tools(ctx) if t.name == "propose_fields")
+    out = propose.invoke({"fields": {"grade_applying_for": "Grade 5"}, "evidence": "5th grade"})
+    assert out["topic"] == "academic_history"
+    assert out["missing_in_topic"] == ["previous_school_name", "previous_board", "previous_marks"]
+    assert out["current_topic_remaining"] == ["previous_school_name", "previous_board", "previous_marks"]
+    assert out["next_field"] == "previous_school_name"
+    assert out["next_field_required_before_advancing"] == "previous_school_name"
+    assert "emergency_contact_name" in out["future_topic_missing_required"]
+    assert "previous_school_name" in out["ask_next_instruction"]
+
+
+def test_flag_off_parity_for_single_word_name_and_state_snapshot(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", False)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", False)
+
+    ctx_snap = AgentContext(
+        fields={"student_full_name": "Reshma Devi", "date_of_birth": "2007-07-07", "gender": "Female"},
+        topic="student_details",
+        strict_field_validation=False,
+    )
+    snap = _state_snapshot(ctx_snap)
+    for key in (
+        "current_topic_remaining",
+        "future_topic_missing_required",
+        "next_field_required_before_advancing",
+        "ask_next_instruction",
+    ):
+        assert key not in snap
+
+    # confirm_single_word_name=True with strict_field_validation=False omits saved/note.
+    ctx_confirm_only = AgentContext(
+        fields={},
+        user_message="my child name is resh",
+        topic="student_details",
+        awaiting_field="student_full_name",
+        confirm_single_word_name=True,
+        strict_field_validation=False,
+    )
+    propose_confirm = next(t for t in build_agent_tools(ctx_confirm_only) if t.name == "propose_fields")
+    out_confirm = propose_confirm.invoke({"fields": {"student_full_name": "Resh"}, "evidence": "my child name is resh"})
+    assert out_confirm["ok"] is True
+    assert "saved" not in out_confirm
+    assert "confirmation_required_note" not in out_confirm
+
+    # Both flags False: saves "Resh" directly without pending_confirmation.
+    ctx_off = AgentContext(
+        fields={},
+        user_message="my child name is resh",
+        topic="student_details",
+        awaiting_field="student_full_name",
+        confirm_single_word_name=False,
+        strict_field_validation=False,
+    )
+    propose_off = next(t for t in build_agent_tools(ctx_off) if t.name == "propose_fields")
+    out_off = propose_off.invoke({"fields": {"student_full_name": "Resh"}, "evidence": "my child name is resh"})
+    assert out_off["ok"] is True
+    assert out_off["accepted"] == {"student_full_name": "Resh"}
+    assert ctx_off.pending_confirmation is None

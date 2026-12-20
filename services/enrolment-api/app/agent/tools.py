@@ -339,6 +339,20 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             "index": ctx.possible_existing_child.get("index"),
             "display_name": ctx.possible_existing_child.get("display_name"),
         }
+    if ctx.strict_field_validation:
+        future_topic_missing_required = [
+            f
+            for f in svc._ORDERED_ALL_FIELDS
+            if f in svc.REQUIRED_FIELDS and f not in topic_fields and not filled.get(f)
+        ]
+        snap["current_topic_remaining"] = list(missing_in_topic)
+        snap["future_topic_missing_required"] = future_topic_missing_required
+        if next_field is not None:
+            snap["next_field_required_before_advancing"] = next_field
+            snap["ask_next_instruction"] = (
+                f"Ask for '{next_field}' next (remaining in current topic '{ctx.topic}': {missing_in_topic}); "
+                f"do not jump to future-topic fields until every field in '{ctx.topic}' (including optionals) is answered or declined."
+            )
     return snap
 
 
@@ -851,6 +865,18 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     pc_copy["display_value"] = disp[0]
                     pc_copy["candidates_display"] = disp
                 out["pending_confirmation"] = pc_copy
+            if (
+                ctx.strict_field_validation
+                and isinstance(ctx.needs_confirmation.get("student_full_name"), dict)
+                and ctx.needs_confirmation["student_full_name"].get("reason") == "single_word_name"
+                and "student_full_name" not in accepted
+            ):
+                swn_val = str(ctx.needs_confirmation["student_full_name"].get("value") or "")
+                out["saved"] = False
+                out["confirmation_required_note"] = (
+                    f"NOT SAVED YET: student_full_name='{swn_val}' is still unsaved pending single-word name confirmation. "
+                    f"Ask the parent to confirm whether '{swn_val}' is the child's full name or has a surname/middle name before asking for any other field."
+                )
             return out
         except Exception:  # noqa: BLE001
             logger.exception("propose_fields failed")

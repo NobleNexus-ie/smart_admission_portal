@@ -3421,6 +3421,9 @@ class ChatbotService:
             and session.current_topic in {"welcome", "student_details"}
             and ctx.topic in {"welcome", "student_details"}
             and not app_data.get("student_full_name")
+            and not diff
+            and not getattr(ctx, "propose_fields_called", False)
+            and getattr(ctx, "awaiting_field", None) in {None, "student_full_name"}
             and prior_pending is None
             and not isinstance(getattr(ctx, "pending_confirmation", None), dict)
             and not rejected_reasons
