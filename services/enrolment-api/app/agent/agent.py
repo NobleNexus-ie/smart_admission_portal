@@ -24,6 +24,10 @@ from app.agent.model import AgentUnavailable, build_model, fallback_middleware, 
 from app.agent.retriever import PolicyRetriever
 from app.agent.tools import AgentContext, build_agent_tools, _state_snapshot
 from app.config import get_settings
+from app.services.chatbot_validation import (
+    classify_single_word_name_reply,
+    format_spelled_date,
+)
 from app.services.chatbot_observability import (
     agent_tracing_context,
     build_trace_metadata,
