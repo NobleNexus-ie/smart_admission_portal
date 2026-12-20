@@ -39,11 +39,13 @@ _DATE_RE = re.compile(
     r"|(?i:\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{2,4}\b)"
 )
 _HASHED_SESSION_RE = re.compile(r"^sha256:[0-9a-f]{16,64}$")
+_UUID_RE = re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 
 
 def redact_text(text: str) -> str:
     text = _EMAIL_RE.sub("[EMAIL]", text)
     text = _DATE_RE.sub("[DATE]", text)
+    text = _UUID_RE.sub("[ID]", text)
     return _PHONE_RE.sub("[PHONE]", text)
 
 

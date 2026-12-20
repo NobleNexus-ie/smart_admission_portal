@@ -165,10 +165,12 @@ def _confirming_pending_value(
     ctx: AgentContext, field_name: str, proposed_value: str
 ) -> str | None:
     """Return the confirmed value if ``proposed_value`` confirms ``ctx.pending_confirmation``."""
+    if field_name in ctx.needs_confirmation:
+        return None
     pending = ctx.pending_confirmation
     if (
         ctx.strict_field_validation
-        and ctx.confirm_single_word_name
+        and (ctx.confirm_single_word_name or ctx.strict_field_validation)
         and ctx.topic in {"welcome", "student_details"}
         and field_name == "student_full_name"
     ):
@@ -193,7 +195,7 @@ def _confirming_pending_value(
     reason = pending.get("reason")
     if (
         reason == "single_word_name"
-        and ctx.confirm_single_word_name
+        and (ctx.confirm_single_word_name or ctx.strict_field_validation)
         and ctx.topic in {"welcome", "student_details"}
         and field_name == "student_full_name"
         and _name_key(proposed_value) == _name_key(pending.get("value"))
@@ -290,7 +292,7 @@ def _svc():
 
 def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
     svc = _svc()
-    filled = {k: v for k, v in ctx.fields.items() if v}
+    filled = {k: v for k, v in ctx.fields.items() if v and k in CHATBOT_FIELDS}
     missing_required = [f for f in sorted(svc.REQUIRED_FIELDS) if not filled.get(f)]
     missing_optional = [f for f in sorted(svc.OPTIONAL_FIELDS) if not filled.get(f)]
     topic_fields = svc.TOPIC_FIELDS.get(ctx.topic, [])
@@ -348,7 +350,12 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             }
             has_unacknowledged_age_mismatch = not ctx.age_grade_acknowledged
     if ctx.pending_confirmation:
-        snap["pending_confirmation"] = dict(ctx.pending_confirmation)
+        snap["pending_confirmation"] = {
+            k: v
+            for k, v in ctx.pending_confirmation.items()
+            if not str(k).startswith("_")
+            and k not in {"child_index", "id", "child_id", "parent_id", "session_id"}
+        }
     if ctx.needs_confirmation:
         snap["needs_confirmation"] = {
             k: dict(v) for k, v in ctx.needs_confirmation.items() if isinstance(v, dict)
@@ -632,6 +639,17 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 if active_strict_pending is not None
                 else ""
             )
+            saved_names_before = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
+            has_student_progress_before = any(
+                ctx.fields.get(f)
+                for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
+            )
+            started_awaiting_child_selection = (
+                ctx.topic in {"welcome", "student_details"}
+                and bool(saved_names_before)
+                and not ctx.skip_child_match
+                and not has_student_progress_before
+            )
             if new_child:
                 msg_cleaned_new = ctx.user_message.strip().rstrip(".!?").strip()
                 if (
@@ -648,9 +666,22 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         },
                         **_state_snapshot(ctx),
                     }
-                ctx.skip_child_match = True
-                if ctx.topic == "welcome":
-                    ctx.topic = "student_details"
+                single_word_new_child_unconfirmed = (
+                    started_awaiting_child_selection
+                    and bool(proposed_fields)
+                    and set(proposed_fields.keys()) == {"student_full_name"}
+                    and is_single_word_name(proposed_fields.get("student_full_name"))
+                    and _confirming_pending_value(
+                        ctx,
+                        "student_full_name",
+                        str(proposed_fields.get("student_full_name") or ""),
+                    ) is None
+                    and not _svc()._is_explicit_new_child_choice(ctx.user_message)
+                )
+                if not single_word_new_child_unconfirmed:
+                    ctx.skip_child_match = True
+                    if ctx.topic == "welcome":
+                        ctx.topic = "student_details"
                 if (
                     isinstance(ctx.pending_confirmation, dict)
                     and ctx.pending_confirmation.get("reason") == "possible_existing_child"
@@ -910,7 +941,10 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             grounded = {**grounded_regular, **grounded_confirming}
             if grounded:
                 if (
-                    ctx.confirm_single_word_name
+                    (
+                        ctx.confirm_single_word_name
+                        or (ctx.strict_field_validation and started_awaiting_child_selection)
+                    )
                     and ctx.topic in {"welcome", "student_details"}
                     and "student_full_name" in accepted
                 ):
@@ -1147,10 +1181,17 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             ):
                 swn_val = str(ctx.needs_confirmation["student_full_name"].get("value") or "")
                 out["saved"] = False
-                out["confirmation_required_note"] = (
-                    f"NOT SAVED YET: student_full_name='{swn_val}' is still unsaved pending single-word name confirmation. "
-                    f"Ask the parent to confirm whether '{swn_val}' is the child's full name or has a surname/middle name before asking for any other field."
-                )
+                if saved_names and not ctx.skip_child_match:
+                    out["confirmation_required_note"] = (
+                        f"NOT SAVED YET: student_full_name='{swn_val}' is still unsaved pending confirmation. "
+                        f"Ask the parent whether '{swn_val}' is a new child's name to add (and if there is a surname or middle name), "
+                        f"one of the saved children ({', '.join(saved_names)}), or a casual/non-name remark before asking for any other field."
+                    )
+                else:
+                    out["confirmation_required_note"] = (
+                        f"NOT SAVED YET: student_full_name='{swn_val}' is still unsaved pending single-word name confirmation. "
+                        f"Ask the parent to confirm whether '{swn_val}' is the child's full name or has a surname/middle name before asking for any other field."
+                    )
             return out
         except Exception:  # noqa: BLE001
             logger.exception("propose_fields failed")

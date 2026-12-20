@@ -1156,9 +1156,8 @@ def test_welcome_hello_then_ahaan_stages_and_confirms_new_child_opening_dob_pick
         "value": "Ahaan",
         "reason": "single_word_name",
     }
-    assert r2_a["skip_child_match"] is True
+    assert r2_a["skip_child_match"] is False
     assert r2_a["awaiting_child_selection"] is False
-    assert r2_a["children"] == []
     assert r2_a["awaiting_field"] == "student_full_name"
 
     _use_fake_agent(
@@ -1173,6 +1172,7 @@ def test_welcome_hello_then_ahaan_stages_and_confirms_new_child_opening_dob_pick
     r3_a = _respond(s_a, "yes, new child")
     assert r3_a["application_data"]["student_full_name"] == "Ahaan"
     assert r3_a["completeness"] == 5
+    assert r3_a["skip_child_match"] is True
     assert r3_a["awaiting_child_selection"] is False
     assert r3_a["children"] == []
     assert r3_a["awaiting_field"] == "date_of_birth"
@@ -1247,4 +1247,177 @@ def test_welcome_hello_then_ahaan_stages_and_confirms_new_child_opening_dob_pick
     assert r3_c["awaiting_child_selection"] is False
     assert r3_c["children"] == []
     assert r3_c["awaiting_field"] == "date_of_birth"
+
+
+def test_opening_turn_casual_bro_uncommitted_no_dob_picker_and_privacy_guardrails(monkeypatch):
+    from app.agent.guardrails import redact_text
+
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    assert STATE_PROMPT_TEMPLATES["pending_confirmation_child_selection"] not in SYSTEM_PROMPT
+    assert STATE_PROMPT_TEMPLATES["privacy_guardrail"] not in SYSTEM_PROMPT
+
+    saved_children = [
+        {"id": "11111111-1111-1111-1111-111111111111", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"},
+        {"id": "22222222-2222-2222-2222-222222222222", "name": "Hema", "dob": "2017-08-19", "gender": "Female"},
+        {"id": "33333333-3333-3333-3333-333333333333", "name": "Arjun", "dob": "2016-01-10", "gender": "Male"},
+    ]
+    s = _Session(
+        topic="student_details",
+        data={
+            "_parent_context": {"name": "Parent Test", "phone": "+919876543210"},
+            "_children": saved_children,
+            "_awaiting_field": "student_full_name",
+        },
+        history=[{"role": "assistant", "content": "Hi! Which child would you like to apply for today?"}],
+    )
+
+    # Opening turn -> "bro" with LLM proposing student_full_name="Bro" and new_child=True TWICE in same turn
+    fake_bro = _FakeModel(
+        script=[
+            _call("propose_fields", {"fields": {"student_full_name": "Bro"}, "new_child": True, "evidence": "bro"}),
+            _call("propose_fields", {"fields": {"student_full_name": "Bro"}, "new_child": True, "evidence": "bro"}),
+            _say("Just to clarify — is 'Bro' a new child's name, one of Aarav Sharma, Hema, or Arjun, or a casual remark?"),
+        ]
+    )
+    _use_fake_agent(monkeypatch, fake_bro)
+    r_bro = _respond(s, "bro")
+    assert r_bro["application_data"] == {}
+    assert r_bro["completeness"] == 0
+    assert r_bro["awaiting_field"] != "date_of_birth"
+    assert r_bro["awaiting_field"] == "student_full_name"
+    assert r_bro["skip_child_match"] is False
+    assert r_bro["pending_confirmation"] == {
+        "field": "student_full_name",
+        "value": "Bro",
+        "reason": "single_word_name",
+    }
+    sys_post = next(str(m.content) for m in fake_bro.seen[1] if isinstance(m, SystemMessage))
+    assert "casual/non-name remark" in sys_post
+    assert STATE_PROMPT_TEMPLATES["privacy_guardrail"] in sys_post
+
+    # Declining "no" clears staged candidate and restores awaiting_child_selection (no resurrection on "yes")
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[_say("No problem! Would you like to select Aarav Sharma, Hema, Arjun, or add a new child?")]),
+    )
+    r_no = _respond(s, "no")
+    assert "_pending_confirmation" not in s.application_data
+    assert "_single_word_name_candidate" not in s.application_data
+    assert r_no["awaiting_child_selection"] is True
+    assert r_no["awaiting_field"] is None
+    assert r_no["completeness"] == 0
+
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[_say("Could you clarify — Aarav Sharma, Hema, Arjun, or a new child?")]),
+    )
+    r_yes = _respond(s, "yes")
+    assert r_yes["application_data"] == {}
+    assert r_yes["completeness"] == 0
+    assert r_yes["awaiting_child_selection"] is True
+    assert r_yes["awaiting_field"] is None
+
+    # Even with AGENT_CONFIRM_SINGLE_WORD_NAME=False, strict mode still guards child selection
+    memory.reset_checkpointer()
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", False)
+    s_strict = _Session(
+        topic="student_details",
+        data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Which child would you like to apply for?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Bro"}, "new_child": True, "evidence": "bro"}),
+                _say("Is 'Bro' a new child's name, a saved child, or a casual remark?"),
+            ]
+        ),
+    )
+    r_strict = _respond(s_strict, "bro")
+    assert r_strict["application_data"] == {}
+    assert r_strict["completeness"] == 0
+    assert r_strict["awaiting_field"] != "date_of_birth"
+    assert r_strict["skip_child_match"] is False
+
+    # Real new child name confirmation still advances to date_of_birth
+    memory.reset_checkpointer()
+    s_real = _Session(
+        topic="student_details",
+        data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+        history=[{"role": "assistant", "content": "Which child would you like to apply for?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Ahaan"}, "evidence": "ahaan"}),
+                _say("Should I add Ahaan as a new child? Is Ahaan their full name?"),
+            ]
+        ),
+    )
+    r_real_1 = _respond(s_real, "ahaan")
+    assert r_real_1["application_data"] == {}
+    assert r_real_1["awaiting_field"] == "student_full_name"
+
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {"student_full_name": "Ahaan"}, "evidence": "yes, new child"}),
+                _say("Great! What is Ahaan's date of birth?"),
+            ]
+        ),
+    )
+    r_real_2 = _respond(s_real, "yes, new child")
+    assert r_real_2["application_data"]["student_full_name"] == "Ahaan"
+    assert r_real_2["completeness"] == 5
+    assert r_real_2["children"] == []
+    assert r_real_2["awaiting_field"] == "date_of_birth"
+
+    # Privacy & grounding checks: _state_snapshot, _session_to_response, and redact_text
+    raw_uuid = "11111111-1111-1111-1111-111111111111"
+    snap = _state_snapshot(
+        AgentContext(
+            topic="student_details",
+            fields={"student_full_name": "Ahaan", "_parent_context": {"id": raw_uuid}, "_children": saved_children},
+            pending_confirmation={
+                "field": "student_full_name",
+                "value": "Hema Vathi",
+                "reason": "possible_existing_child",
+                "child_index": 1,
+                "child_id": raw_uuid,
+                "_internal": "secret",
+            },
+        )
+    )
+    assert "_parent_context" not in snap["fields"]
+    assert "_children" not in snap["fields"]
+    assert "child_index" not in snap["pending_confirmation"]
+    assert "child_id" not in snap["pending_confirmation"]
+    assert "_internal" not in snap["pending_confirmation"]
+
+    s_priv = _Session(
+        topic="student_details",
+        data={
+            "_parent_context": {"id": raw_uuid},
+            "_children": saved_children,
+            "_pending_confirmation": {
+                "field": "student_full_name",
+                "value": "Hema Vathi",
+                "reason": "possible_existing_child",
+                "child_index": 1,
+                "child_id": raw_uuid,
+            },
+        },
+    )
+    resp_priv = chatbot_service.ChatbotService(_DB(s_priv))._session_to_response(s_priv)
+    assert "_parent_context" not in resp_priv["application_data"]
+    assert "_children" not in resp_priv["application_data"]
+    assert "child_index" not in resp_priv["pending_confirmation"]
+    assert "child_id" not in resp_priv["pending_confirmation"]
+    assert raw_uuid not in redact_text(f"Internal record {raw_uuid}")
+    assert "[ID]" in redact_text(f"Internal record {raw_uuid}")
 

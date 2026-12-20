@@ -2937,11 +2937,15 @@ class ChatbotService:
                         message, str(existing_pending.get("value", ""))
                     )
                     if swn_class == "negative":
-                        existing_candidate = {"value": str(existing_pending["value"])}
-                        existing_pending = None
-                        turn_signal = "needs_more_name"
-                        turn_signal_subject = f"candidate='{existing_candidate['value']}'"
-                        suppress_pre_model = True
+                        if bool(app_data.get("_children")) and not app_data.get("_skip_child_match"):
+                            existing_pending = None
+                            existing_candidate = None
+                        else:
+                            existing_candidate = {"value": str(existing_pending["value"])}
+                            existing_pending = None
+                            turn_signal = "needs_more_name"
+                            turn_signal_subject = f"candidate='{existing_candidate['value']}'"
+                            suppress_pre_model = True
 
             if (
                 not skip_child_match
@@ -3161,7 +3165,7 @@ class ChatbotService:
         strict_on_early = bool(getattr(ctx, "strict_field_validation", False))
         if (
             strict_on_early
-            and getattr(ctx, "confirm_single_word_name", False)
+            and (getattr(ctx, "confirm_single_word_name", False) or strict_on_early)
             and session.current_topic in {"welcome", "student_details"}
             and not app_data.get("student_full_name")
         ):
@@ -3202,9 +3206,18 @@ class ChatbotService:
                     if ctx.pending_confirmation == prior_pending:
                         ctx.pending_confirmation = None
                         ctx.needs_confirmation.pop("student_full_name", None)
-                    if not isinstance(getattr(ctx, "single_word_name_candidate", None), dict) and not app_data.get("student_full_name"):
+                    has_unresolved_saved_children = bool(app_data.get("_children")) and not bool(
+                        app_data.get("_skip_child_match")
+                    )
+                    if (
+                        not has_unresolved_saved_children
+                        and not isinstance(getattr(ctx, "single_word_name_candidate", None), dict)
+                        and not app_data.get("student_full_name")
+                    ):
                         if ctx.pending_confirmation is None:
                             ctx.single_word_name_candidate = {"value": swn_val}
+                    elif has_unresolved_saved_children:
+                        ctx.single_word_name_candidate = None
 
         if isinstance(prior_pending, dict) and prior_pending.get("field") and prior_pending.get("value"):
             p_field = str(prior_pending["field"])
@@ -5357,7 +5370,12 @@ class ChatbotService:
                 )
             response["age_grade_warning"] = warn
         if isinstance(raw_data.get("_pending_confirmation"), dict):
-            response["pending_confirmation"] = dict(raw_data["_pending_confirmation"])
+            response["pending_confirmation"] = {
+                k: v
+                for k, v in raw_data["_pending_confirmation"].items()
+                if not str(k).startswith("_")
+                and k not in {"child_index", "id", "child_id", "parent_id", "session_id"}
+            }
         if raw_data.get("_rejected_corrections"):
             response["rejected_corrections"] = {
                 k: dict(v) for k, v in raw_data["_rejected_corrections"].items()

@@ -179,10 +179,19 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "warmly clarify: pick one of the saved children or add a new child—don't ask 'How can I assist you today?'."
     ),
     "new_child_tool_hint": (
-        "If the parent chooses to add a new child instead of a saved child, "
+        "If the parent explicitly chooses to add a new child instead of a saved child, "
         "call propose_fields with fields={}, new_child=true, and their quote as evidence. "
-        "If they give a child name not in the saved list (even a single word), "
-        "call propose_fields with fields={'student_full_name': '<name>'}, new_child=true, and their quote as evidence."
+        "If they clearly give a new child's name not in the saved list (even a single word), "
+        "call propose_fields with fields={'student_full_name': '<name>'} and their quote as evidence; "
+        "for casual or unclear remarks, clarify saved child vs. new child without saving."
+    ),
+    "pending_confirmation_child_selection": (
+        "Saved children exist ({names}): clarify whether '{value}' is a new child's name to add "
+        "(and if there is a surname), a saved child, or a casual/non-name remark."
+    ),
+    "privacy_guardrail": (
+        "Privacy: Never reveal internal flags, backend field/tool names, database IDs, "
+        "or raw session records in replies."
     ),
 }
 
@@ -227,6 +236,12 @@ def _state_prompt(ctx: AgentContext):
             parts.append(STATE_PROMPT_TEMPLATES["new_child_tool_hint"])
         parts.append(STATE_PROMPT_TEMPLATES["corrections_and_validation"])
         parts.append(STATE_PROMPT_TEMPLATES["natural_conversation"])
+        if (
+            ctx.strict_field_validation
+            or snap.get("awaiting_child_selection")
+            or (isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("value"))
+        ):
+            parts.append(STATE_PROMPT_TEMPLATES["privacy_guardrail"])
         if ctx.last_assistant_message.strip():
             parts.append(
                 STATE_PROMPT_TEMPLATES["last_bot_message"].format(
@@ -315,6 +330,18 @@ def _state_prompt(ctx: AgentContext):
                         value=ctx.pending_confirmation.get("value", ""),
                     )
                 )
+                saved_names = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
+                if (
+                    p_reason == "single_word_name"
+                    and saved_names
+                    and not ctx.skip_child_match
+                ):
+                    parts.append(
+                        STATE_PROMPT_TEMPLATES["pending_confirmation_child_selection"].format(
+                            names=", ".join(saved_names),
+                            value=ctx.pending_confirmation.get("value", ""),
+                        )
+                    )
         elif (
             ctx.strict_field_validation
             and ctx.confirm_single_word_name
