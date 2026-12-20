@@ -169,6 +169,11 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "(e.g. date_of_birth, gender, emergency_contact_phone), call propose_fields with fields={}, "
         "edit_field=<field_name>, and their quote as evidence, then ask for the new value."
     ),
+    "welcome_child_selection": (
+        "Awaiting child selection ({count} saved: {names}). "
+        "On a greeting (e.g. 'hi', 'helo'), greet warmly and guide them to pick a saved child "
+        "or add a new child—don't ask 'How can I assist you today?'."
+    ),
 }
 
 
@@ -201,6 +206,14 @@ def _state_prompt(ctx: AgentContext):
                 parts.append(STATE_PROMPT_TEMPLATES["welcome_need_name"])
             else:
                 parts.append(STATE_PROMPT_TEMPLATES["welcome_has_name"])
+        if snap.get("awaiting_child_selection"):
+            saved_list = snap.get("saved_children") or []
+            parts.append(
+                STATE_PROMPT_TEMPLATES["welcome_child_selection"].format(
+                    count=snap.get("saved_children_count", len(saved_list)),
+                    names=", ".join(saved_list),
+                )
+            )
         parts.append(STATE_PROMPT_TEMPLATES["corrections_and_validation"])
         parts.append(STATE_PROMPT_TEMPLATES["natural_conversation"])
         if ctx.last_assistant_message.strip():

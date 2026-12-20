@@ -2914,6 +2914,11 @@ class ChatbotService:
                         message,
                     )
 
+            saved_children_names = [
+                str(c.get("name") or "").strip()
+                for c in (app_data.get("_children") or [])
+                if isinstance(c, dict) and str(c.get("name") or "").strip()
+            ]
             ctx = AgentContext(
                 fields=staged_fields,
                 user_message=message,
@@ -2938,7 +2943,8 @@ class ChatbotService:
                 single_word_name_candidate=existing_candidate,
                 possible_existing_child=possible_existing_child,
                 turn_signal_subject=turn_signal_subject,
-                skip_child_match=skip_child_match,
+                skip_child_match=bool(app_data.get("_skip_child_match")) or skip_child_match,
+                saved_children=saved_children_names,
             )
             result = await run_agent_turn(
                 ctx,

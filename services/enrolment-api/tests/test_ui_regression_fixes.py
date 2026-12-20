@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
@@ -589,3 +589,220 @@ def test_flag_off_parity_for_single_word_name_and_state_snapshot(monkeypatch):
     assert out_off["ok"] is True
     assert out_off["accepted"] == {"student_full_name": "Resh"}
     assert ctx_off.pending_confirmation is None
+
+
+def test_decline_previous_marks_then_sam_saves_emergency_contact_on_first_try(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    s = _Session(
+        topic="academic_history",
+        data={
+            "student_full_name": "Kriti Sanon",
+            "date_of_birth": "2006-11-08",
+            "gender": "Female",
+            "nationality": "Russian",
+            "grade_applying_for": "Grade 7",
+            "previous_school_name": "St. Anna",
+            "previous_board": "ICSE",
+            "_awaiting_field": "previous_marks",
+        },
+        history=[{"role": "assistant", "content": "What were the previous marks or percentage?"}],
+    )
+
+    # Turn 1: "-19" rejected as negative_marks, populating the LangGraph checkpointer.
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"previous_marks": "-19"}, "evidence": "-19"}),
+            _say("Marks cannot be negative. Please share valid marks or say no."),
+        ]),
+    )
+    r1 = _respond(s, "-19")
+    assert "previous_marks" not in r1["application_data"]
+    assert s.application_data["_awaiting_field"] == "previous_marks"
+
+    # Turn 2: "no" handled out-of-band by pre-agent is_skip -> declines previous_marks & advances.
+    r2 = _respond(s, "no")
+    assert r2["application_data"]["previous_marks"] == "None"
+    assert r2["current_topic"] == "additional_info"
+    assert r2["awaiting_field"] == "emergency_contact_name"
+
+    # Direct check: decline_optional refuses re-declining an already-set optional field in strict mode.
+    ctx_dup = AgentContext(
+        fields=dict(r2["application_data"]),
+        user_message="no",
+        topic="additional_info",
+        awaiting_field="emergency_contact_name",
+        strict_field_validation=True,
+    )
+    decline_tool = next(t for t in build_agent_tools(ctx_dup) if t.name == "decline_optional")
+    dup_out = decline_tool.invoke({"field": "previous_marks"})
+    assert dup_out["ok"] is False
+    assert dup_out["error"]["code"] == "already_set"
+
+    # Turn 3: "sam" -> checkpointer MUST receive synced "no" + emergency_contact_name prompt before "sam".
+    fake_t3 = _FakeModel(script=[
+        _call("propose_fields", {"fields": {"emergency_contact_name": "Sam"}, "evidence": "sam"}),
+        _say("Thanks! What is the emergency contact phone number?"),
+    ])
+    _use_fake_agent(monkeypatch, fake_t3)
+    r3 = _respond(s, "sam")
+
+    seen_t3 = fake_t3.seen[0]
+    sys_t3 = next(str(m.content) for m in seen_t3 if isinstance(m, SystemMessage))
+    assert "CURRENT TOPIC: additional_info" in sys_t3
+    assert "AWAITING FIELD: emergency_contact_name" in sys_t3
+
+    conv_pairs = [
+        ("user" if isinstance(m, HumanMessage) else "assistant", str(m.content))
+        for m in seen_t3
+        if isinstance(m, HumanMessage) or (isinstance(m, AIMessage) and not m.tool_calls and str(m.content).strip())
+    ]
+    assert ("user", "no") in conv_pairs
+    no_idx = conv_pairs.index(("user", "no"))
+    assert no_idx + 1 < len(conv_pairs)
+    assert conv_pairs[no_idx + 1][0] == "assistant"
+    assert "emergency contact" in conv_pairs[no_idx + 1][1].lower()
+    assert conv_pairs[-1] == ("user", "sam")
+
+    assert r3["application_data"]["emergency_contact_name"] == "Sam"
+    assert r3["application_data"]["previous_marks"] == "None"
+    assert r3["awaiting_field"] == "emergency_contact_phone"
+
+
+def test_russian_nationality_irish_phone_region_mismatch_confirms_cleanly(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", True)
+
+    base_data = {
+        "student_full_name": "Kriti Sanon",
+        "date_of_birth": "2006-11-08",
+        "gender": "Female",
+        "nationality": "Russian",
+        "grade_applying_for": "Grade 7",
+        "previous_school_name": "St. Anna",
+        "previous_board": "ICSE",
+        "previous_marks": "None",
+        "emergency_contact_name": "Sam",
+        "_awaiting_field": "emergency_contact_phone",
+    }
+
+    # Variant A: confirmation turn calls propose_fields
+    s_a = _Session(
+        topic="additional_info",
+        data=dict(base_data),
+        history=[{"role": "assistant", "content": "What is the emergency contact phone number?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"emergency_contact_phone": "+353878798299"}, "evidence": "+353878798299"}),
+            _say("That looks like an Ireland (+353) number while nationality is Russian (+7). Please confirm."),
+            _call("propose_fields", {"fields": {"emergency_contact_phone": "+353878798299"}, "evidence": "Yes, keep +353878798299"}),
+            _say("Saved! Does your child have any medical conditions?"),
+        ]),
+    )
+    r1_a = _respond(s_a, "+353878798299")
+    assert "emergency_contact_phone" not in r1_a["application_data"]
+    assert r1_a["pending_confirmation"] == {
+        "e164": "+353878798299",
+        "field": "emergency_contact_phone",
+        "value": "+353878798299",
+        "reason": "phone_region_mismatch",
+        "nationality": "Russian",
+        "phone_region": "IE",
+        "nationality_region": "RU",
+        "phone_country_code": "+353",
+        "nationality_country_code": "+7",
+    }
+    r2_a = _respond(s_a, "Yes, keep +353878798299")
+    assert r2_a["application_data"]["emergency_contact_phone"] == "+353878798299"
+    assert "pending_confirmation" not in r2_a
+    assert "_pending_confirmation" not in s_a.application_data
+    assert r2_a["awaiting_field"] == "medical_conditions"
+
+    # Variant B: confirmation turn makes zero tool calls (commit gate confirms cleanly)
+    memory.reset_checkpointer()
+    s_b = _Session(
+        topic="additional_info",
+        data=dict(base_data),
+        history=[{"role": "assistant", "content": "What is the emergency contact phone number?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[
+            _call("propose_fields", {"fields": {"emergency_contact_phone": "+353878798299"}, "evidence": "+353878798299"}),
+            _say("Please confirm +353878798299."),
+            _say("Saved! Does your child have any medical conditions?"),
+        ]),
+    )
+    r1_b = _respond(s_b, "+353878798299")
+    assert r1_b["pending_confirmation"]["reason"] == "phone_region_mismatch"
+    r2_b = _respond(s_b, "Yes, keep +353878798299")
+    assert r2_b["application_data"]["emergency_contact_phone"] == "+353878798299"
+    assert "pending_confirmation" not in r2_b
+    assert "_pending_confirmation" not in s_b.application_data
+    assert r2_b["awaiting_field"] == "medical_conditions"
+
+
+def test_welcome_greeting_includes_child_selection_context_and_hint(monkeypatch):
+    tpl = STATE_PROMPT_TEMPLATES["welcome_child_selection"]
+    assert len(tpl.split()) < 40, f"Template too long: {len(tpl.split())} words"
+    assert "welcome_child_selection" not in SYSTEM_PROMPT
+    assert "Awaiting child selection" not in SYSTEM_PROMPT
+
+    saved = ["Aarav Sharma", "Meera Sharma"]
+
+    # _state_snapshot exposes awaiting_child_selection on welcome/student_details with saved children only
+    snap_welcome = _state_snapshot(AgentContext(topic="welcome", saved_children=saved))
+    assert snap_welcome["awaiting_child_selection"] is True
+    assert snap_welcome["saved_children_count"] == 2
+    assert snap_welcome["saved_children"] == saved
+
+    snap_sd = _state_snapshot(AgentContext(topic="student_details", saved_children=saved))
+    assert snap_sd["awaiting_child_selection"] is True
+
+    for inactive_ctx in (
+        AgentContext(topic="welcome", saved_children=[]),
+        AgentContext(topic="welcome", saved_children=saved, skip_child_match=True),
+        AgentContext(topic="welcome", saved_children=saved, fields={"student_full_name": "Aarav Sharma"}),
+        AgentContext(topic="academic_history", saved_children=saved),
+    ):
+        assert "awaiting_child_selection" not in _state_snapshot(inactive_ctx)
+
+    # run_agent_turn includes the hint on greeting turns ("hi", "helo")
+    for greeting in ("hi", "helo"):
+        fake = _FakeModel(script=[_say("Hi! Would you like to pick Aarav Sharma, Meera Sharma, or add a new child?")])
+        asyncio.run(
+            run_agent_turn(
+                AgentContext(topic="welcome", user_message=greeting, saved_children=saved),
+                uuid4(),
+                [],
+                model=fake,
+            )
+        )
+        sys_msg = next(str(m.content) for m in fake.seen[0] if isinstance(m, SystemMessage))
+        assert "Awaiting child selection (2 saved: Aarav Sharma, Meera Sharma)." in sys_msg
+        assert "How can I assist you today?" in sys_msg
+
+    # End-to-end _respond in AGENT_MODE=on passes _children names and preserves reply verbatim
+    memory.reset_checkpointer()
+    reply = "Hey there! Which child should we apply for — Aarav Sharma, Meera Sharma, or a new child?"
+    fake_e2e = _FakeModel(script=[_say(reply)])
+    _use_fake_agent(monkeypatch, fake_e2e)
+    s = _Session(
+        topic="welcome",
+        data={
+            "_children": [
+                {"id": "c1", "name": "Aarav Sharma"},
+                {"id": "c2", "name": "Meera Sharma"},
+            ]
+        },
+        history=[{"role": "assistant", "content": "Hi! Which child would you like to apply for?"}],
+    )
+    resp = _respond(s, "helo")
+    sys_e2e = next(str(m.content) for m in fake_e2e.seen[0] if isinstance(m, SystemMessage))
+    assert "Awaiting child selection (2 saved: Aarav Sharma, Meera Sharma)." in sys_e2e
+    assert resp["application_data"] == {}
+    assert resp["message"] == reply

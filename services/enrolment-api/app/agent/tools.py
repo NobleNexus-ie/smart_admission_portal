@@ -91,6 +91,7 @@ class AgentContext:
     possible_existing_child: dict[str, Any] | None = None
     turn_signal_subject: str = ""
     skip_child_match: bool = False
+    saved_children: list[str] = field(default_factory=list)
 
 
 def _enrich_typo_candidates(field_name: str, cands: list[str]) -> list[str]:
@@ -341,6 +342,20 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         }
     if ctx.edit_field:
         snap["edit_field"] = ctx.edit_field
+    has_student_progress = any(
+        filled.get(f)
+        for f in ("student_full_name", "date_of_birth", "gender", "grade_applying_for")
+    )
+    saved_names = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
+    if (
+        ctx.topic in {"welcome", "student_details"}
+        and saved_names
+        and not ctx.skip_child_match
+        and not has_student_progress
+    ):
+        snap["awaiting_child_selection"] = True
+        snap["saved_children_count"] = len(saved_names)
+        snap["saved_children"] = saved_names
     if ctx.strict_field_validation:
         future_topic_missing_required = [
             f
