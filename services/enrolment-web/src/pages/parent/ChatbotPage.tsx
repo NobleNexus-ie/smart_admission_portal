@@ -20,6 +20,11 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { DocumentUpload } from '@/components/forms/DocumentUpload';
+import {
+  PhoneInputBar,
+  type PhoneConfirmState,
+} from '@/components/chatbot/PhoneInputBar';
+import { resolveCountryFromNationality } from '@/lib/phoneCountries';
 import { getErrorMessage } from '@/lib/utils';
 import { SCHOOL_BOARDS } from '@/lib/types';
 import { applicationsApi } from '@/api/applications';
@@ -110,6 +115,7 @@ export function ChatbotPage() {
   const [sessionStatus, setSessionStatus] = useState<string>('active');
   const [children, setChildren] = useState<ChildOption[]>([]);
   const [missingMandatory, setMissingMandatory] = useState<string[]>([]);
+  const [awaitingField, setAwaitingField] = useState<string | null>(null);
   const [selectedSchoolIds, setSelectedSchoolIds] = useState<Set<string>>(new Set());
   const [alreadySubmittedSchoolIds, setAlreadySubmittedSchoolIds] = useState<Set<string>>(new Set());
   const [input, setInput] = useState('');
@@ -118,8 +124,15 @@ export function ChatbotPage() {
   const [error, setError] = useState<string | null>(null);
   const [showChildPicker, setShowChildPicker] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [phoneCountryIso, setPhoneCountryIso] = useState('IN');
+  const [phoneCountryTouched, setPhoneCountryTouched] = useState(false);
+  const [phoneDigits, setPhoneDigits] = useState('');
+  const [phoneConfirm, setPhoneConfirm] = useState<PhoneConfirmState | null>(null);
+  const [isPhoneEditing, setIsPhoneEditing] = useState(false);
+  const [phoneErrorHint, setPhoneErrorHint] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const phoneInputRef = useRef<HTMLInputElement>(null);
 
   // School selection state
   const [schools, setSchools] = useState<SchoolResult[]>([]);
@@ -160,12 +173,30 @@ export function ChatbotPage() {
   const isDocuments = currentTopic === 'documents';
   const isSubmitted = sessionStatus === 'submitted';
   const hideTextInput = isReview || isDocuments || isSubmitted;
+  const awaitingPhone =
+    !hideTextInput &&
+    !isEditing &&
+    !showChildPicker &&
+    (awaitingField === 'emergency_contact_phone' ||
+      (currentTopic === 'additional_info' &&
+        Boolean(appData.emergency_contact_name) &&
+        !appData.emergency_contact_phone));
+  const showPhoneWidget =
+    !hideTextInput &&
+    !isSubmitted &&
+    (awaitingPhone || phoneConfirm !== null || isPhoneEditing);
 
   useEffect(() => {
-    if (!isSending && !hideTextInput) {
+    if (awaitingPhone && !phoneCountryTouched && !isPhoneEditing) {
+      setPhoneCountryIso(resolveCountryFromNationality(appData.nationality).iso);
+    }
+  }, [awaitingPhone, phoneCountryTouched, isPhoneEditing, appData.nationality]);
+
+  useEffect(() => {
+    if (!isSending && !hideTextInput && !isPhoneEditing && !awaitingPhone) {
       setTimeout(() => inputRef.current?.focus(), 50);
     }
-  }, [isSending, hideTextInput, messages]);
+  }, [isSending, hideTextInput, isPhoneEditing, awaitingPhone, messages]);
 
   async function loadSessions() {
     setSessionsLoading(true);
@@ -194,11 +225,18 @@ export function ChatbotPage() {
     setSessionStatus('active');
     setChildren([]);
     setMissingMandatory([]);
+    setAwaitingField(null);
     setSelectedSchoolIds(new Set());
     setAlreadySubmittedSchoolIds(new Set());
     setInput('');
     setShowChildPicker(false);
     setIsEditing(false);
+    setPhoneCountryIso('IN');
+    setPhoneCountryTouched(false);
+    setPhoneDigits('');
+    setPhoneConfirm(null);
+    setIsPhoneEditing(false);
+    setPhoneErrorHint(null);
     setError(null);
     setSchools([]);
     setSchoolSearch('');
@@ -273,6 +311,7 @@ export function ChatbotPage() {
       setShowChildPicker(false);
     }
     setMissingMandatory(res.missing_mandatory || []);
+    setAwaitingField(res.awaiting_field ?? null);
     setSelectedSchoolIds(new Set(res.selected_school_ids || []));
     setAlreadySubmittedSchoolIds(new Set(res.already_submitted_school_ids || []));
     if (res.school_filters !== undefined || res.schools !== undefined) {
@@ -339,6 +378,12 @@ export function ChatbotPage() {
     if (!sessionId) return;
     setShowChildPicker(false);
     setIsEditing(false);
+    setPhoneCountryIso('IN');
+    setPhoneCountryTouched(false);
+    setPhoneDigits('');
+    setPhoneConfirm(null);
+    setIsPhoneEditing(false);
+    setPhoneErrorHint(null);
     setDocError(null);
     setSelectedSchoolIds(new Set());
     setAlreadySubmittedSchoolIds(new Set());
@@ -372,12 +417,120 @@ export function ChatbotPage() {
       const res = await chatbotApi.respond(sessionId, text);
       applyResponse(res);
       if (isEditing) setIsEditing(false);
+      if (res.application_data.emergency_contact_phone) {
+        setPhoneConfirm(null);
+        setIsPhoneEditing(false);
+        setPhoneErrorHint(null);
+      }
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
       setIsSending(false);
       inputRef.current?.focus();
     }
+  }
+
+  async function handlePhoneSend(e164: string, display: string) {
+    if (!sessionId || isSending) return;
+    const alreadySaved = Boolean(appData.emergency_contact_phone);
+    const payload = alreadySaved ? `Update emergency phone to ${e164}` : e164;
+
+    setMessages((prev) => [...prev, { role: 'user', content: payload }]);
+    setIsSending(true);
+    setError(null);
+    setPhoneErrorHint(null);
+
+    try {
+      const res = await chatbotApi.respond(sessionId, payload);
+      applyResponse(res);
+      const savedMatch = res.application_data.emergency_contact_phone === e164;
+      const defaultIso = resolveCountryFromNationality(
+        res.application_data.nationality || appData.nationality,
+      ).iso;
+      const regionDiffers = phoneCountryIso !== defaultIso;
+      const hasRejectionNote = Boolean(
+        res.rejected_corrections?.emergency_contact_phone,
+      );
+      const looksLikeConfirmPrompt =
+        regionDiffers &&
+        !hasRejectionNote &&
+        !res.application_data.emergency_contact_phone &&
+        /confirm|right|keep|correct|sure|differ|mismatch|us|uk|\+/i.test(
+          res.message,
+        );
+
+      if (savedMatch) {
+        setIsPhoneEditing(false);
+        setPhoneConfirm({
+          e164,
+          display,
+          countryIso: phoneCountryIso,
+          digits: phoneDigits,
+          needsBackendConfirm: false,
+        });
+      } else if (looksLikeConfirmPrompt) {
+        setIsPhoneEditing(false);
+        setPhoneConfirm({
+          e164,
+          display,
+          countryIso: phoneCountryIso,
+          digits: phoneDigits,
+          needsBackendConfirm: true,
+        });
+      } else {
+        setPhoneConfirm(null);
+        setPhoneErrorHint(
+          'Could not verify this number. Please check and edit it, or reply in chat.',
+        );
+      }
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  async function handlePhoneConfirm() {
+    if (!phoneConfirm || !sessionId || isSending) return;
+    if (!phoneConfirm.needsBackendConfirm) {
+      setPhoneConfirm(null);
+      setIsPhoneEditing(false);
+      setPhoneDigits('');
+      setPhoneCountryTouched(false);
+      setPhoneErrorHint(null);
+      return;
+    }
+
+    const confirmMsg = `Yes, keep ${phoneConfirm.e164}`;
+    setMessages((prev) => [...prev, { role: 'user', content: confirmMsg }]);
+    setIsSending(true);
+    setError(null);
+    setPhoneErrorHint(null);
+
+    try {
+      const res = await chatbotApi.respond(sessionId, confirmMsg);
+      applyResponse(res);
+      setPhoneConfirm(null);
+      setIsPhoneEditing(false);
+      setPhoneDigits('');
+      setPhoneCountryTouched(false);
+      setPhoneErrorHint(null);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  function handlePhoneEdit() {
+    if (!phoneConfirm) return;
+    setPhoneCountryIso(phoneConfirm.countryIso);
+    setPhoneCountryTouched(true);
+    setPhoneDigits(phoneConfirm.digits);
+    setPhoneConfirm(null);
+    setIsPhoneEditing(true);
+    setPhoneErrorHint(null);
+    setTimeout(() => phoneInputRef.current?.focus(), 0);
   }
 
   async function handleSwitchToForm() {
@@ -1342,6 +1495,36 @@ export function ChatbotPage() {
 
       {!hideTextInput && (
         <div className="border-t border-slate-200/60 bg-white/80 px-4 py-3 backdrop-blur-lg">
+          {showPhoneWidget && (
+            <PhoneInputBar
+              countryIso={phoneCountryIso}
+              digits={phoneDigits}
+              onChangeCountry={(iso) => {
+                setPhoneCountryIso(iso);
+                setPhoneCountryTouched(true);
+                setPhoneErrorHint(null);
+              }}
+              onChangeDigits={(next) => {
+                setPhoneDigits(next);
+                setPhoneErrorHint(null);
+              }}
+              onSend={handlePhoneSend}
+              confirmState={phoneConfirm}
+              onConfirm={handlePhoneConfirm}
+              onEdit={handlePhoneEdit}
+              onCancelEdit={
+                isPhoneEditing
+                  ? () => {
+                      setIsPhoneEditing(false);
+                      setPhoneErrorHint(null);
+                    }
+                  : undefined
+              }
+              disabled={isSending || !sessionId}
+              errorHint={phoneErrorHint}
+              inputRef={phoneInputRef}
+            />
+          )}
           <form
             onSubmit={sendMessage}
             className="mx-auto flex max-w-3xl items-center gap-2"

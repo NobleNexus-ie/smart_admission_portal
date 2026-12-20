@@ -112,9 +112,10 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "TURN SIGNAL: greeting_only — acknowledge warmly, do not extract any field, and re-ask {next_field} in different words."
     ),
     "pending_confirmation": (
-        "PENDING CONFIRMATION ({reason}): {field}='{value}' is not saved yet. If the parent confirms it is the full name, "
-        "call propose_fields with {field}='{value}' and their confirmation words as evidence; if they provide a fuller name, "
-        "call propose_fields with the fuller name; otherwise ask kindly whether '{value}' is the full name or has a surname/middle name."
+        "PENDING CONFIRMATION ({reason}): {field}='{value}' is unsaved. If confirmed as the child's full name, "
+        "call propose_fields with {field}='{value}' and their confirmation words as evidence; if they share a fuller name, "
+        "propose that; otherwise gently confirm whether '{value}' is the child's full name (not the parent/guardian's) "
+        "and ask for a surname or middle name if there is one."
     ),
     "single_word_name_hint": (
         "Single-word name: Always call propose_fields even for a one-word child name so code stages confirmation before you reply."
@@ -135,6 +136,23 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
     ),
     "pending_confirmation_phone_country": (
         "PENDING CONFIRMATION (phone_country_differs_from_nationality): {field}='{value}' differs from '{nationality}'; mention once, confirm."
+    ),
+    "pending_confirmation_phone_region": (
+        "PENDING CONFIRMATION (phone_region_mismatch): {field}='{value}' ({phone_region}) "
+        "differs from '{nationality}' ({nationality_region}); ask once to confirm."
+    ),
+    "pre_model_finding": (
+        "This turn the backend found: {field} {status}{reason_part}{details_part}. "
+        "Call propose_fields if not yet called; explain any rejection/confirmation first, then continue with the pending question."
+    ),
+    "typo_candidate_hint": (
+        "When confirming possible_typo, name the candidate in natural form (e.g. candidates_display) before asking."
+    ),
+    "turn_signal_clarify": (
+        "TURN SIGNAL ({signal}): {subject}. "
+        "For needs_more_name, ask kindly for the surname or middle name. "
+        "For possible_existing_child, ask whether this is the same saved child or a new child; "
+        "do not save or pre-fill yet."
     ),
 }
 
@@ -182,14 +200,48 @@ def _state_prompt(ctx: AgentContext):
                     next_field=next_field or "the next missing detail"
                 )
             )
-        if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("value"):
+        elif ctx.strict_field_validation and ctx.turn_signal in {"needs_more_name", "possible_existing_child"}:
+            parts.append(
+                STATE_PROMPT_TEMPLATES["turn_signal_clarify"].format(
+                    signal=ctx.turn_signal,
+                    subject=ctx.turn_signal_subject,
+                )
+            )
+        pre_finding = (
+            ctx.pre_model_finding
+            if ((ctx.strict_field_validation or ctx.intl_phone_validation) and isinstance(ctx.pre_model_finding, dict))
+            else None
+        )
+        pre_finding_supersedes_pending = (
+            pre_finding is not None
+            and isinstance(ctx.pending_confirmation, dict)
+            and pre_finding.get("field") == ctx.pending_confirmation.get("field")
+        )
+        if (
+            isinstance(ctx.pending_confirmation, dict)
+            and ctx.pending_confirmation.get("value")
+            and ctx.pending_confirmation.get("reason") != "possible_existing_child"
+            and not pre_finding_supersedes_pending
+        ):
             p_reason = ctx.pending_confirmation.get("reason", "single_word_name")
             if p_reason == "possible_typo":
+                p_field = ctx.pending_confirmation.get("field", "nationality")
+                raw_cands = list(ctx.pending_confirmation.get("candidates") or [])
+                if p_field == "date_of_birth" and ctx.strict_field_validation:
+                    display_cands = []
+                    for c in raw_cands:
+                        try:
+                            display_cands.append(f"{c} ({format_spelled_date(str(c))})")
+                        except ValueError:
+                            display_cands.append(str(c))
+                    rendered_cands: Any = display_cands
+                else:
+                    rendered_cands = raw_cands
                 parts.append(
                     STATE_PROMPT_TEMPLATES["pending_confirmation_typo"].format(
-                        field=ctx.pending_confirmation.get("field", "nationality"),
+                        field=p_field,
                         raw_value=ctx.pending_confirmation.get("raw_value", ""),
-                        candidates=ctx.pending_confirmation.get("candidates", []),
+                        candidates=rendered_cands,
                     )
                 )
             elif p_reason == "phone_country_differs_from_nationality":
@@ -200,6 +252,16 @@ def _state_prompt(ctx: AgentContext):
                         nationality=ctx.pending_confirmation.get("nationality", ""),
                     )
                 )
+            elif p_reason == "phone_region_mismatch":
+                parts.append(
+                    STATE_PROMPT_TEMPLATES["pending_confirmation_phone_region"].format(
+                        field=ctx.pending_confirmation.get("field", "emergency_contact_phone"),
+                        value=ctx.pending_confirmation.get("value", ""),
+                        phone_region=ctx.pending_confirmation.get("phone_region", ""),
+                        nationality=ctx.pending_confirmation.get("nationality", ""),
+                        nationality_region=ctx.pending_confirmation.get("nationality_region", ""),
+                    )
+                )
             else:
                 parts.append(
                     STATE_PROMPT_TEMPLATES["pending_confirmation"].format(
@@ -208,9 +270,72 @@ def _state_prompt(ctx: AgentContext):
                         value=ctx.pending_confirmation.get("value", ""),
                     )
                 )
+        elif (
+            ctx.strict_field_validation
+            and ctx.confirm_single_word_name
+            and ctx.pending_confirmation is None
+            and isinstance(ctx.single_word_name_candidate, dict)
+            and ctx.single_word_name_candidate.get("value")
+            and classify_single_word_name_reply(
+                ctx.user_message, str(ctx.single_word_name_candidate["value"])
+            ) == "affirmative"
+        ):
+            parts.append(
+                STATE_PROMPT_TEMPLATES["pending_confirmation"].format(
+                    reason="single_word_name",
+                    field="student_full_name",
+                    value=ctx.single_word_name_candidate["value"],
+                )
+            )
+        if pre_finding is not None:
+            pf_reason = pre_finding.get("reason")
+            pf_details = pre_finding.get("details") if isinstance(pre_finding.get("details"), dict) else {}
+            reason_part = f" ({pf_reason})" if pf_reason else ""
+            if pf_details.get("candidates"):
+                cands = pf_details["candidates"]
+                disp = pf_details.get("candidates_display")
+                details_part = (
+                    f" [candidates={cands}, display={disp}]" if disp else f" [candidates={cands}]"
+                )
+            elif pf_details.get("phone_region"):
+                details_part = (
+                    f" [phone_region={pf_details.get('phone_region')}, "
+                    f"nationality_region={pf_details.get('nationality_region')}]"
+                )
+            elif pf_details.get("phone_country_code"):
+                details_part = (
+                    f" [phone={pf_details.get('phone_country_code')}, "
+                    f"nationality={pf_details.get('nationality_country_code')}]"
+                )
+            elif pf_details.get("possible_reason"):
+                details_part = f" [possible_reason={pf_details.get('possible_reason')}]"
+            else:
+                details_part = ""
+            parts.append(
+                STATE_PROMPT_TEMPLATES["pre_model_finding"].format(
+                    field=pre_finding.get("field", ""),
+                    status=pre_finding.get("status", ""),
+                    reason_part=reason_part,
+                    details_part=details_part,
+                )
+            )
         if ctx.strict_field_validation:
             parts.append(STATE_PROMPT_TEMPLATES["strict_validation_hint"])
             parts.append(STATE_PROMPT_TEMPLATES["strict_reply_rules"])
+            has_typo_context = (
+                (
+                    isinstance(ctx.pending_confirmation, dict)
+                    and ctx.pending_confirmation.get("reason") == "possible_typo"
+                    and not pre_finding_supersedes_pending
+                )
+                or any(
+                    isinstance(v, dict) and v.get("reason") == "possible_typo"
+                    for v in ctx.needs_confirmation.values()
+                )
+                or (pre_finding is not None and pre_finding.get("reason") == "possible_typo")
+            )
+            if has_typo_context:
+                parts.append(STATE_PROMPT_TEMPLATES["typo_candidate_hint"])
         if (
             ctx.confirm_single_word_name
             and snap["topic"] in {"welcome", "student_details"}
@@ -436,6 +561,8 @@ async def run_agent_turn(
         copy.deepcopy(ctx.pending_confirmation),
         ctx.fields_updated_this_turn,
         ctx.propose_fields_called,
+        copy.deepcopy(ctx.single_word_name_candidate),
+        ctx.skip_child_match,
     )
     setattr(ctx, "_turn_snapshot", snapshot)
     setattr(ctx, "_limit_hit", False)
@@ -476,6 +603,8 @@ async def run_agent_turn(
         ctx.pending_confirmation = copy.deepcopy(snapshot[4])
         ctx.fields_updated_this_turn = bool(snapshot[5])
         ctx.propose_fields_called = bool(snapshot[6])
+        ctx.single_word_name_candidate = copy.deepcopy(snapshot[7])
+        ctx.skip_child_match = bool(snapshot[8])
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()

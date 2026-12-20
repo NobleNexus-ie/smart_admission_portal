@@ -13,11 +13,17 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import phonenumbers
-from phonenumbers import NumberParseException
+from phonenumbers import (
+    Leniency,
+    NumberParseException,
+    PhoneNumberFormat,
+    PhoneNumberMatcher,
+    ValidationResult,
+)
 from phonenumbers.phonemetadata import PhoneMetadata
 
 from app.config import get_settings
@@ -75,6 +81,12 @@ _GRADE_ROMAN_TO_NUM = {
 }
 _AGE_GRADE_RE = re.compile(r"(?i)\b(?:age(?:d)?|years?|yrs?|old)\b")
 DECLINE_MARKERS = frozenset({"none", "skip"})
+_BARE_NUMERIC_RE = re.compile(
+    r"(?i)^(?:"
+    r"[+-]?\s*\d+(?:\.\d+)?\s*(?:%|percent\b|per\s+cent\b)?"
+    r"|(?:minus|negative)\s+\d+(?:\.\d+)?\s*(?:%|percent\b|per\s+cent\b)?"
+    r")$"
+)
 
 
 def is_decline_marker(value: object) -> bool:
@@ -83,6 +95,14 @@ def is_decline_marker(value: object) -> bool:
         return False
     cleaned = str(value).strip().rstrip(".!?").strip().casefold()
     return cleaned in DECLINE_MARKERS
+
+
+def is_bare_numeric_value(value: object) -> bool:
+    """Return True when value is solely a signed/unsigned number (optionally with %/percent)."""
+    if value is None:
+        return False
+    cleaned = str(value).strip().rstrip(".!?").strip()
+    return bool(cleaned and _BARE_NUMERIC_RE.fullmatch(cleaned))
 
 
 def normalize_grade_value(value: object) -> str | None:
@@ -333,8 +353,267 @@ def is_greeting_or_chitchat_only(raw_input: object) -> bool:
     return cleaned in _GREETING_ONLY_PHRASES
 
 
+_CONFIRM_FILLER_WORDS = frozenset({
+    "yes", "yess", "yea", "yeah", "yah", "yep", "yepp", "yup", "yupp", "ya", "ys",
+    "correct", "right", "sure", "ok", "okay",
+    "that", "thats", "that's", "it", "its", "it's", "this", "is", "the", "a",
+    "my", "his", "her", "their", "our", "he", "she", "they",
+    "child", "childs", "child's", "kid", "kids", "kid's",
+    "son", "sons", "son's", "daughter", "daughters", "daughter's",
+    "full", "name", "fullname", "only", "just", "all", "single", "first",
+    "no", "surname", "last", "middle", "family", "other", "please",
+    "has", "have", "does", "doesn't", "doesnt", "don't", "dont", "not",
+    "ama", "aama", "aamam", "thaan", "haan", "ha", "ji", "sahi", "bas", "sirf",
+})
+_CONFIRM_AFFIRMATIVE_STARTERS = frozenset({
+    "yes", "yeah", "yep", "yup", "yess", "yea", "yah", "ys", "ya",
+    "correct", "right", "ama", "aama", "aamam", "haan", "ha", "ji", "sahi", "bas", "sirf",
+})
+_CONFIRM_NEGATIVE_WORDS = frozenset({"no", "nope", "nah", "nahi", "nahin", "illa", "illai"})
+_CONFIRM_TYPO_TARGETS = ("yeah", "correct", "right", "fullname", "single")
+_CONFIRM_EXACT_NEGATIVE_PHRASES = frozenset({
+    "no", "nope", "nah", "not really", "not full", "not the full name",
+    "no it is not", "no it's not", "no its not",
+    "that is not the full name", "it is not the full name",
+    "nahi", "nahin", "illa", "illai",
+})
+_CONFIRM_NO_SURNAME_RE = re.compile(
+    r"(?i)\b(?:no|doesn't\s+have|doesnt\s+have|does\s+not\s+have|don't\s+have|dont\s+have|has\s+no)\s+(?:a\s+)?(?:surname|last\s+name|middle\s+name|family\s+name|other\s+name)\b"
+)
+_CONFIRM_MORE_NAME_RE = re.compile(
+    r"(?i)\b(?:there(?:'?s|\s+is)\s+more|it\s+has\s+more|more\s+to\s+it)\b"
+    r"|\b(?:he|she|they|child|it|there)\s+(?:has|have|is)\s+(?:a\s+)?(?:surname|last\s+name|middle\s+name|family\s+name)\b"
+    r"|\b(?:has|have)\s+(?:a\s+)?(?:surname|last\s+name|middle\s+name|family\s+name)\b"
+)
+_CHILD_MATCH_NEW_PHRASES = frozenset({
+    "no", "nope", "nah", "illa", "illai", "nahi", "nahin",
+    "new", "new child", "new one", "different", "different child",
+    "another child", "separate child", "not the same", "not same",
+    "start fresh", "fresh", "create new",
+})
+_CHILD_MATCH_SAME_PHRASES = frozenset({
+    "yes", "yeah", "yep", "yup", "correct", "right", "ama", "aama", "haan", "haan ji",
+    "same", "same child", "same one", "existing", "existing child", "already saved",
+    "that's her", "thats her", "that's him", "thats him",
+    "use her details", "use his details", "load", "prefill", "pre-fill",
+})
+_CHILD_MATCH_NEW_RE = re.compile(
+    r"(?i)\b(?:new\s+child|new\s+one|different\s+child|another\s+child|separate\s+child|not\s+(?:the\s+)?same|start\s+fresh|create\s+new)\b"
+)
+_CHILD_MATCH_SKIP_ONLY_WORDS = frozenset({
+    "yes", "yeah", "yep", "yup", "no", "nope", "nah", "ok", "okay", "sure",
+    "correct", "right", "skip", "none", "ama", "aama", "haan", "ha", "ji",
+    "illa", "illai", "nahi", "nahin",
+})
+_CHILD_MATCH_LEADING_WRAPPER_RE = re.compile(
+    r"(?i)^(?:(?:i\s+want\s+to\s+|i['’]?d\s+like\s+to\s+|please\s+)?"
+    r"(?:apply\s+(?:for|to)|enrol+l?\s+(?:for)?|"
+    r"(?:my\s+)?(?:child|student|son|daughter|kid)(?:['’]?s)?\s+(?:full\s+)?name\s+is|"
+    r"(?:his|her|their)\s+(?:full\s+)?name\s+is|"
+    r"(?:the\s+)?(?:full\s+)?name\s+is|"
+    r"it['’]?s|its|it\s+is|actually|for)\s+)+"
+)
+_CHILD_MATCH_TRAILING_WRAPPER_RE = re.compile(
+    r"(?i)\s+(?:is\s+(?:the\s+|my\s+child['’]?s?\s+|his\s+|her\s+|their\s+)?full\s*name|only|please)$"
+)
+
+
+def _normalize_confirm_text(raw_input: object) -> str:
+    s = str(raw_input or "").replace("’", "'").replace("‘", "'")
+    s = re.sub(r"[.!?,~]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip().casefold()
+
+
+def _normalize_confirm_token(tok: str) -> str:
+    if tok in _CONFIRM_FILLER_WORDS:
+        return tok
+    if len(tok) >= 4:
+        for target in _CONFIRM_TYPO_TARGETS:
+            if abs(len(tok) - len(target)) <= 1 and _damerau_levenshtein(tok, target) <= 1:
+                return target
+    return tok
+
+
+def classify_single_word_name_reply(
+    raw_input: object, pending_value: str
+) -> Literal["affirmative", "negative", "other"]:
+    """Deterministically classify a reply to a pending single-word name confirmation."""
+    if raw_input is None or not pending_value:
+        return "other"
+    raw_str = str(raw_input).strip()
+    pending_key = _name_key(pending_value.rstrip(".!?"))
+    cleaned = _normalize_confirm_text(raw_str)
+    if not cleaned or not pending_key:
+        return "other"
+    if _CONFIRM_NEGATION_OR_NEW_NAME_RE.search(raw_str):
+        return "other"
+    if cleaned == pending_key:
+        return "affirmative"
+
+    tokens = cleaned.split()
+    norm_tokens = [_normalize_confirm_token(tok) for tok in tokens]
+    all_known_tokens = all(
+        nt in _CONFIRM_FILLER_WORDS or tok == pending_key
+        for tok, nt in zip(tokens, norm_tokens)
+    )
+
+    if _CONFIRM_NO_SURNAME_RE.search(cleaned) and all_known_tokens:
+        return "affirmative"
+
+    if cleaned in _CONFIRM_EXACT_NEGATIVE_PHRASES:
+        return "negative"
+    if _CONFIRM_MORE_NAME_RE.search(cleaned):
+        return "negative"
+    if tokens and tokens[0] in _CONFIRM_NEGATIVE_WORDS and all_known_tokens:
+        return "negative"
+
+    if "not" in tokens:
+        return "negative" if all_known_tokens else "other"
+
+    if not all_known_tokens:
+        return "other"
+
+    norm_joined = " ".join(norm_tokens)
+    if cleaned in _CONFIRM_SINGLE_NAME_PHRASES:
+        return "affirmative"
+    if norm_tokens[0] in _CONFIRM_AFFIRMATIVE_STARTERS:
+        return "affirmative"
+    has_fullname = "fullname" in norm_tokens or "full name" in norm_joined
+    has_ref = any(
+        tok in {"that", "thats", "that's", "it", "its", "it's", "this", "my", "his", "her", "child", "child's", "childs"}
+        or tok == pending_key
+        for tok in tokens
+    )
+    if has_fullname and has_ref:
+        return "affirmative"
+    if pending_key in tokens and any(kw in norm_tokens for kw in ("only", "just", "thaan", "sirf")):
+        return "affirmative"
+    return "other"
+
+
+def classify_child_match_reply(
+    raw_input: object, saved_child_name: str, typed_name: str = ""
+) -> Literal["same_child", "new_child", "other"]:
+    """Deterministically classify a reply to a possible_existing_child clarification."""
+    cleaned = _normalize_confirm_text(raw_input)
+    if not cleaned:
+        return "other"
+    tokens = cleaned.split()
+    typed_key = _name_key(typed_name)
+    saved_key = _name_key(saved_child_name)
+
+    if cleaned in _CHILD_MATCH_NEW_PHRASES or _CHILD_MATCH_NEW_RE.search(cleaned):
+        return "new_child"
+    if tokens[0] in _CONFIRM_NEGATIVE_WORDS:
+        if any(kw in cleaned for kw in ("new", "different", "another", "separate", "child", "fresh", "not")):
+            return "new_child"
+        if typed_key and typed_key in cleaned:
+            return "new_child"
+        if len(tokens) == 1:
+            return "new_child"
+
+    if any(tok in {"new", "different", "another", "separate", "not"} for tok in tokens):
+        return "other"
+
+    if cleaned in _CHILD_MATCH_SAME_PHRASES:
+        return "same_child"
+    if tokens[0] in {"yes", "yeah", "yep", "yup", "correct", "right", "ama", "aama", "haan", "ha", "ji"}:
+        if any(
+            kw in cleaned
+            for kw in ("same", "child", "one", "her", "him", "saved", "existing", "prefill", "pre-fill", "load", "it is", "that's it", "thats it")
+        ) or (saved_key and saved_key in cleaned):
+            return "same_child"
+    return "other"
+
+
+def extract_typed_name_for_child_match(message: str) -> str:
+    """Extract a bare or lightly wrapped child name from a turn message, or ''."""
+    if not message or not message.strip():
+        return ""
+    raw = message.strip()
+    if "?" in raw or is_greeting_or_chitchat_only(raw) or is_decline_marker(raw):
+        return ""
+    norm = _normalize_confirm_text(raw)
+    if (
+        not norm
+        or norm in _CHILD_MATCH_SKIP_ONLY_WORDS
+        or norm in _CHILD_MATCH_NEW_PHRASES
+        or norm in _CHILD_MATCH_SAME_PHRASES
+        or _CHILD_MATCH_NEW_RE.search(norm)
+    ):
+        return ""
+    cand = raw.rstrip(".!?").strip()
+    cand = _CHILD_MATCH_LEADING_WRAPPER_RE.sub("", cand).strip()
+    cand = _CHILD_MATCH_TRAILING_WRAPPER_RE.sub("", cand).strip()
+    cand = cand.rstrip(".!?").strip()
+    if not cand or re.search(r"\d", cand) or not re.search(r"[A-Za-z]", cand):
+        return ""
+    words = cand.split()
+    if len(words) > 5:
+        return ""
+    if _normalize_confirm_text(cand) in _CHILD_MATCH_SKIP_ONLY_WORDS:
+        return ""
+    return _normalize_name(cand)
+
+
+def match_saved_child(children: list[dict[str, Any]], message: str) -> dict[str, Any] | None:
+    """Match a message against saved children: exact full-name first, else partial.
+
+    Shared surnames alone (e.g. 'Rohan Test' vs 'Aarav Test') do NOT match.
+    """
+    if not children:
+        return None
+    typed_display = extract_typed_name_for_child_match(message)
+    if not typed_display:
+        return None
+    typed_norm = _name_key(typed_display)
+    typed_tokens = typed_norm.split()
+    if not typed_tokens:
+        return None
+    typed_first = typed_tokens[0]
+
+    # Pass 1: exact normalized full-name match across all saved children.
+    for idx, child in enumerate(children):
+        child_name = str(child.get("name") or "").strip()
+        child_norm = _name_key(child_name)
+        if child_norm and typed_norm == child_norm:
+            return {
+                "match_type": "exact",
+                "index": idx,
+                "child": child,
+                "display_name": child_name,
+                "typed_name": typed_display,
+            }
+
+    # Pass 2: partial / prefix / first-name substring match (never surname-only).
+    for idx, child in enumerate(children):
+        child_name = str(child.get("name") or "").strip()
+        child_norm = _name_key(child_name)
+        if not child_norm:
+            continue
+        child_first = child_norm.split()[0]
+        is_partial = (
+            (len(child_norm) >= 3 and typed_norm.startswith(child_norm))
+            or (len(typed_norm) >= 3 and child_norm.startswith(typed_norm))
+            or (len(child_first) >= 2 and child_first == typed_first)
+            or (len(child_first) >= 3 and child_first in typed_norm)
+            or (len(typed_tokens) == 1 and len(typed_first) >= 3 and child_first.startswith(typed_first))
+        )
+        if is_partial:
+            return {
+                "match_type": "partial",
+                "index": idx,
+                "child": child,
+                "display_name": child_name,
+                "typed_name": typed_display,
+            }
+    return None
+
+
 def is_single_word_name_confirmation(raw_input: object, pending_value: str) -> bool:
     """Return True when raw_input confirms a pending single-word student_full_name."""
+    if _strict_validation_enabled():
+        return classify_single_word_name_reply(raw_input, pending_value) == "affirmative"
     if raw_input is None or not pending_value:
         return False
     raw_str = str(raw_input).strip()
@@ -903,6 +1182,362 @@ def _validate_strict_phone(text: str) -> FieldValidation:
     return FieldValidation(f"+{digits}")
 
 
+def intl_phone_validation_enabled() -> bool:
+    """Return True when AGENT_INTL_PHONE_VALIDATION is enabled in settings."""
+    return bool(getattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", False))
+
+
+def region_for_nationality(nationality: str | None) -> str | None:
+    """Return ISO 3166-1 alpha-2 region code for a country/demonym, or None."""
+    if not nationality:
+        return None
+    exact_map, _, _ = _country_index()
+    entry = exact_map.get(_norm_country_term(nationality))
+    if not entry:
+        return None
+    alpha2 = str(entry.get("alpha2") or "").strip().upper()
+    return alpha2 if alpha2 in phonenumbers.SUPPORTED_REGIONS else None
+
+
+def derive_default_phone_region(
+    nationality: str | None = None, *, school_region: str | None = None
+) -> str:
+    """Derive default libphonenumber region from nationality, school context, or config."""
+    nat_region = region_for_nationality(nationality)
+    if nat_region:
+        return nat_region
+    if school_region:
+        cand = str(school_region).strip().upper()
+        if cand in phonenumbers.SUPPORTED_REGIONS:
+            return cand
+    cfg = str(getattr(get_settings(), "DEFAULT_PHONE_REGION", "IN") or "IN").strip().upper()
+    return cfg if cfg in phonenumbers.SUPPORTED_REGIONS else "IN"
+
+
+@dataclass(frozen=True)
+class PhoneExtractionResult:
+    status: Literal[
+        "valid",
+        "phone_region_mismatch",
+        "phone_unparseable",
+        "phone_impossible_length",
+        "phone_invalid_for_region",
+    ]
+    e164: str | None = None
+    raw_match: str | None = None
+    region: str | None = None
+    country_code: str | None = None
+    reason: str | None = None
+    details: dict[str, Any] | None = None
+
+
+_NON_PHONE_NUMERIC_PATTERNS = (
+    r"(?<![+\d])\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)",
+    r"(?<![+\d])\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}(?!\d)",
+    r"(?i)\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,]?\s+\d{2,4}\b",
+    r"(?i)\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{2,4}\b",
+    r"(?<![+\d])\d{1,4}/\d{1,4}(?!\d)",
+)
+_POSSIBLE_REASON_NAMES: dict[int, str] = {
+    ValidationResult.IS_POSSIBLE: "IS_POSSIBLE",
+    ValidationResult.INVALID_COUNTRY_CODE: "INVALID_COUNTRY_CODE",
+    ValidationResult.TOO_SHORT: "TOO_SHORT",
+    ValidationResult.TOO_LONG: "TOO_LONG",
+    ValidationResult.IS_POSSIBLE_LOCAL_ONLY: "IS_POSSIBLE_LOCAL_ONLY",
+    ValidationResult.INVALID_LENGTH: "INVALID_LENGTH",
+}
+_SEP_CALLING_CODE_RE = re.compile(r"(?<!\w)\+(\d{1,4})[\s\-()]+(\d[\d\s\-()]{1,})")
+_STANDALONE_PHONE_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])\+\d[\d\s().\-]{0,22}\d(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])\+\d(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])\d[\d\s().\-]{0,22}\d(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])\d{1,20}(?![A-Za-z0-9])"
+)
+_PHONE_REGION_CONFIRM_PHRASES = (
+    "keep it",
+    "use it",
+    "save it",
+    "go ahead",
+    "confirm",
+    "that's right",
+    "thats right",
+    "that is right",
+    "that's correct",
+    "thats correct",
+    "correct number",
+    "right number",
+    "it is correct",
+    "it's correct",
+    "its correct",
+)
+_PHONE_REGION_NEGATION_TOKENS = frozenset({"not", "no", "nope", "nah", "wrong", "change", "different"})
+
+
+def _mask_non_phone_numeric_spans(text: str) -> str:
+    """Replace date and fraction spans (not preceded by '+') with equal-length spaces."""
+    masked = text
+    for pattern in _NON_PHONE_NUMERIC_PATTERNS:
+        masked = re.sub(pattern, lambda m: " " * len(m.group(0)), masked)
+    return masked
+
+
+def _classify_parsed_intl_phone(
+    parsed: phonenumbers.PhoneNumber,
+    *,
+    raw_match: str,
+    default_region: str,
+    nationality: str | None,
+) -> PhoneExtractionResult:
+    """Classify a parsed PhoneNumber using libphonenumber possible/valid/region checks."""
+    cc = parsed.country_code
+    if not cc or cc not in phonenumbers.COUNTRY_CODE_TO_REGION_CODE:
+        return PhoneExtractionResult(
+            status="phone_unparseable",
+            raw_match=raw_match,
+            reason="phone_unparseable",
+            details={"subreason": "invalid_country_code"},
+        )
+    pos_reason = phonenumbers.is_possible_number_with_reason(parsed)
+    nsn = phonenumbers.national_significant_number(parsed)
+    if pos_reason == ValidationResult.INVALID_COUNTRY_CODE:
+        return PhoneExtractionResult(
+            status="phone_unparseable",
+            raw_match=raw_match,
+            country_code=f"+{cc}",
+            reason="phone_unparseable",
+            details={"subreason": "invalid_country_code", "country_code": f"+{cc}"},
+        )
+    if pos_reason != ValidationResult.IS_POSSIBLE:
+        return PhoneExtractionResult(
+            status="phone_impossible_length",
+            raw_match=raw_match,
+            country_code=f"+{cc}",
+            reason="phone_impossible_length",
+            details={
+                "country_code": f"+{cc}",
+                "expected_lengths": _expected_lengths_for_country_code(cc),
+                "actual_length": len(nsn),
+                "possible_reason": _POSSIBLE_REASON_NAMES.get(pos_reason, "INVALID_LENGTH"),
+            },
+        )
+    if not phonenumbers.is_valid_number(parsed):
+        detected_region = phonenumbers.region_code_for_number(parsed) or default_region
+        return PhoneExtractionResult(
+            status="phone_invalid_for_region",
+            raw_match=raw_match,
+            region=detected_region,
+            country_code=f"+{cc}",
+            reason="phone_invalid_for_region",
+            details={"country_code": f"+{cc}", "region": detected_region},
+        )
+    e164 = phonenumbers.format_number(parsed, PhoneNumberFormat.E164)
+    detected_region = phonenumbers.region_code_for_number(parsed) or default_region
+    nat_region = region_for_nationality(nationality)
+    if nat_region and detected_region and detected_region != nat_region:
+        nat_cc = calling_code_for_nationality(nationality)
+        return PhoneExtractionResult(
+            status="phone_region_mismatch",
+            e164=e164,
+            raw_match=raw_match,
+            region=detected_region,
+            country_code=f"+{cc}",
+            reason="phone_region_mismatch",
+            details={
+                "e164": e164,
+                "phone_region": detected_region,
+                "phone_country_code": f"+{cc}",
+                "nationality": nationality,
+                "nationality_region": nat_region,
+                "nationality_country_code": f"+{nat_cc}" if nat_cc else None,
+            },
+        )
+    return PhoneExtractionResult(
+        status="valid",
+        e164=e164,
+        raw_match=raw_match,
+        region=detected_region,
+        country_code=f"+{cc}",
+        reason=None,
+        details={"e164": e164, "region": detected_region, "country_code": f"+{cc}"},
+    )
+
+
+def extract_and_validate_intl_phone(
+    text: str,
+    *,
+    default_region: str | None = None,
+    nationality: str | None = None,
+    school_region: str | None = None,
+) -> PhoneExtractionResult:
+    """Extract and validate a phone number from free text using PhoneNumberMatcher."""
+    region = (
+        default_region.strip().upper()
+        if default_region and default_region.strip().upper() in phonenumbers.SUPPORTED_REGIONS
+        else derive_default_phone_region(nationality, school_region=school_region)
+    )
+    raw = str(text or "").strip()
+    if not raw:
+        return PhoneExtractionResult(status="phone_unparseable", reason="phone_unparseable")
+
+    scan_text = _mask_non_phone_numeric_spans(raw)
+
+    # Catch explicit separator-delimited invalid calling codes (e.g. "+21 8798172625")
+    # before PhoneNumberMatcher can strip "+21" or merge it into "+218" (Libya).
+    for sep_match in _SEP_CALLING_CODE_RE.finditer(scan_text):
+        explicit_cc = int(sep_match.group(1))
+        if explicit_cc not in phonenumbers.COUNTRY_CODE_TO_REGION_CODE:
+            return PhoneExtractionResult(
+                status="phone_unparseable",
+                raw_match=sep_match.group(0).strip(),
+                country_code=f"+{sep_match.group(1)}",
+                reason="phone_unparseable",
+                details={
+                    "subreason": "invalid_country_code",
+                    "country_code": f"+{sep_match.group(1)}",
+                },
+            )
+
+    matches = [
+        m
+        for m in PhoneNumberMatcher(scan_text, region, leniency=Leniency.POSSIBLE)
+        if not (m.start > 0 and scan_text[m.start - 1].isascii() and scan_text[m.start - 1].isalpha())
+        and not (
+            m.end < len(scan_text)
+            and scan_text[m.end].isascii()
+            and scan_text[m.end].isalpha()
+        )
+    ]
+    if matches:
+        chosen = next(
+            (
+                m
+                for m in matches
+                if phonenumbers.is_possible_number_with_reason(m.number) == ValidationResult.IS_POSSIBLE
+                and phonenumbers.is_valid_number(m.number)
+            ),
+            matches[0],
+        )
+        return _classify_parsed_intl_phone(
+            chosen.number,
+            raw_match=chosen.raw_string.strip(),
+            default_region=region,
+            nationality=nationality,
+        )
+
+    spans = [m.group(0).strip() for m in _STANDALONE_PHONE_SPAN_RE.finditer(scan_text)]
+    if not spans:
+        return PhoneExtractionResult(status="phone_unparseable", reason="phone_unparseable")
+
+    cand = max(
+        spans,
+        key=lambda s: (len(re.sub(r"\D", "", s)), 1 if s.startswith("+") else 0),
+    )
+    try:
+        parsed = phonenumbers.parse(cand, region)
+    except NumberParseException as exc:
+        if exc.error_type in {
+            NumberParseException.TOO_SHORT_AFTER_IDD,
+            NumberParseException.TOO_SHORT_NSN,
+            NumberParseException.TOO_LONG,
+        }:
+            return PhoneExtractionResult(
+                status="phone_impossible_length",
+                raw_match=cand,
+                reason="phone_impossible_length",
+                details={
+                    "actual_length": len(re.sub(r"\D", "", cand)),
+                    "possible_reason": (
+                        "TOO_LONG"
+                        if exc.error_type == NumberParseException.TOO_LONG
+                        else "TOO_SHORT"
+                    ),
+                },
+            )
+        if exc.error_type == NumberParseException.INVALID_COUNTRY_CODE:
+            return PhoneExtractionResult(
+                status="phone_unparseable",
+                raw_match=cand,
+                reason="phone_unparseable",
+                details={"subreason": "invalid_country_code"},
+            )
+        return PhoneExtractionResult(
+            status="phone_unparseable",
+            raw_match=cand,
+            reason="phone_unparseable",
+        )
+    return _classify_parsed_intl_phone(
+        parsed,
+        raw_match=cand,
+        default_region=region,
+        nationality=nationality,
+    )
+
+
+def check_phone_region_mismatch(
+    e164_phone: str | None, stored_nationality: str | None
+) -> dict[str, Any] | None:
+    """Return structured region-mismatch details if phone region differs from nationality."""
+    if not e164_phone or not stored_nationality:
+        return None
+    nat_region = region_for_nationality(stored_nationality)
+    if not nat_region:
+        return None
+    phone_str = str(e164_phone).strip()
+    try:
+        parsed = phonenumbers.parse(
+            phone_str, None if phone_str.startswith("+") else derive_default_phone_region()
+        )
+    except NumberParseException:
+        return None
+    phone_region = phonenumbers.region_code_for_number(parsed)
+    if not phone_region or phone_region == nat_region:
+        return None
+    nat_cc = calling_code_for_nationality(stored_nationality)
+    return {
+        "e164": phonenumbers.format_number(parsed, PhoneNumberFormat.E164),
+        "phone_region": phone_region,
+        "phone_country_code": f"+{parsed.country_code}",
+        "nationality": stored_nationality,
+        "nationality_region": nat_region,
+        "nationality_country_code": f"+{nat_cc}" if nat_cc else None,
+    }
+
+
+def is_phone_region_confirmation(raw_input: object, pending: dict[str, Any] | None) -> bool:
+    """Return True when raw_input confirms keeping a pending phone_region_mismatch number."""
+    if not isinstance(pending, dict) or pending.get("reason") != "phone_region_mismatch":
+        return False
+    if is_pending_confirmation_declined(raw_input, pending):
+        return False
+    raw_str = str(raw_input or "").strip()
+    if not raw_str:
+        return False
+    pending_e164 = str(pending.get("value", "")).strip()
+    pending_digits = re.sub(r"\D", "", pending_e164)
+    ext = extract_and_validate_intl_phone(raw_str, nationality=pending.get("nationality"))
+    msg_digits = re.sub(r"\D", "", raw_str)
+    if ext.e164 and ext.e164 != pending_e164:
+        return False
+    if len(msg_digits) >= 7 and msg_digits != pending_digits and not pending_digits.endswith(msg_digits):
+        return False
+    if ext.e164 and ext.e164 == pending_e164:
+        return True
+    if pending_digits and msg_digits == pending_digits:
+        return True
+    cleaned = re.sub(r"[.!?,~]+", " ", raw_str)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().casefold()
+    if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
+        return True
+    tokens = cleaned.split()
+    if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+        return True
+    if any(phrase in cleaned for phrase in _PHONE_REGION_CONFIRM_PHRASES) and not (
+        set(tokens) & _PHONE_REGION_NEGATION_TOKENS
+    ):
+        return True
+    return False
+
+
 def check_phone_nationality_country_mismatch(
     normalized_phone: str | None, stored_nationality: str | None
 ) -> dict[str, str] | None:
@@ -1159,6 +1794,12 @@ def _fuzzy_date_typo_candidate(text: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def format_spelled_date(iso_date: str) -> str:
+    """Return human-readable spelled date like '8 September 2006' for an ISO date string."""
+    dt = date.fromisoformat(iso_date)
+    return f"{dt.day} {dt.strftime('%B %Y')}"
+
+
 def _raw_input_mentions_date(raw_input: str, target: date) -> bool:
     """Return True when raw_input contains a standard properly-spaced date equal to target."""
     if not raw_input:
@@ -1182,7 +1823,14 @@ def _extract_date_candidate_from_message(raw_input: str) -> str | None:
     return None
 
 
-def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldValidation:
+def validate_field(
+    key: str,
+    value: object,
+    *,
+    raw_input: str = "",
+    default_region: str | None = None,
+    nationality: str | None = None,
+) -> FieldValidation:
     """Return a normalized value only when it passes deterministic checks."""
     if key not in CHATBOT_FIELDS:
         return FieldValidation(None, "unknown_field")
@@ -1261,6 +1909,14 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         return FieldValidation(None, "contact_name_missing")
 
     if key == "emergency_contact_phone":
+        if intl_phone_validation_enabled():
+            source_text = raw_input if (raw_input and raw_input.strip()) else text
+            res = extract_and_validate_intl_phone(
+                source_text, default_region=default_region, nationality=nationality
+            )
+            if res.status in {"valid", "phone_region_mismatch"} and res.e164:
+                return FieldValidation(res.e164, None, details=res.details)
+            return FieldValidation(None, res.reason or "phone_unparseable", details=res.details)
         if _strict_validation_enabled():
             return _validate_strict_phone(text)
         cleaned = re.sub(r"[\s()\-]", "", text)
@@ -1294,6 +1950,10 @@ def validate_field(key: str, value: object, *, raw_input: str = "") -> FieldVali
         if _strict_validation_enabled():
             return _validate_strict_marks(text)
         return FieldValidation(text)
+    if key == "previous_school_name":
+        if is_bare_numeric_value(text):
+            return FieldValidation(None, "invalid_school_name")
+        return FieldValidation(text)
     # School names and sensitive free-text answers have no approved
     # character/range restrictions; reject only empty values.
     return FieldValidation(text)
@@ -1325,7 +1985,15 @@ def merge_validated_fields(
     for key in CHATBOT_FIELDS:
         if key not in updated:
             continue
-        existing = validate_field(key, updated[key])
+        existing = (
+            validate_field(
+                key,
+                updated[key],
+                nationality=str(updated.get("nationality") or "") or None,
+            )
+            if key == "emergency_contact_phone"
+            else validate_field(key, updated[key])
+        )
         if existing.valid:
             updated[key] = existing.value
         else:
@@ -1394,7 +2062,16 @@ def merge_validated_fields(
                 "conflicting_date_mentions" if conflicting_dates else date_issue or "invalid_date",
             )
             continue
-        result = validate_field(key, value, raw_input=raw_input)
+        result = (
+            validate_field(
+                key,
+                value,
+                raw_input=raw_input,
+                nationality=str(updated.get("nationality") or "") or None,
+            )
+            if key == "emergency_contact_phone"
+            else validate_field(key, value, raw_input=raw_input)
+        )
         if result.valid:
             updated[key] = result.value
         else:
@@ -1425,7 +2102,15 @@ def validate_application_form(
         if normalized[key] is None or (isinstance(normalized[key], str) and not normalized[key].strip()):
             normalized[key] = None
             continue
-        result = validate_field(key, normalized[key])
+        result = (
+            validate_field(
+                key,
+                normalized[key],
+                nationality=str(normalized.get("nationality") or "") or None,
+            )
+            if key == "emergency_contact_phone"
+            else validate_field(key, normalized[key])
+        )
         if result.valid:
             normalized[key] = result.value
         else:

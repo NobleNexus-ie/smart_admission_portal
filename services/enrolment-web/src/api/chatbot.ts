@@ -45,6 +45,7 @@ export interface ChatbotResponse {
   status: 'active' | 'completed' | 'switched_to_form' | 'abandoned' | 'submitted';
   missing_mandatory: string[];
   missing_optional: string[];
+  awaiting_field?: string | null;
   children: ChildOption[];
   selected_school_ids: string[];
   already_submitted_school_ids: string[];

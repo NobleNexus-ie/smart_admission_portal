@@ -23,19 +23,28 @@ from app.services.chatbot_validation import (
     GradeAgeCheck,
     _RELATIVE_DATE_RE,
     _fuzzy_nationality_candidates,
+    _name_key,
     calling_code_for_nationality,
     check_grade_age_fit,
     check_phone_nationality_country_mismatch,
+    check_phone_region_mismatch,
+    classify_child_match_reply,
+    classify_single_word_name_reply,
     date_of_birth_issue_from_message,
+    extract_and_validate_intl_phone,
+    format_spelled_date,
     grade_input_issue_from_message,
     has_conflicting_date_mentions,
     has_negated_gender_mention,
+    is_bare_numeric_value,
     is_decline_marker,
     is_greeting_or_chitchat_only,
     is_pending_confirmation_declined,
     is_phone_country_confirmation,
+    is_phone_region_confirmation,
     is_single_word_name,
     is_single_word_name_confirmation,
+    match_saved_child,
     merge_validated_fields,
     message_has_gender_content,
     normalize_grade_value,
@@ -126,6 +135,7 @@ _INTERNAL_KEYS = {
     "_rejected_corrections",
     "_awaiting_field",
     "_pending_confirmation",
+    "_single_word_name_candidate",
 }
 
 _ORDERED_ALL_FIELDS: tuple[str, ...] = tuple(
@@ -1356,6 +1366,8 @@ def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> s
         return f'I could not read the previous board value "{raw_value}". Please provide the board name, such as CBSE or ICSE.'
     if key == "nationality":
         return f'Could not set nationality from "{raw_value}". Please provide your child\'s nationality (e.g., Indian).'
+    if key == "previous_school_name" and reason == "invalid_school_name":
+        return f'"{raw_value}" doesn\'t look like a valid school name. Please provide the previous school\'s name, or say "none" if not applicable.'
     return f'I couldn\'t validate the {label} value "{raw_value}". Could you please provide it again?'
 
 
@@ -1640,6 +1652,9 @@ _AGENT_NATIVE_REJECTION_CODES = frozenset({
     "incomplete_year", "not_a_date", "relative_date", "greeting_only", "single_word_name",
     "possible_typo", "not_a_nationality", "invalid_country_code", "wrong_digit_count",
     "phone_country_differs_from_nationality", "negative_marks", "marks_out_of_range",
+    "invalid_school_name",
+    "phone_unparseable", "phone_impossible_length",
+    "phone_invalid_for_region", "phone_region_mismatch",
     "unsupported_gender", "gender_inference_requires_confirmation", "negated_gender_mention",
     "invalid_phone_characters", "invalid_phone_length",
     "pending_confirmation_declined", "pending_confirmation_active",
@@ -1840,6 +1855,9 @@ def _detect_message_field_value(
                     if cand and not is_decline_marker(cand) and not _is_skip_or_ack_phrase(cand):
                         return field_name, cand
 
+    if awaiting_field == "previous_marks" and is_bare_numeric_value(remainder):
+        return "previous_marks", remainder
+
     if _STRICT_MARKS_VALUE_RE.fullmatch(remainder):
         return "previous_marks", remainder
 
@@ -1878,6 +1896,8 @@ def _detect_awaiting_field_candidate(
     *,
     awaiting_field: str | None,
     strict_validation: bool = False,
+    intl_phone_validation: bool = False,
+    nationality: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(field_name, raw_candidate)`` for an unproposed short direct answer, else ``None``.
 
@@ -1930,6 +1950,13 @@ def _detect_awaiting_field_candidate(
 
     cleaned = msg_clean.rstrip(".!").strip()
     words = cleaned.split()
+    if intl_phone_validation and awaiting_field == "emergency_contact_phone":
+        ext = extract_and_validate_intl_phone(user_message, nationality=nationality)
+        if ext.raw_match:
+            return "emergency_contact_phone", ext.raw_match
+        if words and len(words) <= 8 and len(msg_clean) <= 80:
+            return "emergency_contact_phone", cleaned
+        return None
     if not words or len(words) > 4 or len(cleaned) > 40:
         return None
 
@@ -1993,6 +2020,134 @@ def _detect_awaiting_field_candidate(
         return None
 
     return None
+
+
+def _compute_pre_model_finding(
+    user_message: str,
+    *,
+    before: dict[str, Any],
+    awaiting_field: str | None,
+    existing_pending: dict[str, Any] | None,
+    confirm_single_word_name: bool,
+    strict_validation: bool = True,
+    intl_phone_validation: bool = False,
+) -> dict[str, Any] | None:
+    """Read-only pre-model validation finding for strict/intl-phone mode (never mutates state)."""
+    if isinstance(existing_pending, dict):
+        p_reason = existing_pending.get("reason")
+        if p_reason == "possible_existing_child":
+            return None
+        if is_pending_confirmation_declined(user_message, existing_pending):
+            return None
+        if p_reason == "possible_typo" and resolve_typo_confirmation(user_message, existing_pending) is not None:
+            return None
+        if (
+            p_reason == "single_word_name"
+            and confirm_single_word_name
+            and is_single_word_name_confirmation(user_message, str(existing_pending.get("value", "")))
+        ):
+            return None
+        if (
+            p_reason == "phone_country_differs_from_nationality"
+            and is_phone_country_confirmation(user_message, existing_pending)
+        ):
+            return None
+        if (
+            p_reason == "phone_region_mismatch"
+            and is_phone_region_confirmation(user_message, existing_pending)
+        ):
+            return None
+
+    if not strict_validation and not (
+        intl_phone_validation and awaiting_field == "emergency_contact_phone"
+    ):
+        return None
+
+    detected = _detect_awaiting_field_candidate(
+        user_message,
+        awaiting_field=awaiting_field,
+        strict_validation=strict_validation,
+        intl_phone_validation=intl_phone_validation,
+        nationality=before.get("nationality"),
+    )
+    if detected is None:
+        return None
+    det_field, det_raw = detected
+    if det_field == "emergency_contact_phone" and intl_phone_validation:
+        ext = extract_and_validate_intl_phone(user_message, nationality=before.get("nationality"))
+        if ext.status == "phone_region_mismatch":
+            return {
+                "field": "emergency_contact_phone",
+                "raw_value": det_raw,
+                "value": ext.e164,
+                "status": "needs_confirmation",
+                "reason": "phone_region_mismatch",
+                "details": dict(ext.details or {}),
+            }
+        if ext.status == "valid":
+            return {
+                "field": "emergency_contact_phone",
+                "raw_value": det_raw,
+                "value": ext.e164,
+                "status": "accepted",
+                "reason": None,
+                "details": dict(ext.details or {}),
+            }
+        return {
+            "field": "emergency_contact_phone",
+            "raw_value": det_raw,
+            "status": "rejected",
+            "reason": ext.reason or "phone_unparseable",
+            "details": dict(ext.details or {}),
+        }
+    merged, merged_rej = merge_validated_fields(
+        dict(before), {det_field: det_raw}, raw_input=user_message, allow_bare_name=False
+    )
+    vr = _deterministic_validate_field(det_field, det_raw, raw_input=user_message)
+    if det_field in merged_rej or not vr.valid or merged.get(det_field) != vr.value:
+        reason = (
+            merged_rej[det_field][1]
+            if det_field in merged_rej
+            else (vr.reason or "contextual_validation_failed")
+        )
+        details = dict(vr.details) if vr.details else {}
+        if det_field == "date_of_birth" and reason == "possible_typo" and details.get("candidates"):
+            disp: list[str] = []
+            for c in details["candidates"]:
+                try:
+                    disp.append(format_spelled_date(str(c)))
+                except ValueError:
+                    continue
+            if disp:
+                details["candidates_display"] = disp
+        return {
+            "field": det_field,
+            "raw_value": det_raw,
+            "status": "rejected",
+            "reason": reason,
+            "details": details,
+        }
+    if det_field == "emergency_contact_phone":
+        mismatch = check_phone_nationality_country_mismatch(
+            str(vr.value), before.get("nationality")
+        )
+        if mismatch is not None:
+            return {
+                "field": det_field,
+                "raw_value": det_raw,
+                "value": str(vr.value),
+                "status": "needs_confirmation",
+                "reason": "phone_country_differs_from_nationality",
+                "details": dict(mismatch),
+            }
+    return {
+        "field": det_field,
+        "raw_value": det_raw,
+        "value": str(vr.value),
+        "status": "accepted",
+        "reason": None,
+        "details": {},
+    }
 
 
 def _can_advance_agent_topic(topic: str, validated_fields: dict[str, str]) -> str | None:
@@ -2183,6 +2338,7 @@ class ChatbotService:
         session = await self._get_session(session_id, parent_id)
         app_data = dict(session.application_data or {})
         app_data.pop("_pending_confirmation", None)
+        app_data.pop("_single_word_name_candidate", None)
         children = app_data.get("_children") or []
 
         child = next((c for c in children if c["id"] == child_id), None)
@@ -2555,6 +2711,7 @@ class ChatbotService:
         allow_bare_name: bool | None = None,
         awaiting_field: str | None = None,
         failed_providers: dict[str, str] | None = None,
+        possible_existing_child: dict[str, Any] | None = None,
     ) -> dict | None:
         """AGENT_MODE hook. Returns a response, or None to run the legacy turn.
 
@@ -2618,9 +2775,17 @@ class ChatbotService:
             strict_field_validation = bool(
                 getattr(runtime_settings, "AGENT_STRICT_FIELD_VALIDATION", False)
             )
+            intl_phone_validation = bool(
+                getattr(runtime_settings, "AGENT_INTL_PHONE_VALIDATION", False)
+            )
             existing_pending = (
                 dict(app_data["_pending_confirmation"])
                 if isinstance(app_data.get("_pending_confirmation"), dict)
+                else None
+            )
+            existing_candidate = (
+                dict(app_data["_single_word_name_candidate"])
+                if strict_field_validation and isinstance(app_data.get("_single_word_name_candidate"), dict)
                 else None
             )
             last_assistant_message = next(
@@ -2631,7 +2796,90 @@ class ChatbotService:
                 ),
                 "",
             )
+            staged_fields = dict(before)
+            staged_topic = session.current_topic
             turn_signal = "greeting_only" if is_greeting_or_chitchat_only(message) else None
+            turn_signal_subject = ""
+            skip_child_match = False
+            fields_updated_this_turn = False
+            suppress_pre_model = False
+
+            if strict_field_validation:
+                if possible_existing_child is not None:
+                    existing_candidate = None
+                    existing_pending = {
+                        "field": "student_full_name",
+                        "value": possible_existing_child["typed_name"],
+                        "reason": "possible_existing_child",
+                        "child_index": possible_existing_child["index"],
+                        "child_name": possible_existing_child["display_name"],
+                    }
+                    turn_signal = "possible_existing_child"
+                    turn_signal_subject = (
+                        f"saved_child='{possible_existing_child['display_name']}' "
+                        f"(index={possible_existing_child['index']}), "
+                        f"typed_name='{possible_existing_child['typed_name']}'"
+                    )
+                    suppress_pre_model = True
+                elif (
+                    isinstance(existing_pending, dict)
+                    and existing_pending.get("reason") == "possible_existing_child"
+                ):
+                    child_reply = classify_child_match_reply(
+                        message,
+                        str(existing_pending.get("child_name", "")),
+                        str(existing_pending.get("value", "")),
+                    )
+                    if child_reply == "new_child":
+                        typed_val = str(existing_pending.get("value", "")).strip()
+                        vr_typed = _deterministic_validate_field("student_full_name", typed_val)
+                        if vr_typed.valid and vr_typed.value:
+                            staged_fields["student_full_name"] = vr_typed.value
+                            fields_updated_this_turn = True
+                            skip_child_match = True
+                            if staged_topic == "welcome":
+                                staged_topic = "student_details"
+                        existing_pending = None
+                        existing_candidate = None
+                        suppress_pre_model = True
+                    else:
+                        turn_signal = "possible_existing_child"
+                        turn_signal_subject = (
+                            f"saved_child='{existing_pending.get('child_name', '')}' "
+                            f"(index={existing_pending.get('child_index')}), "
+                            f"typed_name='{existing_pending.get('value', '')}'"
+                        )
+                        suppress_pre_model = True
+                elif (
+                    confirm_single_word_name
+                    and session.current_topic in {"welcome", "student_details"}
+                    and not before.get("student_full_name")
+                    and isinstance(existing_pending, dict)
+                    and existing_pending.get("reason") == "single_word_name"
+                ):
+                    swn_class = classify_single_word_name_reply(
+                        message, str(existing_pending.get("value", ""))
+                    )
+                    if swn_class == "negative":
+                        existing_candidate = {"value": str(existing_pending["value"])}
+                        existing_pending = None
+                        turn_signal = "needs_more_name"
+                        turn_signal_subject = f"candidate='{existing_candidate['value']}'"
+                        suppress_pre_model = True
+
+            pre_model_finding = (
+                _compute_pre_model_finding(
+                    message,
+                    before=before,
+                    awaiting_field=awaiting_field,
+                    existing_pending=existing_pending,
+                    confirm_single_word_name=confirm_single_word_name,
+                    strict_validation=strict_field_validation,
+                    intl_phone_validation=intl_phone_validation,
+                )
+                if (strict_field_validation or intl_phone_validation) and not suppress_pre_model
+                else None
+            )
 
             async def _after_agent_commit(reply_text: str) -> None:
                 nonlocal committed_response
@@ -2648,9 +2896,9 @@ class ChatbotService:
                     )
 
             ctx = AgentContext(
-                fields=dict(before),
+                fields=staged_fields,
                 user_message=message,
-                topic=session.current_topic,
+                topic=staged_topic,
                 allow_bare_name=allow_bare_name,
                 awaiting_field=awaiting_field,
                 pending_rejections=pending_rc,
@@ -2662,9 +2910,16 @@ class ChatbotService:
                 failed_providers=failed_providers if failed_providers is not None else {},
                 confirm_single_word_name=confirm_single_word_name,
                 strict_field_validation=strict_field_validation,
+                intl_phone_validation=intl_phone_validation,
                 pending_confirmation=existing_pending,
                 last_assistant_message=last_assistant_message,
                 turn_signal=turn_signal,
+                fields_updated_this_turn=fields_updated_this_turn,
+                pre_model_finding=pre_model_finding,
+                single_word_name_candidate=existing_candidate,
+                possible_existing_child=possible_existing_child,
+                turn_signal_subject=turn_signal_subject,
+                skip_child_match=skip_child_match,
             )
             result = await run_agent_turn(
                 ctx,
@@ -2752,11 +3007,19 @@ class ChatbotService:
             if isinstance(app_data.get("_pending_confirmation"), dict)
             else None
         )
+        prior_candidate = (
+            dict(app_data["_single_word_name_candidate"])
+            if isinstance(app_data.get("_single_word_name_candidate"), dict)
+            else None
+        )
+        if getattr(ctx, "skip_child_match", False):
+            app_data["_skip_child_match"] = True
+        intl_on = bool(getattr(ctx, "intl_phone_validation", False))
         topic_before_commit = session.current_topic
         diff = {k: v for k, v in ctx.fields.items() if before.get(k) != v}
         if (
             isinstance(prior_pending, dict)
-            and prior_pending.get("reason") in {"possible_typo", "phone_country_differs_from_nationality"}
+            and prior_pending.get("reason") in {"possible_typo", "phone_country_differs_from_nationality", "phone_region_mismatch"}
         ):
             p_guard_field = str(prior_pending.get("field") or "")
             for k in list(diff.keys()):
@@ -2771,6 +3034,54 @@ class ChatbotService:
         for key, value in normalized.items():
             if key in diff and key not in errors and value is not None:
                 app_data[key] = value
+
+        strict_on_early = bool(getattr(ctx, "strict_field_validation", False))
+        if (
+            strict_on_early
+            and getattr(ctx, "confirm_single_word_name", False)
+            and session.current_topic in {"welcome", "student_details"}
+            and not app_data.get("student_full_name")
+        ):
+            swn_source = (
+                prior_pending
+                if (isinstance(prior_pending, dict) and prior_pending.get("reason") == "single_word_name")
+                else (
+                    prior_candidate
+                    if (prior_pending is None and isinstance(prior_candidate, dict))
+                    else None
+                )
+            )
+            if isinstance(swn_source, dict) and swn_source.get("value"):
+                swn_val = str(swn_source["value"])
+                swn_reply_kind = classify_single_word_name_reply(user_message, swn_val)
+                if swn_reply_kind == "affirmative":
+                    norm_swn, err_swn = validate_application_form({"student_full_name": swn_val})
+                    if (
+                        "student_full_name" in norm_swn
+                        and "student_full_name" not in err_swn
+                        and norm_swn["student_full_name"] is not None
+                    ):
+                        accepted_swn = norm_swn["student_full_name"]
+                        app_data["student_full_name"] = accepted_swn
+                        ctx.fields["student_full_name"] = accepted_swn
+                        if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == "student_full_name":
+                            ctx.pending_confirmation = None
+                        ctx.single_word_name_candidate = None
+                        ctx.needs_confirmation.pop("student_full_name", None)
+                        if ctx.rejections.get("student_full_name") in {
+                            "evidence_not_in_message",
+                            "value_not_stated_by_parent",
+                        }:
+                            ctx.rejections.pop("student_full_name", None)
+                            ctx.rejected_attempts.pop("student_full_name", None)
+                elif swn_source is prior_pending:
+                    # Negative or failed confirmation: never hold/re-stage the same pending state twice.
+                    if ctx.pending_confirmation == prior_pending:
+                        ctx.pending_confirmation = None
+                        ctx.needs_confirmation.pop("student_full_name", None)
+                    if not isinstance(getattr(ctx, "single_word_name_candidate", None), dict) and not app_data.get("student_full_name"):
+                        if ctx.pending_confirmation is None:
+                            ctx.single_word_name_candidate = {"value": swn_val}
 
         if isinstance(prior_pending, dict) and prior_pending.get("field") and prior_pending.get("value"):
             p_field = str(prior_pending["field"])
@@ -2798,6 +3109,14 @@ class ChatbotService:
                 and p_field == "emergency_contact_phone"
                 and "emergency_contact_phone" not in diff
                 and is_phone_country_confirmation(user_message, prior_pending)
+            ):
+                confirmed_val = str(prior_pending["value"])
+            elif (
+                p_reason == "phone_region_mismatch"
+                and intl_on
+                and p_field == "emergency_contact_phone"
+                and "emergency_contact_phone" not in diff
+                and is_phone_region_confirmation(user_message, prior_pending)
             ):
                 confirmed_val = str(prior_pending["value"])
 
@@ -2834,10 +3153,10 @@ class ChatbotService:
         }
         safety_net_fields: set[str] = set()
         strict_on = bool(getattr(ctx, "strict_field_validation", False))
-        prior_typo_unresolved = (
-            strict_on
+        prior_strict_pending_unresolved = (
+            (strict_on or intl_on)
             and isinstance(prior_pending, dict)
-            and prior_pending.get("reason") == "possible_typo"
+            and prior_pending.get("reason") in {"possible_typo", "phone_country_differs_from_nationality", "phone_region_mismatch"}
             and isinstance(getattr(ctx, "pending_confirmation", None), dict)
             and ctx.pending_confirmation == prior_pending
         )
@@ -2849,7 +3168,7 @@ class ChatbotService:
         )
         allow_safety_net_consecutive_typo = (
             not getattr(ctx, "propose_fields_called", False)
-            and prior_typo_unresolved
+            and prior_strict_pending_unresolved
             and not diff
         )
         if allow_safety_net_no_prior or allow_safety_net_consecutive_typo:
@@ -2857,6 +3176,8 @@ class ChatbotService:
                 user_message,
                 awaiting_field=getattr(ctx, "awaiting_field", None),
                 strict_validation=strict_on,
+                intl_phone_validation=intl_on,
+                nationality=before.get("nationality"),
             )
             if (
                 sn_detected is not None
@@ -2868,80 +3189,146 @@ class ChatbotService:
                 sn_field, sn_raw = sn_detected
                 if sn_field not in diff and sn_field not in rejected_reasons:
                     sn_before = _app_fields(app_data)
-                    sn_merged, sn_merge_rej = merge_validated_fields(
-                        dict(sn_before),
-                        {sn_field: sn_raw},
-                        raw_input=user_message,
-                        allow_bare_name=False,
-                    )
-                    vr_sn = _deterministic_validate_field(
-                        sn_field, sn_raw, raw_input=user_message
-                    )
-                    if (
-                        sn_field not in sn_merge_rej
-                        and vr_sn.valid
-                        and sn_merged.get(sn_field) == vr_sn.value
-                    ):
-                        sn_val = str(vr_sn.value)
-                        mismatch = (
-                            check_phone_nationality_country_mismatch(
-                                sn_val, sn_before.get("nationality")
-                            )
-                            if (
-                                getattr(ctx, "strict_field_validation", False)
-                                and sn_field == "emergency_contact_phone"
-                            )
-                            else None
+                    if intl_on and sn_field == "emergency_contact_phone":
+                        ext_sn = extract_and_validate_intl_phone(
+                            user_message, nationality=sn_before.get("nationality")
                         )
-                        if mismatch is not None:
+                        if (
+                            ext_sn.status == "phone_region_mismatch"
+                            and ext_sn.e164
+                            and ext_sn.e164 != sn_before.get("emergency_contact_phone")
+                        ):
                             pending_entry = {
                                 "field": "emergency_contact_phone",
-                                "value": sn_val,
-                                "reason": "phone_country_differs_from_nationality",
-                                **mismatch,
+                                "value": ext_sn.e164,
+                                "reason": "phone_region_mismatch",
+                                **dict(ext_sn.details or {}),
                             }
                             ctx.pending_confirmation = pending_entry
                             ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
                             safety_net_fields.add(sn_field)
-                        else:
-                            norm_sn, err_sn = validate_application_form({sn_field: sn_val})
+                        elif ext_sn.status in {"valid", "phone_region_mismatch"} and ext_sn.e164:
+                            norm_sn, err_sn = validate_application_form(
+                                {"emergency_contact_phone": ext_sn.e164}
+                            )
                             if (
-                                sn_field in norm_sn
-                                and sn_field not in err_sn
-                                and norm_sn[sn_field] is not None
+                                "emergency_contact_phone" in norm_sn
+                                and "emergency_contact_phone" not in err_sn
+                                and norm_sn["emergency_contact_phone"] is not None
                             ):
-                                app_data[sn_field] = norm_sn[sn_field]
-                                ctx.fields[sn_field] = norm_sn[sn_field]
+                                app_data["emergency_contact_phone"] = norm_sn["emergency_contact_phone"]
+                                ctx.fields["emergency_contact_phone"] = norm_sn["emergency_contact_phone"]
                                 if hasattr(ctx, "safety_net_candidates"):
-                                    ctx.safety_net_candidates[sn_field] = norm_sn[sn_field]
+                                    ctx.safety_net_candidates["emergency_contact_phone"] = norm_sn["emergency_contact_phone"]
                                 safety_net_fields.add(sn_field)
+                                if (
+                                    isinstance(ctx.pending_confirmation, dict)
+                                    and ctx.pending_confirmation.get("field") == "emergency_contact_phone"
+                                ):
+                                    ctx.pending_confirmation = None
+                                    ctx.needs_confirmation.pop("emergency_contact_phone", None)
+                        else:
+                            sn_reason = ext_sn.reason or "phone_unparseable"
+                            ctx.rejections[sn_field] = sn_reason
+                            ctx.rejected_attempts[sn_field] = sn_raw
+                            rejected_reasons[sn_field] = sn_reason
+                            rejected_attempts[sn_field] = sn_raw
+                            safety_net_fields.add(sn_field)
+                            if (
+                                isinstance(ctx.pending_confirmation, dict)
+                                and ctx.pending_confirmation.get("field") == sn_field
+                            ):
+                                ctx.pending_confirmation = None
+                                ctx.needs_confirmation.pop(sn_field, None)
                     else:
-                        sn_reason = (
-                            sn_merge_rej[sn_field][1]
-                            if sn_field in sn_merge_rej
-                            else (vr_sn.reason or "contextual_validation_failed")
+                        sn_merged, sn_merge_rej = merge_validated_fields(
+                            dict(sn_before),
+                            {sn_field: sn_raw},
+                            raw_input=user_message,
+                            allow_bare_name=False,
                         )
-                        ctx.rejections[sn_field] = sn_reason
-                        ctx.rejected_attempts[sn_field] = sn_raw
-                        rejected_reasons[sn_field] = sn_reason
-                        rejected_attempts[sn_field] = sn_raw
-                        safety_net_fields.add(sn_field)
+                        vr_sn = _deterministic_validate_field(
+                            sn_field, sn_raw, raw_input=user_message
+                        )
                         if (
-                            getattr(ctx, "strict_field_validation", False)
-                            and sn_field in {"nationality", "date_of_birth"}
-                            and sn_reason == "possible_typo"
+                            sn_field not in sn_merge_rej
+                            and vr_sn.valid
+                            and sn_merged.get(sn_field) == vr_sn.value
                         ):
-                            cands = list((vr_sn.details or {}).get("candidates") or [])
-                            if cands:
+                            sn_val = str(vr_sn.value)
+                            mismatch = (
+                                check_phone_nationality_country_mismatch(
+                                    sn_val, sn_before.get("nationality")
+                                )
+                                if (
+                                    getattr(ctx, "strict_field_validation", False)
+                                    and sn_field == "emergency_contact_phone"
+                                )
+                                else None
+                            )
+                            if mismatch is not None:
                                 pending_entry = {
-                                    "field": sn_field,
-                                    "value": str(cands[0]),
-                                    "raw_value": sn_raw,
-                                    "candidates": cands[:3],
-                                    "reason": "possible_typo",
+                                    "field": "emergency_contact_phone",
+                                    "value": sn_val,
+                                    "reason": "phone_country_differs_from_nationality",
+                                    **mismatch,
                                 }
                                 ctx.pending_confirmation = pending_entry
-                                ctx.needs_confirmation[sn_field] = dict(pending_entry)
+                                ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
+                                safety_net_fields.add(sn_field)
+                            else:
+                                norm_sn, err_sn = validate_application_form({sn_field: sn_val})
+                                if (
+                                    sn_field in norm_sn
+                                    and sn_field not in err_sn
+                                    and norm_sn[sn_field] is not None
+                                ):
+                                    app_data[sn_field] = norm_sn[sn_field]
+                                    ctx.fields[sn_field] = norm_sn[sn_field]
+                                    if hasattr(ctx, "safety_net_candidates"):
+                                        ctx.safety_net_candidates[sn_field] = norm_sn[sn_field]
+                                    safety_net_fields.add(sn_field)
+                                    if (
+                                        strict_on
+                                        and isinstance(ctx.pending_confirmation, dict)
+                                        and ctx.pending_confirmation.get("field") == sn_field
+                                    ):
+                                        ctx.pending_confirmation = None
+                                        ctx.needs_confirmation.pop(sn_field, None)
+                        else:
+                            sn_reason = (
+                                sn_merge_rej[sn_field][1]
+                                if sn_field in sn_merge_rej
+                                else (vr_sn.reason or "contextual_validation_failed")
+                            )
+                            ctx.rejections[sn_field] = sn_reason
+                            ctx.rejected_attempts[sn_field] = sn_raw
+                            rejected_reasons[sn_field] = sn_reason
+                            rejected_attempts[sn_field] = sn_raw
+                            safety_net_fields.add(sn_field)
+                            if (
+                                getattr(ctx, "strict_field_validation", False)
+                                and sn_field in {"nationality", "date_of_birth"}
+                                and sn_reason == "possible_typo"
+                            ):
+                                cands = list((vr_sn.details or {}).get("candidates") or [])
+                                if cands:
+                                    pending_entry = {
+                                        "field": sn_field,
+                                        "value": str(cands[0]),
+                                        "raw_value": sn_raw,
+                                        "candidates": cands[:3],
+                                        "reason": "possible_typo",
+                                    }
+                                    ctx.pending_confirmation = pending_entry
+                                    ctx.needs_confirmation[sn_field] = dict(pending_entry)
+                            elif (
+                                strict_on
+                                and isinstance(ctx.pending_confirmation, dict)
+                                and ctx.pending_confirmation.get("field") == sn_field
+                            ):
+                                ctx.pending_confirmation = None
+                                ctx.needs_confirmation.pop(sn_field, None)
         trackable_attempts = {
             k: v for k, v in rejected_attempts.items()
             if rejected_reasons.get(k) != "greeting_only"
@@ -2957,7 +3344,7 @@ class ChatbotService:
         _clear_resolved_rejected_corrections(app_data, user_message, trackable_attempts)
 
         suppress_legacy_suffix = bool(
-            getattr(ctx, "strict_field_validation", False) and (reply or "").strip()
+            (getattr(ctx, "strict_field_validation", False) or intl_on) and (reply or "").strip()
         )
         legacy_suffix_attempts = (
             {}
@@ -3022,8 +3409,19 @@ class ChatbotService:
             and not _blocked
         ):
             cleaned_single = user_message.strip().rstrip(".!?").strip()
+            same_as_prior_candidate = (
+                strict_on
+                and isinstance(prior_candidate, dict)
+                and _name_key(prior_candidate.get("value")) == _name_key(cleaned_single)
+            )
+            skip_for_turn_signal = strict_on and getattr(ctx, "turn_signal", None) in {
+                "needs_more_name",
+                "possible_existing_child",
+            }
             if (
-                is_single_word_name(cleaned_single)
+                not skip_for_turn_signal
+                and not same_as_prior_candidate
+                and is_single_word_name(cleaned_single)
                 and not is_greeting_or_chitchat_only(user_message)
                 and not is_decline_marker(user_message)
                 and cleaned_single.casefold() not in _NON_NAME_SINGLE_WORDS
@@ -3038,6 +3436,24 @@ class ChatbotService:
                     ctx.pending_confirmation = dict(staged)
                     ctx.needs_confirmation["student_full_name"] = dict(staged)
 
+        if (
+            (strict_on or intl_on)
+            and isinstance(prior_pending, dict)
+            and getattr(ctx, "pending_confirmation", None) == prior_pending
+        ):
+            p_field_hygiene = str(prior_pending.get("field") or "")
+            if (
+                p_field_hygiene in rejected_reasons
+                and rejected_reasons[p_field_hygiene] not in {
+                    "possible_typo",
+                    "pending_confirmation_active",
+                    "evidence_not_in_message",
+                    "value_not_stated_by_parent",
+                }
+            ) or p_field_hygiene in diff:
+                ctx.pending_confirmation = None
+                ctx.needs_confirmation.pop(p_field_hygiene, None)
+
         pending_conf = getattr(ctx, "pending_confirmation", None)
         has_pending_conf = False
         if isinstance(pending_conf, dict) and pending_conf.get("value"):
@@ -3051,6 +3467,13 @@ class ChatbotService:
             ):
                 has_pending_conf = True
             elif (
+                pc_reason == "possible_existing_child"
+                and pc_field == "student_full_name"
+                and session.current_topic in {"welcome", "student_details"}
+                and not app_data.get("student_full_name")
+            ):
+                has_pending_conf = True
+            elif (
                 pc_reason == "possible_typo"
                 and pc_field in {"nationality", "date_of_birth"}
                 and app_data.get(pc_field) != pending_conf.get("value")
@@ -3058,6 +3481,12 @@ class ChatbotService:
                 has_pending_conf = True
             elif (
                 pc_reason == "phone_country_differs_from_nationality"
+                and pc_field == "emergency_contact_phone"
+                and app_data.get("emergency_contact_phone") != pending_conf.get("value")
+            ):
+                has_pending_conf = True
+            elif (
+                pc_reason == "phone_region_mismatch"
                 and pc_field == "emergency_contact_phone"
                 and app_data.get("emergency_contact_phone") != pending_conf.get("value")
             ):
@@ -3107,8 +3536,19 @@ class ChatbotService:
 
         if has_pending_conf:
             app_data["_pending_confirmation"] = dict(pending_conf)
+            app_data.pop("_single_word_name_candidate", None)
         else:
             app_data.pop("_pending_confirmation", None)
+            cand_out = getattr(ctx, "single_word_name_candidate", None)
+            if (
+                strict_on
+                and not app_data.get("student_full_name")
+                and isinstance(cand_out, dict)
+                and cand_out.get("value")
+            ):
+                app_data["_single_word_name_candidate"] = dict(cand_out)
+            else:
+                app_data.pop("_single_word_name_candidate", None)
 
         if isinstance(app_data.get("_pending_confirmation"), dict):
             _set_awaiting_field(
@@ -3203,6 +3643,7 @@ class ChatbotService:
             app_data = dict(session.application_data or {})
             app_data["_skip_child_match"] = True
             app_data.pop("_pending_confirmation", None)
+            app_data.pop("_single_word_name_candidate", None)
             _set_awaiting_field(app_data, "student_full_name")
             session.application_data = app_data
             session.current_topic = "student_details"
@@ -3508,6 +3949,7 @@ class ChatbotService:
                     app_data.pop(target_field, None)
                     if target_field == "student_full_name":
                         app_data.pop("_pending_confirmation", None)
+                        app_data.pop("_single_word_name_candidate", None)
                     tracked_rc = app_data.get("_rejected_corrections")
                     if isinstance(tracked_rc, dict) and target_field in tracked_rc:
                         tracked_rc = dict(tracked_rc)
@@ -3564,14 +4006,93 @@ class ChatbotService:
                     await trace_persistence(self.db, "chatbot_session_flush")
                     return self._session_to_response(session)
 
-        matched_child = self._match_child_by_name(session, message)
-        if matched_child and session.current_topic in ("welcome", "student_details"):
-            app_data = dict(session.application_data or {})
-            app_data.pop("_skip_child_match", None)
-            session.application_data = app_data
-            session.conversation_history = history
-            await trace_persistence(self.db, "chatbot_session_flush")
-            return await self.select_child(session.id, session.parent_id, matched_child["id"])
+        strict_on_turn = bool(getattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", False))
+        possible_existing_child_signal: dict[str, Any] | None = None
+        if strict_on_turn and session.current_topic in ("welcome", "student_details"):
+            app_data_curr = dict(session.application_data or {})
+            children_curr = app_data_curr.get("_children") or []
+            pending_curr = app_data_curr.get("_pending_confirmation")
+            if (
+                isinstance(pending_curr, dict)
+                and pending_curr.get("reason") == "possible_existing_child"
+            ):
+                child_reply = classify_child_match_reply(
+                    message,
+                    str(pending_curr.get("child_name", "")),
+                    str(pending_curr.get("value", "")),
+                )
+                if child_reply == "same_child":
+                    idx = pending_curr.get("child_index")
+                    if (
+                        isinstance(idx, int)
+                        and 0 <= idx < len(children_curr)
+                        and _name_key(children_curr[idx].get("name"))
+                        == _name_key(pending_curr.get("child_name"))
+                    ):
+                        app_data_curr.pop("_pending_confirmation", None)
+                        app_data_curr.pop("_single_word_name_candidate", None)
+                        app_data_curr.pop("_skip_child_match", None)
+                        session.application_data = app_data_curr
+                        session.conversation_history = history
+                        await trace_persistence(self.db, "chatbot_session_flush")
+                        return await self.select_child(
+                            session.id, session.parent_id, children_curr[idx]["id"]
+                        )
+                elif child_reply != "new_child" and children_curr:
+                    m = match_saved_child(children_curr, message)
+                    if m and m["match_type"] == "exact":
+                        app_data_curr.pop("_pending_confirmation", None)
+                        app_data_curr.pop("_single_word_name_candidate", None)
+                        app_data_curr.pop("_skip_child_match", None)
+                        session.application_data = app_data_curr
+                        session.conversation_history = history
+                        await trace_persistence(self.db, "chatbot_session_flush")
+                        return await self.select_child(
+                            session.id, session.parent_id, m["child"]["id"]
+                        )
+                    if m and m["match_type"] == "partial":
+                        possible_existing_child_signal = {
+                            "index": m["index"],
+                            "display_name": m["display_name"],
+                            "typed_name": m["typed_name"],
+                        }
+            elif children_curr:
+                msg_lower_child = message.lower()
+                apply_phrases = (
+                    "apply for", "apply to", "want to apply", "like to apply", "enroll", "enrol",
+                )
+                explicitly_requesting = any(p in msg_lower_child for p in apply_phrases)
+                eligible = (
+                    (not app_data_curr.get("_skip_child_match") or explicitly_requesting)
+                    and (not _app_fields(app_data_curr).get("student_full_name") or explicitly_requesting)
+                )
+                if eligible:
+                    m = match_saved_child(children_curr, message)
+                    if m and m["match_type"] == "exact":
+                        app_data_curr.pop("_pending_confirmation", None)
+                        app_data_curr.pop("_single_word_name_candidate", None)
+                        app_data_curr.pop("_skip_child_match", None)
+                        session.application_data = app_data_curr
+                        session.conversation_history = history
+                        await trace_persistence(self.db, "chatbot_session_flush")
+                        return await self.select_child(
+                            session.id, session.parent_id, m["child"]["id"]
+                        )
+                    if m and m["match_type"] == "partial":
+                        possible_existing_child_signal = {
+                            "index": m["index"],
+                            "display_name": m["display_name"],
+                            "typed_name": m["typed_name"],
+                        }
+        else:
+            matched_child = self._match_child_by_name(session, message)
+            if matched_child and session.current_topic in ("welcome", "student_details"):
+                app_data = dict(session.application_data or {})
+                app_data.pop("_skip_child_match", None)
+                session.application_data = app_data
+                session.conversation_history = history
+                await trace_persistence(self.db, "chatbot_session_flush")
+                return await self.select_child(session.id, session.parent_id, matched_child["id"])
 
         affirmative_replies = {
             "yes", "yeah", "yep", "yup", "y", "sure", "ok", "okay", "correct",
@@ -3587,7 +4108,11 @@ class ChatbotService:
         }
         msg_lower_stripped = message.strip().lower().rstrip(".!")
         pending_age_warning = _has_pending_age_grade_warning(session.application_data)
-        has_pending_confirmation = bool((session.application_data or {}).get("_pending_confirmation"))
+        has_pending_confirmation = bool(
+            (session.application_data or {}).get("_pending_confirmation")
+            or possible_existing_child_signal
+            or (strict_on_turn and (session.application_data or {}).get("_single_word_name_candidate"))
+        )
         if not pending_age_warning and not has_pending_confirmation and msg_lower_stripped in affirmative_replies and session.current_topic in TOPIC_FIELDS:
             app_data = dict(session.application_data or {})
             validated_fields = _app_fields(app_data)
@@ -3744,6 +4269,7 @@ class ChatbotService:
                 allow_bare_name=allow_bare_student_name,
                 awaiting_field=awaiting_field,
                 failed_providers=turn_failed_providers,
+                possible_existing_child=possible_existing_child_signal,
             )
             if agent_response is not None:
                 return agent_response
@@ -3956,9 +4482,18 @@ class ChatbotService:
 
         app_data = dict(session.application_data or {})
         fields_before_turn = _app_fields(app_data)
+        extracted_candidates = dict(llm_result.get("extracted_fields") or {})
+        if (
+            awaiting_field == "previous_marks"
+            and "previous_school_name" in extracted_candidates
+            and is_bare_numeric_value(extracted_candidates["previous_school_name"])
+            and not re.search(r"(?i)\bschool\b", message)
+        ):
+            rerouted_val = extracted_candidates.pop("previous_school_name")
+            extracted_candidates.setdefault("previous_marks", rerouted_val)
         app_data, rejected = trace_validated_merge(merge_validated_fields,
             app_data,
-            llm_result.get("extracted_fields") or {},
+            extracted_candidates,
             raw_input=message,
             allow_bare_name=allow_bare_student_name,
         )

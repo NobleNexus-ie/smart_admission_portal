@@ -498,3 +498,34 @@ def test_intl_phone_datasets_mocked_and_cli_help(monkeypatch):
 
     assert "--intl-phone-validation" in ae._parser().format_help()
     assert "--intl-phone-validation" in me._parser().format_help()
+
+
+# ---- 11. UK Ofcom reserved/drama range intentionally invalid ----
+def test_uk_ofcom_drama_range_documented_invalid_for_region(monkeypatch):
+    """Document that 07700 900982 is in UK Ofcom's reserved drama range
+    (07700 900000-900999): libphonenumber marks is_possible=True and is_valid=False.
+    We intentionally keep is_valid_number strict for production numbers.
+    """
+    import phonenumbers
+
+    monkeypatch.setattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", True)
+
+    parsed = phonenumbers.parse("07700 900982", "GB")
+    assert phonenumbers.is_possible_number(parsed) is True
+    assert phonenumbers.is_valid_number(parsed) is False
+
+    for raw in ("07700 900982", "+44 7700 900982"):
+        res = extract_and_validate_intl_phone(raw, nationality="British")
+        assert res.status == "phone_invalid_for_region", f"{raw!r} -> {res}"
+        assert res.reason == "phone_invalid_for_region"
+        assert res.e164 is None
+
+    vf = validate_field("emergency_contact_phone", "07700 900982", nationality="British")
+    assert not vf.valid
+    assert vf.reason == "phone_invalid_for_region"
+
+    # Real UK numbers remain valid (is_valid_number is NOT weakened)
+    for real_uk in ("+44 20 7946 0958", "+44 7400 123456"):
+        res_ok = extract_and_validate_intl_phone(real_uk, nationality="British")
+        assert res_ok.status == "valid", f"{real_uk!r} -> {res_ok}"
+

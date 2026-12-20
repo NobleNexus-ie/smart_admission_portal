@@ -25,12 +25,18 @@ from app.services.chatbot_validation import (
     _name_key,
     check_grade_age_fit,
     check_phone_nationality_country_mismatch,
+    check_phone_region_mismatch,
+    classify_single_word_name_reply,
+    extract_and_validate_intl_phone,
     extract_grade_mentions,
+    format_spelled_date,
     has_ambiguous_numeric_date,
+    is_bare_numeric_value,
     is_decline_marker,
     is_greeting_or_chitchat_only,
     is_pending_confirmation_declined,
     is_phone_country_confirmation,
+    is_phone_region_confirmation,
     is_single_word_name,
     is_single_word_name_confirmation,
     merge_validated_fields,
@@ -72,6 +78,7 @@ class AgentContext:
     failed_providers: dict[str, str] = field(default_factory=dict)  # this turn: provider -> failure_category
     confirm_single_word_name: bool = False
     strict_field_validation: bool = False
+    intl_phone_validation: bool = False
     pending_confirmation: dict[str, Any] | None = None
     needs_confirmation: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_assistant_message: str = ""
@@ -79,6 +86,24 @@ class AgentContext:
     fields_updated_this_turn: bool = False
     propose_fields_called: bool = False
     safety_net_candidates: dict[str, str] = field(default_factory=dict)
+    pre_model_finding: dict[str, Any] | None = None
+    single_word_name_candidate: dict[str, Any] | None = None
+    possible_existing_child: dict[str, Any] | None = None
+    turn_signal_subject: str = ""
+    skip_child_match: bool = False
+
+
+def _enrich_typo_candidates(field_name: str, cands: list[str]) -> list[str]:
+    """Return spelled display forms for date_of_birth ISO typo candidates."""
+    if field_name != "date_of_birth":
+        return []
+    out: list[str] = []
+    for c in cands:
+        try:
+            out.append(format_spelled_date(str(c)))
+        except ValueError:
+            continue
+    return out
 
 
 def _err(code: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -120,7 +145,11 @@ OptionalFieldName = Literal[
 AGENT_TOPIC_ORDER = ["welcome", "student_details", "academic_history", "additional_info", "review"]
 _GROUNDED_TEXT_FIELDS = {"student_full_name", "emergency_contact_name", "previous_school_name"}
 _DECLINED = "None"  # legacy marker for a declined optional field
-_TYPO_OR_PHONE_CONFIRM_REASONS = frozenset({"possible_typo", "phone_country_differs_from_nationality"})
+_TYPO_OR_PHONE_CONFIRM_REASONS = frozenset({
+    "possible_typo",
+    "phone_country_differs_from_nationality",
+    "phone_region_mismatch",
+})
 _DECLINE_OR_NEGATIVE_TOKENS = frozenset({"no", "none", "skip", "nope", "nah"})
 
 
@@ -133,6 +162,28 @@ def _confirming_pending_value(
 ) -> str | None:
     """Return the confirmed value if ``proposed_value`` confirms ``ctx.pending_confirmation``."""
     pending = ctx.pending_confirmation
+    if (
+        ctx.strict_field_validation
+        and ctx.confirm_single_word_name
+        and ctx.topic in {"welcome", "student_details"}
+        and field_name == "student_full_name"
+    ):
+        if (
+            isinstance(pending, dict)
+            and pending.get("field") == field_name
+            and pending.get("reason") == "single_word_name"
+            and _name_key(proposed_value) == _name_key(pending.get("value"))
+            and classify_single_word_name_reply(ctx.user_message, str(pending.get("value", ""))) == "affirmative"
+        ):
+            return str(pending.get("value", ""))
+        cand = ctx.single_word_name_candidate
+        if (
+            pending is None
+            and isinstance(cand, dict)
+            and _name_key(proposed_value) == _name_key(cand.get("value"))
+            and classify_single_word_name_reply(ctx.user_message, str(cand.get("value", ""))) == "affirmative"
+        ):
+            return str(cand.get("value", ""))
     if not isinstance(pending, dict) or pending.get("field") != field_name:
         return None
     reason = pending.get("reason")
@@ -163,15 +214,59 @@ def _confirming_pending_value(
         proposed_digits = re.sub(r"\D", "", proposed_value)
         if pending_digits and proposed_digits == pending_digits:
             return str(pending.get("value", ""))
+    if (
+        reason == "phone_region_mismatch"
+        and ctx.intl_phone_validation
+        and field_name == "emergency_contact_phone"
+        and is_phone_region_confirmation(ctx.user_message, pending)
+    ):
+        pending_e164 = str(pending.get("value", "")).strip()
+        pending_digits = re.sub(r"\D", "", pending_e164)
+        proposed_digits = re.sub(r"\D", "", proposed_value)
+        proposed_ext = extract_and_validate_intl_phone(
+            proposed_value, nationality=ctx.fields.get("nationality")
+        )
+        if (
+            (proposed_ext.e164 and proposed_ext.e164 == pending_e164)
+            or (pending_digits and proposed_digits == pending_digits)
+            or not proposed_digits
+            or (len(proposed_digits) < 7 and pending_digits.endswith(proposed_digits))
+        ):
+            return pending_e164
     return None
 
 
-def _grounded(field_name: str, value: str, message: str) -> bool:
+def _grounded(
+    field_name: str,
+    value: str,
+    message: str,
+    *,
+    intl_phone: bool = False,
+    nationality: str | None = None,
+) -> bool:
     """Parent-supplied names/phones/grades must literally match what the parent stated."""
     if field_name in _GROUNDED_TEXT_FIELDS:
         msg = _norm(message)
         return all(tok in msg for tok in _norm(value).split())
     if field_name == "emergency_contact_phone":
+        if intl_phone:
+            msg_ext = extract_and_validate_intl_phone(message, nationality=nationality)
+            val_ext = extract_and_validate_intl_phone(value, nationality=nationality)
+            if msg_ext.e164:
+                if val_ext.e164:
+                    return val_ext.e164 == msg_ext.e164
+                val_digits = re.sub(r"\D", "", value)
+                return (
+                    len(val_digits) >= 4
+                    and val_digits[-7:] in re.sub(r"\D", "", message)
+                )
+            msg_digits = re.sub(r"\D", "", message)
+            val_digits = re.sub(r"\D", "", value)
+            if val_digits and not msg_digits:
+                return False
+            if val_digits and msg_digits:
+                return val_digits in msg_digits or msg_digits in val_digits
+            return _norm(value) in _norm(message)
         return re.sub(r"\D", "", value)[-10:] in re.sub(r"\D", "", message)
     if field_name == "grade_applying_for":
         if grade_input_issue_from_message(message):
@@ -239,6 +334,11 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
         }
     if ctx.turn_signal:
         snap["turn_signal"] = ctx.turn_signal
+    if isinstance(ctx.possible_existing_child, dict):
+        snap["possible_existing_child"] = {
+            "index": ctx.possible_existing_child.get("index"),
+            "display_name": ctx.possible_existing_child.get("display_name"),
+        }
     return snap
 
 
@@ -369,8 +469,17 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         Never substitute nearby countries; handle possible_typo and phone_country_differs_from_nationality via needs_confirmation."""
         try:
             ctx.propose_fields_called = True
+            proposed_fields = dict(fields)
+            if (
+                ctx.awaiting_field == "previous_marks"
+                and "previous_school_name" in proposed_fields
+                and is_bare_numeric_value(proposed_fields["previous_school_name"])
+                and not re.search(r"(?i)\bschool\b", ctx.user_message)
+            ):
+                rerouted_val = proposed_fields.pop("previous_school_name")
+                proposed_fields.setdefault("previous_marks", rerouted_val)
             if is_greeting_or_chitchat_only(ctx.user_message):
-                for name, val in fields.items():
+                for name, val in proposed_fields.items():
                     ctx.rejections[name] = "greeting_only"
                     ctx.rejected_attempts[name] = str(val)
                 return {
@@ -383,8 +492,8 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     },
                 }
             pending_conf_only = False
-            if len(fields) == 1:
-                only_name, only_val = next(iter(fields.items()))
+            if len(proposed_fields) == 1:
+                only_name, only_val = next(iter(proposed_fields.items()))
                 pending_conf_only = (
                     _confirming_pending_value(ctx, str(only_name), str(only_val)) is not None
                 )
@@ -394,7 +503,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 ev_norm == msg_norm if len(ev_norm) < 2 else ev_norm in msg_norm
             )
             if not pending_conf_only and not evidence_ok:
-                for name, val in fields.items():
+                for name, val in proposed_fields.items():
                     ctx.rejections[name] = "evidence_not_in_message"
                     ctx.rejected_attempts[name] = str(val)
                 return {"ok": False, "accepted": {}, "rejected": dict(ctx.rejections),
@@ -417,7 +526,29 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 if active_strict_pending is not None
                 else ""
             )
-            for name, value in fields.items():
+            for name, value in proposed_fields.items():
+                if (
+                    ctx.strict_field_validation
+                    and name == "student_full_name"
+                    and ctx.turn_signal == "possible_existing_child"
+                    and isinstance(ctx.possible_existing_child, dict)
+                ):
+                    ctx.needs_confirmation["student_full_name"] = {
+                        "field": "student_full_name",
+                        "reason": "possible_existing_child",
+                        "index": ctx.possible_existing_child.get("index"),
+                        "display_name": ctx.possible_existing_child.get("display_name"),
+                    }
+                    continue
+                if (
+                    ctx.strict_field_validation
+                    and name == "student_full_name"
+                    and isinstance(ctx.pending_confirmation, dict)
+                    and ctx.pending_confirmation.get("reason") == "possible_existing_child"
+                    and _name_key(value) != _name_key(ctx.pending_confirmation.get("value"))
+                ):
+                    ctx.pending_confirmation = None
+                    ctx.needs_confirmation.pop("student_full_name", None)
                 if active_strict_pending is not None:
                     if name != strict_pending_field:
                         rejected[name] = "pending_confirmation_active"
@@ -453,7 +584,13 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     ctx.rejected_attempts[name] = str(value)
                 elif confirmed_val is not None:
                     grounded_confirming[name] = confirmed_val
-                elif not _grounded(name, str(value), ctx.user_message):
+                elif not _grounded(
+                    name,
+                    str(value),
+                    ctx.user_message,
+                    intl_phone=ctx.intl_phone_validation,
+                    nationality=ctx.fields.get("nationality"),
+                ):
                     rejected[name] = "value_not_stated_by_parent"
                     ctx.rejected_attempts[name] = str(value)
                 else:
@@ -472,11 +609,29 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     if name in merge_rej:
                         rejected[name] = merge_rej[name][1]
                         ctx.rejected_attempts[name] = raw_val
-                        vr_extra = validate_field(name, raw_val, raw_input=raw_input_for_group)
+                        vr_extra = (
+                            validate_field(
+                                name,
+                                raw_val,
+                                raw_input=raw_input_for_group,
+                                nationality=ctx.fields.get("nationality"),
+                            )
+                            if name == "emergency_contact_phone"
+                            else validate_field(name, raw_val, raw_input=raw_input_for_group)
+                        )
                         if vr_extra.details:
                             rejection_details[name] = dict(vr_extra.details)
                         continue
-                    vr = validate_field(name, raw_val, raw_input=raw_input_for_group)
+                    vr = (
+                        validate_field(
+                            name,
+                            raw_val,
+                            raw_input=raw_input_for_group,
+                            nationality=ctx.fields.get("nationality"),
+                        )
+                        if name == "emergency_contact_phone"
+                        else validate_field(name, raw_val, raw_input=raw_input_for_group)
+                    )
                     merged_val = merged.get(name)
                     if vr.valid and merged_val == vr.value:
                         ctx.fields[name] = str(merged_val)
@@ -499,12 +654,19 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 ):
                     accepted_name = accepted["student_full_name"]
                     pending_match = "student_full_name" in grounded_confirming
-                    if is_single_word_name(accepted_name) and not pending_match:
+                    prior_cand = ctx.single_word_name_candidate if ctx.strict_field_validation else None
+                    retyped_same_cand = (
+                        isinstance(prior_cand, dict)
+                        and _name_key(prior_cand.get("value")) == _name_key(accepted_name)
+                    )
+                    if is_single_word_name(accepted_name) and not pending_match and not retyped_same_cand:
                         if before_call.get("student_full_name"):
                             ctx.fields["student_full_name"] = before_call["student_full_name"]
                         else:
                             ctx.fields.pop("student_full_name", None)
                         accepted.pop("student_full_name", None)
+                        if ctx.strict_field_validation:
+                            ctx.single_word_name_candidate = None
                         pending_entry = {
                             "field": "student_full_name",
                             "value": accepted_name,
@@ -516,6 +678,8 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == "student_full_name":
                             ctx.pending_confirmation = None
                         ctx.needs_confirmation.pop("student_full_name", None)
+                        if ctx.strict_field_validation:
+                            ctx.single_word_name_candidate = None
 
                 if ctx.strict_field_validation:
                     for typo_field in ("nationality", "date_of_birth"):
@@ -529,7 +693,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                                 pending_entry = {
                                     "field": typo_field,
                                     "value": str(cands[0]),
-                                    "raw_value": grounded.get(typo_field, str(fields.get(typo_field, ""))),
+                                    "raw_value": grounded.get(typo_field, str(proposed_fields.get(typo_field, ""))),
                                     "candidates": cands[:3],
                                     "reason": "possible_typo",
                                 }
@@ -540,34 +704,70 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                                 ctx.pending_confirmation = None
                             ctx.needs_confirmation.pop(typo_field, None)
 
-                    if "emergency_contact_phone" in accepted:
-                        if "emergency_contact_phone" in grounded_confirming:
+                if ctx.intl_phone_validation and "emergency_contact_phone" in accepted:
+                    if (
+                        "emergency_contact_phone" in grounded_confirming
+                        or accepted["emergency_contact_phone"] == before_call.get("emergency_contact_phone")
+                    ):
+                        if (
+                            isinstance(ctx.pending_confirmation, dict)
+                            and ctx.pending_confirmation.get("field") == "emergency_contact_phone"
+                        ):
+                            ctx.pending_confirmation = None
+                        ctx.needs_confirmation.pop("emergency_contact_phone", None)
+                    else:
+                        mismatch = check_phone_region_mismatch(
+                            accepted["emergency_contact_phone"], ctx.fields.get("nationality")
+                        )
+                        if mismatch is not None:
+                            if before_call.get("emergency_contact_phone"):
+                                ctx.fields["emergency_contact_phone"] = before_call["emergency_contact_phone"]
+                            else:
+                                ctx.fields.pop("emergency_contact_phone", None)
+                            accepted.pop("emergency_contact_phone", None)
+                            pending_entry = {
+                                "field": "emergency_contact_phone",
+                                "value": mismatch["e164"],
+                                "reason": "phone_region_mismatch",
+                                **mismatch,
+                            }
+                            ctx.pending_confirmation = pending_entry
+                            ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
+                        else:
+                            if (
+                                isinstance(ctx.pending_confirmation, dict)
+                                and ctx.pending_confirmation.get("field") == "emergency_contact_phone"
+                            ):
+                                ctx.pending_confirmation = None
+                            ctx.needs_confirmation.pop("emergency_contact_phone", None)
+                elif ctx.strict_field_validation and "emergency_contact_phone" in accepted:
+                    if "emergency_contact_phone" in grounded_confirming:
+                        if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == "emergency_contact_phone":
+                            ctx.pending_confirmation = None
+                        ctx.needs_confirmation.pop("emergency_contact_phone", None)
+                    else:
+                        phone_val = accepted["emergency_contact_phone"]
+                        mismatch = check_phone_nationality_country_mismatch(
+                            phone_val, ctx.fields.get("nationality")
+                        )
+                        if mismatch is not None:
+                            if before_call.get("emergency_contact_phone"):
+                                ctx.fields["emergency_contact_phone"] = before_call["emergency_contact_phone"]
+                            else:
+                                ctx.fields.pop("emergency_contact_phone", None)
+                            accepted.pop("emergency_contact_phone", None)
+                            pending_entry = {
+                                "field": "emergency_contact_phone",
+                                "value": phone_val,
+                                "reason": "phone_country_differs_from_nationality",
+                                **mismatch,
+                            }
+                            ctx.pending_confirmation = pending_entry
+                            ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
+                        else:
                             if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == "emergency_contact_phone":
                                 ctx.pending_confirmation = None
                             ctx.needs_confirmation.pop("emergency_contact_phone", None)
-                        else:
-                            phone_val = accepted["emergency_contact_phone"]
-                            mismatch = check_phone_nationality_country_mismatch(
-                                phone_val, ctx.fields.get("nationality")
-                            )
-                            if mismatch is not None:
-                                if before_call.get("emergency_contact_phone"):
-                                    ctx.fields["emergency_contact_phone"] = before_call["emergency_contact_phone"]
-                                else:
-                                    ctx.fields.pop("emergency_contact_phone", None)
-                                accepted.pop("emergency_contact_phone", None)
-                                pending_entry = {
-                                    "field": "emergency_contact_phone",
-                                    "value": phone_val,
-                                    "reason": "phone_country_differs_from_nationality",
-                                    **mismatch,
-                                }
-                                ctx.pending_confirmation = pending_entry
-                                ctx.needs_confirmation["emergency_contact_phone"] = dict(pending_entry)
-                            else:
-                                if isinstance(ctx.pending_confirmation, dict) and ctx.pending_confirmation.get("field") == "emergency_contact_phone":
-                                    ctx.pending_confirmation = None
-                                ctx.needs_confirmation.pop("emergency_contact_phone", None)
 
                 dob, grade = ctx.fields.get("date_of_birth"), ctx.fields.get("grade_applying_for")
                 if dob and grade and get_settings().AGE_GRADE_MODE == "block":
@@ -580,7 +780,21 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                             ctx.fields.pop(bad, None)
                         accepted.pop(bad, None)
                         rejected[bad] = "age_grade_mismatch"
-                        ctx.rejected_attempts[bad] = grounded.get(bad, str(fields.get(bad, "")))
+                        ctx.rejected_attempts[bad] = grounded.get(bad, str(proposed_fields.get(bad, "")))
+
+                if (ctx.strict_field_validation or ctx.intl_phone_validation) and isinstance(ctx.pending_confirmation, dict):
+                    pc_field = str(ctx.pending_confirmation.get("field") or "")
+                    if pc_field in rejected and rejected[pc_field] not in {
+                        "possible_typo",
+                        "pending_confirmation_active",
+                        "evidence_not_in_message",
+                        "value_not_stated_by_parent",
+                    }:
+                        ctx.pending_confirmation = None
+                        ctx.needs_confirmation.pop(pc_field, None)
+                    elif pc_field in accepted:
+                        ctx.pending_confirmation = None
+                        ctx.needs_confirmation.pop(pc_field, None)
 
             if accepted:
                 ctx.fields_updated_this_turn = True
@@ -601,11 +815,42 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 **snap,
             }
             if rejection_details:
-                out["rejection_details"] = rejection_details
+                out_details = {k: dict(v) for k, v in rejection_details.items()}
+                if ctx.strict_field_validation and rejected.get("date_of_birth") == "possible_typo":
+                    dob_det = out_details.get("date_of_birth")
+                    if isinstance(dob_det, dict) and dob_det.get("candidates"):
+                        disp = _enrich_typo_candidates("date_of_birth", list(dob_det["candidates"]))
+                        if disp:
+                            dob_det["candidates_display"] = disp
+                out["rejection_details"] = out_details
             if ctx.needs_confirmation:
-                out["needs_confirmation"] = {
+                out_needs = {
                     k: dict(v) for k, v in ctx.needs_confirmation.items()
                 }
+                if (
+                    ctx.strict_field_validation
+                    and rejected.get("date_of_birth") == "possible_typo"
+                    and isinstance(out_needs.get("date_of_birth"), dict)
+                ):
+                    dob_nc = out_needs["date_of_birth"]
+                    disp = _enrich_typo_candidates("date_of_birth", list(dob_nc.get("candidates") or []))
+                    if disp:
+                        dob_nc["display_value"] = disp[0]
+                        dob_nc["candidates_display"] = disp
+                out["needs_confirmation"] = out_needs
+            if (
+                ctx.strict_field_validation
+                and rejected.get("date_of_birth") == "possible_typo"
+                and isinstance(out.get("pending_confirmation"), dict)
+                and out["pending_confirmation"].get("field") == "date_of_birth"
+                and out["pending_confirmation"].get("reason") == "possible_typo"
+            ):
+                pc_copy = dict(out["pending_confirmation"])
+                disp = _enrich_typo_candidates("date_of_birth", list(pc_copy.get("candidates") or []))
+                if disp:
+                    pc_copy["display_value"] = disp[0]
+                    pc_copy["candidates_display"] = disp
+                out["pending_confirmation"] = pc_copy
             return out
         except Exception:  # noqa: BLE001
             logger.exception("propose_fields failed")
