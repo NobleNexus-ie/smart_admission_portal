@@ -164,6 +164,11 @@ STATE_PROMPT_TEMPLATES: dict[str, str] = {
         "AWAITING FIELD: {awaiting_field}\n"
         "Already filled/declined in {topic} (do not re-propose unless explicitly corrected): {filled_in_topic}"
     ),
+    "edit_field_hint": (
+        "If the parent asks to change or re-enter an already-saved field without giving the new value yet "
+        "(e.g. date_of_birth, gender, emergency_contact_phone), call propose_fields with fields={}, "
+        "edit_field=<field_name>, and their quote as evidence, then ask for the new value."
+    ),
 }
 
 
@@ -349,6 +354,11 @@ def _state_prompt(ctx: AgentContext):
                 )
             parts.append(STATE_PROMPT_TEMPLATES["strict_validation_hint"])
             parts.append(STATE_PROMPT_TEMPLATES["strict_reply_rules"])
+            if any(
+                snap["fields"].get(f)
+                for f in ("date_of_birth", "gender", "emergency_contact_phone")
+            ):
+                parts.append(STATE_PROMPT_TEMPLATES["edit_field_hint"])
             has_typo_context = (
                 (
                     isinstance(ctx.pending_confirmation, dict)
@@ -480,6 +490,46 @@ def _text(message: Any) -> str:
     )
 
 
+def _unsynced_prior_history(
+    existing_msgs: list[Any], prior_history: list[dict[str, Any]]
+) -> list[Any]:
+    """Return prior_history entries appended out-of-band after the checkpointer's last turn."""
+    if not existing_msgs:
+        return memory.history_to_messages(prior_history)
+    existing_pairs: list[tuple[str, str]] = []
+    for m in existing_msgs:
+        if isinstance(m, HumanMessage):
+            existing_pairs.append(("user", _text(m).strip()))
+        elif isinstance(m, AIMessage) and not m.tool_calls and _text(m).strip():
+            existing_pairs.append(("assistant", _text(m).strip()))
+    prior_entries = [
+        e for e in (prior_history or []) if e.get("role") in ("user", "assistant")
+    ]
+    prior_pairs = [
+        (str(e["role"]), str(e.get("content") or "").strip()) for e in prior_entries
+    ]
+    if not existing_pairs:
+        return memory.history_to_messages(prior_entries)
+
+    last_pair = existing_pairs[-1]
+    prev_pair = existing_pairs[-2] if len(existing_pairs) >= 2 else None
+    fallback_end: int | None = None
+    matched_end: int | None = None
+    for i in range(len(prior_pairs) - 1, -1, -1):
+        if prior_pairs[i] != last_pair:
+            continue
+        if prev_pair is not None and i >= 1 and prior_pairs[i - 1] == prev_pair:
+            matched_end = i + 1
+            break
+        if fallback_end is None:
+            fallback_end = i + 1
+    if matched_end is None:
+        matched_end = fallback_end
+    if matched_end is None:
+        return []
+    return memory.history_to_messages(prior_entries[matched_end:])
+
+
 def _collect_turn_telemetry(
     messages_slice: list[Any],
     *,
@@ -590,6 +640,7 @@ async def run_agent_turn(
         ctx.propose_fields_called,
         copy.deepcopy(ctx.single_word_name_candidate),
         ctx.skip_child_match,
+        ctx.edit_field,
     )
     setattr(ctx, "_turn_snapshot", snapshot)
     setattr(ctx, "_limit_hit", False)
@@ -600,14 +651,16 @@ async def run_agent_turn(
         agent_mode=effective_mode,
         model=model_name,
     ):
-        if await memory.thread_is_empty(agent, config):
-            messages.extend(memory.history_to_messages(prior_history))
+        state = await agent.aget_state(config)
+        existing_msgs = list((state.values or {}).get("messages") or [])
+        synced_prior = _unsynced_prior_history(existing_msgs, prior_history)
+        messages.extend(synced_prior)
         messages.append(HumanMessage(content=ctx.user_message))
 
-        before = len((await agent.aget_state(config)).values.get("messages", []))
-        setattr(ctx, "_turn_start_idx", before)
+        turn_start = len(existing_msgs) + len(synced_prior)
+        setattr(ctx, "_turn_start_idx", turn_start)
         out = await agent.ainvoke({"messages": messages}, config)
-    new = out["messages"][before:]  # seeded history, this turn's human message, then the agent's output
+    new = out["messages"][turn_start:]  # this turn's human message, then the agent's output
 
     tool_names = [
         tc["name"]
@@ -632,6 +685,7 @@ async def run_agent_turn(
         ctx.propose_fields_called = bool(snapshot[6])
         ctx.single_word_name_candidate = copy.deepcopy(snapshot[7])
         ctx.skip_child_match = bool(snapshot[8])
+        ctx.edit_field = snapshot[9]
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()

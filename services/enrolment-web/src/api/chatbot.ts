@@ -35,6 +35,18 @@ export interface RejectedCorrection {
   reason?: string;
 }
 
+export interface PendingConfirmation {
+  field: string;
+  value: string;
+  reason: string;
+  e164?: string;
+  phone_region?: string;
+  phone_country_code?: string;
+  nationality?: string;
+  nationality_region?: string;
+  nationality_country_code?: string;
+}
+
 export interface ChatbotResponse {
   session_id: string;
   message: string;
@@ -46,6 +58,8 @@ export interface ChatbotResponse {
   missing_mandatory: string[];
   missing_optional: string[];
   awaiting_field?: string | null;
+  edit_field?: string | null;
+  pending_confirmation?: PendingConfirmation | null;
   children: ChildOption[];
   selected_school_ids: string[];
   already_submitted_school_ids: string[];

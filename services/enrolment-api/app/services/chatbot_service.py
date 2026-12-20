@@ -135,6 +135,7 @@ _INTERNAL_KEYS = {
     "_age_grade_warning",
     "_rejected_corrections",
     "_awaiting_field",
+    "_edit_field",
     "_pending_confirmation",
     "_single_word_name_candidate",
 }
@@ -531,6 +532,13 @@ class ChatbotExtraction(BaseModel):
         default=False,
         description="True when ALL required fields for the current topic are collected",
     )
+    edit_field: ExtractedFieldName | None = Field(
+        default=None,
+        description=(
+            "Field name if the parent asked to change or re-enter a previously collected "
+            "field without giving the new value yet; otherwise null"
+        ),
+    )
 
     @field_validator("extracted_fields", mode="before")
     @classmethod
@@ -804,11 +812,14 @@ async def _call_langchain(messages: list[dict[str, str]], provider: str | None =
 
     result: ChatbotExtraction = await structured_llm.ainvoke(lc_messages)
 
-    return {
+    payload: dict[str, Any] = {
         "message": result.message,
         "extracted_fields": _extracted_fields_to_dict(result.extracted_fields),
         "topic_complete": result.topic_complete,
     }
+    if result.edit_field is not None:
+        payload["edit_field"] = result.edit_field
+    return payload
 
 
 _LANGCHAIN_LLM_CACHE: dict[tuple[str, str, str], Any] = {}
@@ -1288,56 +1299,6 @@ def _match_field_from_text(text: str) -> str | None:
             best_match = field_key
             best_len = len(alias)
     return best_match
-
-
-_EDIT_INTENT_RE = re.compile(
-    r"(?i)\b(?:change|update|edit|correct|fix|modify|re-?enter|redo|wrong)\b"
-)
-_POLICY_QUESTION_SKIP_RE = re.compile(
-    r"(?i)\b(?:policy|after\s+submi|deadline|document|certificate)\b"
-)
-_PICKER_FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
-    "date_of_birth": re.compile(r"(?i)\b(?:date\s+of\s+birth|birth\s*date|birthday|dob)\b"),
-    "gender": re.compile(r"(?i)\b(?:gender|sex)\b"),
-    "emergency_contact_phone": re.compile(
-        r"(?i)\b(?:emergency\s+(?:contact\s+)?phone|contact\s+phone|phone(?:\s+number)?|mobile(?:\s+number)?)\b"
-    ),
-}
-_GENDER_VALUE_RE = re.compile(r"(?i)(?<![a-z])(?:male|female|other|boy|girl)(?![a-z])")
-
-
-def _message_contains_picker_value(field: str, user_message: str) -> bool:
-    if field == "date_of_birth":
-        return bool(_DATE_LIKE_CANDIDATE_RE.search(user_message))
-    if field == "gender":
-        return bool(_GENDER_VALUE_RE.search(user_message))
-    if field == "emergency_contact_phone":
-        return len(re.sub(r"\D", "", user_message)) >= 7
-    return False
-
-
-def _requested_picker_edit_field(
-    user_message: str, saved_fields: dict[str, Any]
-) -> str | None:
-    if not user_message or not user_message.strip():
-        return None
-    if not _EDIT_INTENT_RE.search(user_message):
-        return None
-    if _POLICY_QUESTION_SKIP_RE.search(user_message):
-        return None
-    matches = [
-        field
-        for field, pattern in _PICKER_FIELD_PATTERNS.items()
-        if pattern.search(user_message)
-    ]
-    if len(matches) != 1:
-        return None
-    target = matches[0]
-    if not saved_fields.get(target):
-        return None
-    if _message_contains_picker_value(target, user_message):
-        return None
-    return target
 
 
 def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> str:
@@ -2383,6 +2344,7 @@ class ChatbotService:
         app_data = dict(session.application_data or {})
         app_data.pop("_pending_confirmation", None)
         app_data.pop("_single_word_name_candidate", None)
+        app_data.pop("_edit_field", None)
         children = app_data.get("_children") or []
 
         child = next((c for c in children if c["id"] == child_id), None)
@@ -3623,6 +3585,15 @@ class ChatbotService:
             else:
                 app_data.pop("_single_word_name_candidate", None)
 
+        raw_edit_field = getattr(ctx, "edit_field", None)
+        requested_edit_field = (
+            raw_edit_field
+            if isinstance(raw_edit_field, str)
+            and raw_edit_field in ALL_FIELDS
+            and raw_edit_field not in diff
+            else None
+        )
+        app_data.pop("_edit_field", None)
         if isinstance(app_data.get("_pending_confirmation"), dict):
             _set_awaiting_field(
                 app_data,
@@ -3647,15 +3618,12 @@ class ChatbotService:
                 )
         elif trackable_attempts or age_message:
             _set_awaiting_field(app_data, None, topic=session.current_topic)
+        elif requested_edit_field is not None:
+            app_data["_edit_field"] = requested_edit_field
+            _set_awaiting_field(app_data, requested_edit_field)
         else:
-            edit_field = (
-                _requested_picker_edit_field(user_message, after_fields)
-                if not saved_any_field
-                else None
-            )
             _set_awaiting_field(
-                app_data,
-                edit_field or _next_missing_field_for_topic(session.current_topic, app_data),
+                app_data, _next_missing_field_for_topic(session.current_topic, app_data)
             )
 
         history.append({"role": "assistant", "content": reply})
@@ -3728,6 +3696,7 @@ class ChatbotService:
             app_data["_skip_child_match"] = True
             app_data.pop("_pending_confirmation", None)
             app_data.pop("_single_word_name_candidate", None)
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, "student_full_name")
             session.application_data = app_data
             session.current_topic = "student_details"
@@ -3739,6 +3708,7 @@ class ChatbotService:
 
         if message == "__edit_details__":
             app_data = dict(session.application_data or {})
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, None)
             fields = _app_fields(app_data)
             field_list = _format_review_summary_lines(fields, prefix="• ", include_optional_tag=False)
@@ -3772,6 +3742,7 @@ class ChatbotService:
                     session.current_topic,
                 )
                 app_data = dict(session.application_data or {})
+                app_data.pop("_edit_field", None)
                 _set_awaiting_field(app_data, first_missing)
                 session.application_data = app_data
                 history.append({
@@ -3784,6 +3755,7 @@ class ChatbotService:
                 return self._session_to_response(session)
             session.current_topic = "schools"
             app_data = dict(session.application_data or {})
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, None)
             app_data["_selected_school_ids"] = []
             already_submitted_ids = await self._get_already_submitted_school_ids(session)
@@ -3878,6 +3850,7 @@ class ChatbotService:
 
             school_ids = [str(uid) for uid in parsed_school_ids]
             app_data = dict(session.application_data or {})
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, None)
             app_data["_selected_school_ids"] = school_ids
             session.application_data = app_data
@@ -3935,6 +3908,7 @@ class ChatbotService:
                 await trace_persistence(self.db, "chatbot_session_flush")
                 return self._session_to_response(session)
             app_data = dict(session.application_data or {})
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, None)
             session.application_data = app_data
             session.status = "submitted"
@@ -3955,6 +3929,7 @@ class ChatbotService:
             session.status = "active"
             session.current_topic = "schools"
             app_data = dict(session.application_data or {})
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, None)
             app_data["_selected_school_ids"] = []
             already_submitted_ids = await self._get_already_submitted_school_ids(session)
@@ -4031,6 +4006,7 @@ class ChatbotService:
                 old_val = _app_fields(app_data).get(target_field)
                 if old_val:
                     app_data.pop(target_field, None)
+                    app_data.pop("_edit_field", None)
                     if target_field == "student_full_name":
                         app_data.pop("_pending_confirmation", None)
                         app_data.pop("_single_word_name_candidate", None)
@@ -4538,6 +4514,24 @@ class ChatbotService:
                     "content": "Got it, I've kept both the date of birth and grade as entered. Your application is ready — click 'Select Schools' to continue.",
                 })
             else:
+                raw_review_edit_field = llm_result.get("edit_field")
+                review_edit_field = (
+                    raw_review_edit_field
+                    if isinstance(raw_review_edit_field, str)
+                    and raw_review_edit_field in ALL_FIELDS
+                    and raw_review_edit_field not in changed_fields
+                    else None
+                )
+                if review_edit_field is not None:
+                    app_data["_edit_field"] = review_edit_field
+                    _set_awaiting_field(app_data, review_edit_field)
+                    history.append({"role": "assistant", "content": llm_result["message"]})
+                    session.conversation_history = history
+                    session.application_data = app_data
+                    session.updated_at = datetime.now(timezone.utc)
+                    await trace_persistence(self.db, "chatbot_session_flush")
+                    _finalize_shadow(session)
+                    return self._session_to_response(session)
                 history.append({
                     "role": "assistant",
                     "content": (
@@ -4549,6 +4543,7 @@ class ChatbotService:
                         '• "update emergency phone to 9876543210"'
                     ),
                 })
+            app_data.pop("_edit_field", None)
             _set_awaiting_field(app_data, None)
             session.conversation_history = history
             session.application_data = app_data
@@ -4791,6 +4786,14 @@ class ChatbotService:
                         required_fields_complete, app_data, set(required_for_topic)
                     )
                 if all_required_done and not rejected_fields and not age_grade_warned:
+                    raw_loop_edit = llm_result.get("edit_field")
+                    if (
+                        isinstance(raw_loop_edit, str)
+                        and raw_loop_edit in ALL_FIELDS
+                        and _app_fields(app_data).get(raw_loop_edit)
+                        == fields_before_turn.get(raw_loop_edit)
+                    ):
+                        break
                     validated_now = _app_fields(app_data)
                     optional_for_topic = [
                         f for f in TOPIC_FIELDS[current_topic]
@@ -4870,6 +4873,15 @@ class ChatbotService:
                         "content": "Great, I have everything I need for this section! Let me move on.",
                     }
 
+        raw_edit_field = llm_result.get("edit_field")
+        legacy_edit_field = (
+            raw_edit_field
+            if isinstance(raw_edit_field, str)
+            and raw_edit_field in ALL_FIELDS
+            and _app_fields(app_data).get(raw_edit_field) == fields_before_turn.get(raw_edit_field)
+            else None
+        )
+        app_data.pop("_edit_field", None)
         if rejected_fields:
             if (
                 all_rejected_had_saved_value
@@ -4885,21 +4897,11 @@ class ChatbotService:
                 _set_awaiting_field(app_data, None, topic=current_topic)
         elif age_grade_warned:
             _set_awaiting_field(app_data, None, topic=current_topic)
+        elif legacy_edit_field is not None:
+            app_data["_edit_field"] = legacy_edit_field
+            _set_awaiting_field(app_data, legacy_edit_field)
         else:
-            final_fields = _app_fields(app_data)
-            saved_any_legacy = any(
-                final_fields.get(f) != fields_before_turn.get(f) and final_fields.get(f)
-                for f in ALL_FIELDS
-            )
-            edit_field = (
-                _requested_picker_edit_field(message, final_fields)
-                if not saved_any_legacy
-                else None
-            )
-            _set_awaiting_field(
-                app_data,
-                edit_field or _next_missing_field_for_topic(current_topic, app_data),
-            )
+            _set_awaiting_field(app_data, _next_missing_field_for_topic(current_topic, app_data))
 
         session.conversation_history = history
         session.application_data = app_data
@@ -5162,6 +5164,8 @@ class ChatbotService:
             "selected_school_ids": selected_school_ids,
             "already_submitted_school_ids": already_submitted_school_ids,
         }
+        if session.status != "submitted" and raw_data.get("_edit_field") in ALL_FIELDS:
+            response["edit_field"] = raw_data["_edit_field"]
         if session.current_topic == "schools" or "_school_filters" in raw_data:
             response["school_filters"] = _normalize_school_filters(raw_data.get("_school_filters"))
         if raw_data.get("_age_grade_warning"):

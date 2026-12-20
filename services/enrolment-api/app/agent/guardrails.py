@@ -131,6 +131,11 @@ class _PersistenceGateMiddleware(AgentMiddleware):
                 )
                 if len(snap) >= 5:
                     self._ctx.pending_confirmation = copy.deepcopy(snap[4])
+                if len(snap) >= 9:
+                    self._ctx.single_word_name_candidate = copy.deepcopy(snap[7])
+                    self._ctx.skip_child_match = bool(snap[8])
+                if len(snap) >= 10:
+                    self._ctx.edit_field = snap[9]
             self._ctx.rejections.clear()
             self._ctx.rejected_attempts.clear()
             self._ctx.needs_confirmation.clear()

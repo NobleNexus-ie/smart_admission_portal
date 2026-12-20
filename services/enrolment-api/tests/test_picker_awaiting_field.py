@@ -1,4 +1,4 @@
-"""Mocked unit tests for ChatbotResponse.awaiting_field consistency with inline pickers.
+"""Mocked unit tests for ChatbotResponse.awaiting_field and structured edit_field.
 
 Uses deterministic validators and scripted fake models only (no live LLM calls).
 """
@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
@@ -23,6 +23,8 @@ if str(API_ROOT) not in sys.path:
 
 from app.agent import agent as agent_mod  # noqa: E402
 from app.agent import memory  # noqa: E402
+from app.agent.agent import STATE_PROMPT_TEMPLATES, SYSTEM_PROMPT, run_agent_turn  # noqa: E402
+from app.agent.tools import AgentContext, build_agent_tools  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_service  # noqa: E402
 
@@ -124,6 +126,13 @@ _COMPLETE_FIELDS = {
 }
 
 
+def test_no_regex_edit_intent_helper_remains():
+    assert not hasattr(chatbot_service, "_requested_picker_edit_field")
+    assert not hasattr(chatbot_service, "_EDIT_INTENT_RE")
+    assert not hasattr(chatbot_service, "_PICKER_FIELD_PATTERNS")
+    assert "_edit_field" in chatbot_service._INTERNAL_KEYS
+
+
 def test_awaiting_field_progresses_across_picker_fields_in_agent_mode(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
     monkeypatch.setattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", True)
@@ -193,7 +202,6 @@ def test_awaiting_field_progresses_across_picker_fields_in_agent_mode(monkeypatc
 
 
 def test_session_to_response_derives_awaiting_field_for_legacy_sessions_and_clears_when_submitted():
-    # Legacy session without _awaiting_field key
     svc_dob = chatbot_service.ChatbotService(_DB(_Session()))
     s_dob = _Session(
         topic="student_details",
@@ -230,13 +238,15 @@ def test_session_to_response_derives_awaiting_field_for_legacy_sessions_and_clea
     )
     assert svc_dob._session_to_response(s_explicit_none)["awaiting_field"] is None
 
-    # Submitted session always returns None
+    # Submitted session always returns None and omits edit_field
     s_submitted = _Session(
         topic="documents",
         status="submitted",
-        data={**_COMPLETE_FIELDS, "_awaiting_field": "date_of_birth"},
+        data={**_COMPLETE_FIELDS, "_awaiting_field": "date_of_birth", "_edit_field": "date_of_birth"},
     )
-    assert svc_dob._session_to_response(s_submitted)["awaiting_field"] is None
+    submitted_resp = svc_dob._session_to_response(s_submitted)
+    assert submitted_resp["awaiting_field"] is None
+    assert "edit_field" not in submitted_resp
 
 
 def test_select_child_exposes_awaiting_field_for_dob_and_gender():
@@ -244,6 +254,7 @@ def test_select_child_exposes_awaiting_field_for_dob_and_gender():
     s1 = _Session(
         topic="welcome",
         data={
+            "_edit_field": "gender",
             "_children": [
                 {
                     "id": child_no_dob_id,
@@ -258,6 +269,8 @@ def test_select_child_exposes_awaiting_field_for_dob_and_gender():
     svc1 = chatbot_service.ChatbotService(_DB(s1))
     r1 = asyncio.run(svc1._select_child(s1.id, s1.parent_id, child_no_dob_id))
     assert r1["awaiting_field"] == "date_of_birth"
+    assert "edit_field" not in r1
+    assert "_edit_field" not in s1.application_data
 
     child_no_gender_id = str(uuid4())
     s2 = _Session(
@@ -327,16 +340,72 @@ def test_rejected_unsaved_dob_and_gender_preserve_awaiting_field(monkeypatch):
 @pytest.mark.parametrize(
     ("topic", "user_msg", "expected_field", "agent_reply"),
     [
-        ("academic_history", "Can I change the DOB?", "date_of_birth", "Sure! What should the date of birth be?"),
-        ("review", "I need to correct the date of birth", "date_of_birth", "Of course—please share the updated birth date."),
-        ("academic_history", "Actually fix gender", "gender", "Sure, would you like Male, Female, or Other?"),
-        ("review", "edit gender please", "gender", "No problem—what should gender be?"),
-        ("review", "change phone number", "emergency_contact_phone", "Sure, what is the new emergency phone number?"),
+        ("additional_info", "i want to change the emergency number", "emergency_contact_phone", "Sure, what is the new emergency phone number?"),
+        ("review", "i want to change the emergency number", "emergency_contact_phone", "Of course—please enter the updated emergency number."),
+        ("academic_history", "actually let's swap the birth date", "date_of_birth", "Sure! What should the new date of birth be?"),
+        ("review", "actually let's swap the birth date", "date_of_birth", "No problem—pick the updated date of birth."),
+        ("academic_history", "different gender please", "gender", "Sure, would you like Male, Female, or Other?"),
+        ("review", "different gender please", "gender", "Happy to update that—please choose Male, Female, or Other."),
     ],
 )
-def test_explicit_edit_request_without_value_sets_awaiting_field_and_preserves_reply(
+def test_structured_edit_field_reopens_picker_in_agent_mode_without_regexes(
     monkeypatch, topic, user_msg, expected_field, agent_reply
 ):
+    data = dict(_COMPLETE_FIELDS)
+    if topic == "academic_history":
+        data.pop("previous_marks", None)
+        data["_awaiting_field"] = "previous_marks"
+    elif topic == "additional_info":
+        data.pop("medical_conditions", None)
+        data["_awaiting_field"] = "medical_conditions"
+    else:
+        data["_awaiting_field"] = None
+
+    original_value = data[expected_field]
+    s = _Session(topic=topic, data=data)
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call(
+                    "propose_fields",
+                    {"fields": {}, "edit_field": expected_field, "evidence": user_msg},
+                ),
+                _say(agent_reply),
+            ]
+        ),
+    )
+
+    resp = _respond(s, user_msg)
+    assert resp["awaiting_field"] == expected_field
+    assert resp["edit_field"] == expected_field
+    assert resp["application_data"][expected_field] == original_value
+    assert "_edit_field" not in resp["application_data"]
+    assert resp["message"] == agent_reply
+
+
+@pytest.mark.parametrize(
+    ("topic", "user_msg", "expected_field", "agent_reply"),
+    [
+        ("academic_history", "actually let's swap the birth date", "date_of_birth", "Sure! What is the new birth date?"),
+        ("review", "i want to change the emergency number", "emergency_contact_phone", "Sure—what is the new emergency phone number?"),
+    ],
+)
+def test_structured_edit_field_in_legacy_agent_mode_off(
+    monkeypatch, topic, user_msg, expected_field, agent_reply
+):
+    monkeypatch.setattr(chatbot_service, "_agent_mode", lambda: "off")
+
+    async def fake_llm(_messages, **_kw):
+        return {
+            "message": agent_reply,
+            "extracted_fields": {},
+            "topic_complete": False,
+            "edit_field": expected_field,
+        }
+
+    monkeypatch.setattr(chatbot_service, "_call_llm", fake_llm)
+
     data = dict(_COMPLETE_FIELDS)
     if topic == "academic_history":
         data.pop("previous_marks", None)
@@ -345,18 +414,18 @@ def test_explicit_edit_request_without_value_sets_awaiting_field_and_preserves_r
         data["_awaiting_field"] = None
 
     s = _Session(topic=topic, data=data)
-    _use_fake_agent(monkeypatch, _FakeModel(script=[_say(agent_reply)]))
-
     resp = _respond(s, user_msg)
     assert resp["awaiting_field"] == expected_field
+    assert resp["edit_field"] == expected_field
     assert resp["message"] == agent_reply
+    assert resp["application_data"][expected_field] == _COMPLETE_FIELDS[expected_field]
 
 
-def test_update_dob_and_gender_with_values_clear_awaiting_field(monkeypatch):
-    # Changing DOB in review
+def test_edit_field_clears_on_update_same_value_or_next_turn(monkeypatch):
+    # Changing DOB in review clears _edit_field and awaiting_field
     s_change = _Session(
         topic="review",
-        data={**_COMPLETE_FIELDS, "_awaiting_field": "date_of_birth"},
+        data={**_COMPLETE_FIELDS, "_awaiting_field": "date_of_birth", "_edit_field": "date_of_birth"},
     )
     _use_fake_agent(
         monkeypatch,
@@ -370,30 +439,36 @@ def test_update_dob_and_gender_with_values_clear_awaiting_field(monkeypatch):
     r_change = _respond(s_change, "Update date of birth to 2015-03-10")
     assert r_change["application_data"]["date_of_birth"] == "2015-03-10"
     assert r_change["awaiting_field"] is None
+    assert "edit_field" not in r_change
+    assert "_edit_field" not in s_change.application_data
 
-    # Re-submitting the SAME DOB in review clears awaiting_field back to None
+    # Re-submitting the SAME DOB without edit_field clears _edit_field and awaiting_field
     memory.reset_checkpointer()
     s_same = _Session(
         topic="review",
-        data={**_COMPLETE_FIELDS, "date_of_birth": "2015-03-10", "_awaiting_field": "date_of_birth"},
+        data={
+            **_COMPLETE_FIELDS,
+            "date_of_birth": "2015-03-10",
+            "_awaiting_field": "date_of_birth",
+            "_edit_field": "date_of_birth",
+        },
     )
     _use_fake_agent(
         monkeypatch,
-        _FakeModel(
-            script=[
-                _say("Got it, keeping 10 March 2015."),
-            ]
-        ),
+        _FakeModel(script=[_say("Got it, keeping 10 March 2015.")]),
     )
     r_same = _respond(s_same, "Update date of birth to 2015-03-10")
     assert r_same["application_data"]["date_of_birth"] == "2015-03-10"
     assert r_same["awaiting_field"] is None
+    assert "edit_field" not in r_same
+    assert "_edit_field" not in s_same.application_data
 
     # Updating gender in academic_history returns awaiting_field to next missing field in topic
     memory.reset_checkpointer()
     acad_data = dict(_COMPLETE_FIELDS)
     acad_data.pop("previous_marks", None)
     acad_data["_awaiting_field"] = "gender"
+    acad_data["_edit_field"] = "gender"
     s_gender = _Session(topic="academic_history", data=acad_data)
     _use_fake_agent(
         monkeypatch,
@@ -407,17 +482,129 @@ def test_update_dob_and_gender_with_values_clear_awaiting_field(monkeypatch):
     r_gender = _respond(s_gender, "Update gender to Female")
     assert r_gender["application_data"]["gender"] == "Female"
     assert r_gender["awaiting_field"] == "previous_marks"
+    assert "edit_field" not in r_gender
+    assert "_edit_field" not in s_gender.application_data
 
 
-def test_policy_question_about_changing_dob_does_not_hijack_awaiting_field(monkeypatch):
+def test_edit_field_rolled_back_on_limit_hit(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_MAX_TOOL_CALLS", 1)
+    ctx = AgentContext(
+        topic="review",
+        fields=dict(_COMPLETE_FIELDS),
+        user_message="i want to change the emergency number",
+        edit_field=None,
+    )
+    fake = _FakeModel(
+        script=[
+            _call(
+                "propose_fields",
+                {
+                    "fields": {},
+                    "edit_field": "emergency_contact_phone",
+                    "evidence": "i want to change the emergency number",
+                },
+            ),
+            _call("get_application_state", {}),
+            _say("Done."),
+        ]
+    )
+    res = asyncio.run(run_agent_turn(ctx, uuid4(), [], model=fake))
+    assert res.limit_hit is True
+    assert ctx.edit_field is None
+
+
+def test_policy_question_without_edit_field_does_not_hijack_awaiting_field(monkeypatch):
     data = dict(_COMPLETE_FIELDS)
     data.pop("previous_marks", None)
     data["_awaiting_field"] = "previous_marks"
 
     s = _Session(topic="academic_history", data=data)
     policy_reply = "I don't have information on changing DOB after submission in the policy documents."
-    _use_fake_agent(monkeypatch, _FakeModel(script=[_say(policy_reply)]))
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("search_policy", {"query": "changing date of birth after submission"}),
+                _say(policy_reply),
+            ]
+        ),
+    )
 
     resp = _respond(s, "What is the policy for changing date of birth after submitting?")
     assert resp["awaiting_field"] == "previous_marks"
+    assert "edit_field" not in resp
     assert resp["message"] == policy_reply
+
+
+def test_propose_fields_edit_field_validation_and_pending_guard():
+    # Invalid edit_field rejected
+    ctx_bad = AgentContext(
+        fields=dict(_COMPLETE_FIELDS),
+        user_message="change secret",
+    )
+    propose_bad = next(t for t in build_agent_tools(ctx_bad) if t.name == "propose_fields")
+    out_bad = propose_bad.func(fields={}, evidence="change secret", edit_field="nonexistent_field")
+    assert out_bad["ok"] is False
+    assert out_bad["error"]["code"] == "unknown_field"
+    assert ctx_bad.edit_field is None
+
+    # Blocked when another strict pending confirmation is active
+    ctx_pending = AgentContext(
+        fields=dict(_COMPLETE_FIELDS),
+        user_message="change birth date",
+        strict_field_validation=True,
+        pending_confirmation={
+            "field": "emergency_contact_phone",
+            "value": "+14155552671",
+            "reason": "phone_region_mismatch",
+        },
+    )
+    propose_pending = next(t for t in build_agent_tools(ctx_pending) if t.name == "propose_fields")
+    out_pending = propose_pending.invoke(
+        {"fields": {}, "edit_field": "date_of_birth", "evidence": "change birth date"}
+    )
+    assert out_pending["ok"] is False
+    assert out_pending["rejected"]["date_of_birth"] == "pending_confirmation_active"
+    assert ctx_pending.edit_field is None
+
+
+def test_edit_field_hint_template_not_in_system_prompt_and_flag_gated():
+    tpl = STATE_PROMPT_TEMPLATES["edit_field_hint"]
+    assert tpl not in SYSTEM_PROMPT
+    assert "edit_field" not in SYSTEM_PROMPT
+
+    # Omitted when strict_field_validation=False
+    fake_off = _FakeModel(script=[_say("ok")])
+    asyncio.run(
+        run_agent_turn(
+            AgentContext(
+                user_message="hi",
+                topic="review",
+                fields=dict(_COMPLETE_FIELDS),
+                strict_field_validation=False,
+            ),
+            uuid4(),
+            [],
+            model=fake_off,
+        )
+    )
+    sys_off = next(str(m.content) for m in fake_off.seen[0] if isinstance(m, SystemMessage))
+    assert "edit_field=" not in sys_off
+
+    # Included when strict_field_validation=True and a picker field is saved
+    fake_on = _FakeModel(script=[_say("ok")])
+    asyncio.run(
+        run_agent_turn(
+            AgentContext(
+                user_message="hi",
+                topic="review",
+                fields=dict(_COMPLETE_FIELDS),
+                strict_field_validation=True,
+            ),
+            uuid4(),
+            [],
+            model=fake_on,
+        )
+    )
+    sys_on = next(str(m.content) for m in fake_on.seen[0] if isinstance(m, SystemMessage))
+    assert tpl in sys_on

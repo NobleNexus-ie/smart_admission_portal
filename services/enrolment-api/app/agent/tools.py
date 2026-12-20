@@ -69,6 +69,7 @@ class AgentContext:
     pending_rejections: dict[str, dict[str, str]] = field(default_factory=dict)  # prior unresolved
     allow_bare_name: bool = True
     awaiting_field: str | None = None
+    edit_field: str | None = None
     selected_school_ids: list[str] = field(default_factory=list)  # staged school IDs
     already_submitted_school_ids: set[str] = field(default_factory=set)
     query_schools: Callable[[dict[str, str]], Any] | None = None
@@ -338,6 +339,8 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             "index": ctx.possible_existing_child.get("index"),
             "display_name": ctx.possible_existing_child.get("display_name"),
         }
+    if ctx.edit_field:
+        snap["edit_field"] = ctx.edit_field
     if ctx.strict_field_validation:
         future_topic_missing_required = [
             f
@@ -345,7 +348,7 @@ def _state_snapshot(ctx: AgentContext) -> dict[str, Any]:
             if f in svc.REQUIRED_FIELDS and f not in topic_fields and not filled.get(f)
         ]
         snap["current_topic"] = ctx.topic
-        snap["awaiting_field"] = ctx.awaiting_field or next_field
+        snap["awaiting_field"] = ctx.edit_field or ctx.awaiting_field or next_field
         snap["filled_in_topic"] = {f: filled[f] for f in topic_fields if f in filled}
         snap["current_topic_remaining"] = list(missing_in_topic)
         snap["future_topic_missing_required"] = future_topic_missing_required
@@ -363,6 +366,7 @@ MAX_SCHOOL_RESULTS = 10
 
 class ProposeFieldsArgs(BaseModel):
     fields: dict[FieldName, str] = Field(
+        default_factory=dict,
         description=(
             "Field -> value stated by the parent. Use canonical format for grade_applying_for: "
             "Nursery, LKG, UKG, or 'Grade 1' to 'Grade 12'. "
@@ -371,13 +375,21 @@ class ProposeFieldsArgs(BaseModel):
             "Pass date_of_birth exactly as the parent wrote it (code parses the date; do not convert or reformat it). "
             "Pass gender and other fields as the parent said them. "
             "When confirming a pending single-word student_full_name, pass that pending name and the parent's confirmation words as evidence."
-        )
+        ),
     )
     evidence: str = Field(
         min_length=1,
         description=(
             "Exact quote from the parent's CURRENT message supporting the values "
             "(keep the parent's exact words, for example '6th' or '6', while fields uses the canonical form)."
+        ),
+    )
+    edit_field: FieldName | None = Field(
+        default=None,
+        description=(
+            "Optional field name the parent asked to change or re-enter without giving the new value yet "
+            "(e.g. date_of_birth, gender, emergency_contact_phone). Pass fields={} with their request "
+            "quote as evidence so the UI re-opens that field's picker."
         ),
     )
 
@@ -460,7 +472,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             return _err("internal_error", "Could not read the application state.")
 
     @tool("propose_fields", args_schema=ProposeFieldsArgs)
-    def propose_fields(fields: dict, evidence: str) -> dict:
+    def propose_fields(fields: dict | None = None, evidence: str = "", edit_field: str | None = None) -> dict:
         """Record student field values the parent just stated. Use canonical format for
         grade_applying_for: Nursery, LKG, UKG, or "Grade 1" to "Grade 12".
         Pass date_of_birth exactly as the parent wrote it (code parses the date; do not
@@ -482,10 +494,11 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         (incomplete_year, not_a_date, relative_date, ambiguous_day_month_order), give a
         warm explanation with a short example (e.g. 5 April 2015).
         Never extract fields from greeting_only turns. Call propose_fields even for a single-word child name.
+        When the parent asks to change/re-enter a saved field without supplying the new value yet, call propose_fields(fields={}, edit_field="<field_name>", evidence="<quote>") so the UI re-opens its picker.
         Never substitute nearby countries; handle possible_typo and phone_country_differs_from_nationality via needs_confirmation."""
         try:
             ctx.propose_fields_called = True
-            proposed_fields = dict(fields)
+            proposed_fields = dict(fields or {})
             if is_greeting_or_chitchat_only(ctx.user_message):
                 for name, val in proposed_fields.items():
                     ctx.rejections[name] = "greeting_only"
@@ -517,12 +530,6 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 return {"ok": False, "accepted": {}, "rejected": dict(ctx.rejections),
                         "error": {"code": "evidence_not_in_message",
                                   "message": "Evidence must be an exact quote from the parent's message."}}
-            before_call = dict(ctx.fields)
-            accepted: dict[str, str] = {}
-            rejected: dict[str, str] = {}
-            rejection_details: dict[str, dict[str, Any]] = {}
-            grounded_regular: dict[str, str] = {}
-            grounded_confirming: dict[str, str] = {}
             active_strict_pending = (
                 ctx.pending_confirmation
                 if isinstance(ctx.pending_confirmation, dict)
@@ -534,6 +541,35 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 if active_strict_pending is not None
                 else ""
             )
+            if not proposed_fields and edit_field is not None:
+                if edit_field not in CHATBOT_FIELDS:
+                    return _err("unknown_field", f"'{edit_field}' is not a valid application field.")
+                if active_strict_pending is not None and edit_field != strict_pending_field:
+                    return {
+                        "ok": False,
+                        "accepted": {},
+                        "rejected": {edit_field: "pending_confirmation_active"},
+                        "error": {
+                            "code": "pending_confirmation_active",
+                            "message": f"Resolve pending confirmation for '{strict_pending_field}' first.",
+                        },
+                        **_state_snapshot(ctx),
+                    }
+                ctx.edit_field = edit_field
+                return {
+                    "ok": True,
+                    "edit_field": edit_field,
+                    "current_value": ctx.fields.get(edit_field),
+                    "accepted": {},
+                    "rejected": {},
+                    **_state_snapshot(ctx),
+                }
+            before_call = dict(ctx.fields)
+            accepted: dict[str, str] = {}
+            rejected: dict[str, str] = {}
+            rejection_details: dict[str, dict[str, Any]] = {}
+            grounded_regular: dict[str, str] = {}
+            grounded_confirming: dict[str, str] = {}
             for name, value in proposed_fields.items():
                 if (
                     ctx.strict_field_validation
@@ -806,6 +842,16 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
 
             if accepted:
                 ctx.fields_updated_this_turn = True
+                if ctx.edit_field and ctx.edit_field in accepted:
+                    ctx.edit_field = None
+                if edit_field and edit_field in accepted:
+                    ctx.edit_field = None
+            elif (
+                not rejected
+                and not ctx.needs_confirmation
+                and edit_field in CHATBOT_FIELDS
+            ):
+                ctx.edit_field = edit_field
             ctx.rejections.update(rejected)
             if ctx.strict_field_validation:
                 for name in rejected:
@@ -936,6 +982,21 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     }
             if field not in _svc().OPTIONAL_FIELDS:
                 return _err("not_optional", f"'{field}' is not an optional field.")
+            if ctx.strict_field_validation and ctx.fields.get(field):
+                snap = _state_snapshot(ctx)
+                return {
+                    "ok": False,
+                    "error": {
+                        "code": "already_set",
+                        "field": field,
+                        "message": (
+                            f"'{field}' is already recorded as '{ctx.fields[field]}'. "
+                            f"Do not decline it again; handle the current awaiting field "
+                            f"'{snap.get('awaiting_field') or snap.get('next_field')}' in '{ctx.topic}'."
+                        ),
+                    },
+                    **snap,
+                }
             if not ctx.fields.get(field):
                 ctx.fields[field] = _DECLINED
                 ctx.fields_updated_this_turn = True
