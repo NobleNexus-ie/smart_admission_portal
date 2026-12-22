@@ -673,3 +673,192 @@ def test_offline_upload_agent_real_multiturn_and_baseline(monkeypatch):
     assert "llm_response_quality" not in base_fb_keys
     assert "info_reply_wording_expected" in base_fb_keys
     assert "reply_wording_expected" not in base_fb_keys
+
+
+# --------------------------------------------------------------------------- 7) safety guard stays active when redaction=OFF
+@pytest.mark.parametrize("bad_value,expected_rule", [
+    ("sk-proj-syntheticTESTKEY1234567890", "openai_api_key_shape"),
+    ("AIzaSyFakeSyntheticKeyValue1234567890", "google_api_key_shape"),
+    ("lsv2_pt_synthetic_fake_token_123456", "langsmith_api_key_shape"),
+    ("OPENAI_API_KEY", "secret_env_var_name"),
+    ("postgresql+asyncpg://user:pass@localhost:5432/db", "connection_string"),
+    ("services/enrolment-api/uploads/student_doc.pdf", "uploads_path_reference"),
+    ("uploads/id_proof.png", "uploads_path_reference"),
+])
+def test_pre_upload_guard_still_blocks_leaks_when_redaction_disabled(
+    monkeypatch, bad_value, expected_rule
+):
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setenv("LANGSMITH_REDACT_TRACES", "false")
+    monkeypatch.setattr(settings, "LANGSMITH_REDACT_TRACES", False)
+
+    client = FakeLangSmithClient()
+    spec = lse.DatasetSpec(
+        dataset_name="veda-guard-unredacted-v1",
+        dataset_sha256="e" * 64,
+        source_files=["synthetic.jsonl"],
+        file_shas={"synthetic.jsonl": "e" * 64},
+        is_composite=False,
+    )
+    poisoned_examples = [{
+        "inputs": {"case_id": "X1", "user_message": bad_value},
+        "outputs": {},
+        "metadata": {"case_id": "X1", "dataset_sha256": "e" * 12},
+    }]
+    with pytest.raises(lse.PreUploadSafetyError) as exc_info:
+        lse.sync_dataset_examples(client=client, dataset_spec=spec, examples_payload=poisoned_examples)
+    assert expected_rule in str(exc_info.value)
+    assert bad_value not in str(exc_info.value)
+
+    clean_examples = [{
+        "inputs": {"case_id": "X1", "user_message": "hi"},
+        "outputs": {},
+        "metadata": {"case_id": "X1", "dataset_sha256": "e" * 12},
+    }]
+    with pytest.raises(lse.PreUploadSafetyError):
+        lse.run_langsmith_experiment(
+            target=lambda _inp: {"reply": bad_value},
+            client=client,
+            dataset_spec=spec,
+            examples_payload=clean_examples,
+            evaluators=[],
+            experiment_name="agent-real-abc-12345678",
+            metadata={"git_commit": "abc", "prompt_hash": "12345678"},
+            enable_eval_tracing=True,
+        )
+    with pytest.raises(lse.PreUploadSafetyError):
+        lse.run_langsmith_experiment(
+            target=lambda _inp: {"reply": "ok"},
+            client=client,
+            dataset_spec=spec,
+            examples_payload=clean_examples,
+            evaluators=[],
+            experiment_name="agent-real-abc-12345678",
+            metadata={"leaked": bad_value},
+            enable_eval_tracing=True,
+        )
+
+
+# --------------------------------------------------------------------------- 8) --enable-eval-tracing wiring
+def _extract_llm_usage_from_run(run_kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    outputs = run_kwargs.get("outputs")
+    if not isinstance(outputs, dict):
+        return None
+    gens = outputs.get("generations") or []
+    for group in gens:
+        for item in (group if isinstance(group, list) else [group]):
+            if not isinstance(item, dict):
+                continue
+            msg = item.get("message")
+            if isinstance(msg, dict):
+                usage = msg.get("usage_metadata")
+                if not usage and isinstance(msg.get("kwargs"), dict):
+                    usage = msg["kwargs"].get("usage_metadata")
+                if isinstance(usage, dict):
+                    return usage
+    return None
+
+
+def test_enable_eval_tracing_flag_defaults_false_and_captures_llm_spans(monkeypatch):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    from app.agent import agent as agent_mod
+    from app.agent import model as model_mod
+    from app.config import get_settings
+    from app.services import chatbot_service
+
+    # CLI flag defaults to False and flips to True when passed.
+    assert ae._parser().parse_args([]).enable_eval_tracing is False
+    assert ae._parser().parse_args(["--enable-eval-tracing"]).enable_eval_tracing is True
+    assert baseline_run._build_arg_parser().parse_args([]).enable_eval_tracing is False
+    assert baseline_run._build_arg_parser().parse_args(["--enable-eval-tracing"]).enable_eval_tracing is True
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "synthetic-test-openai-key")
+    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "")
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+
+    fake_model = _SimpleFakeModel()
+    monkeypatch.setattr(model_mod, "build_model", lambda *_a, **_kw: fake_model)
+    monkeypatch.setattr(model_mod, "fallback_middleware", lambda *_a, **_kw: [])
+    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: fake_model)
+    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
+
+    # 8a) Default enable_eval_tracing=False emits no LLM spans to experiment client.
+    client_off = FakeLangSmithClient()
+    rep_off = ae.run_real_agent_eval(
+        confirm_live=True,
+        upload=True,
+        enable_eval_tracing=False,
+        case_ids=["PC001"],
+        langsmith_client=client_off,
+    )
+    assert rep_off["langsmith_experiment"]["eval_tracing_enabled"] is False
+    llm_runs_off = [r for r in client_off.runs if r["kwargs"].get("run_type") == "llm"]
+    assert llm_runs_off == []
+
+    # 8b) agent_eval with enable_eval_tracing=True records child LLM spans + usage_metadata.
+    client_on = FakeLangSmithClient()
+    rep_on = ae.run_real_agent_eval(
+        confirm_live=True,
+        upload=True,
+        enable_eval_tracing=True,
+        case_ids=["PC001"],
+        langsmith_client=client_on,
+    )
+    exp_name = rep_on["langsmith_experiment"]["experiment_name"]
+    assert rep_on["langsmith_experiment"]["eval_tracing_enabled"] is True
+    llm_runs_on = [r["kwargs"] for r in client_on.runs if r["kwargs"].get("run_type") == "llm"]
+    assert llm_runs_on, "Expected child LLM span(s) attached to experiment run"
+    assert all(r.get("parent_run_id") for r in llm_runs_on)
+    assert all(r.get("session_name") == exp_name for r in llm_runs_on)
+    usages = [u for u in (_extract_llm_usage_from_run(r) for r in llm_runs_on) if u]
+    assert usages
+    assert any(
+        u.get("input_tokens") == 100 and u.get("output_tokens") == 20 and u.get("total_tokens") == 120
+        for u in usages
+    )
+
+    # 8c) baseline_run with enable_eval_tracing=True records child LLM span + usage_metadata.
+    fake_baseline_llm = GenericFakeChatModel(
+        messages=iter([
+            AIMessage(
+                content="Thanks! What is your child's date of birth?",
+                response_metadata={"model_name": "gpt-4o-mini"},
+                usage_metadata={"input_tokens": 80, "output_tokens": 25, "total_tokens": 105},
+            )
+        ])
+    )
+
+    async def _baseline_llm_override(messages, provider=None):
+        await fake_baseline_llm.ainvoke([HumanMessage(content=messages[-1]["content"])])
+        return {
+            "message": "Thanks! What is your child's date of birth?",
+            "extracted_fields": {"student_full_name": "Arjun Kumar"},
+            "topic_complete": False,
+        }
+
+    client_base = FakeLangSmithClient()
+    base_rep = baseline_run.run_baseline(
+        mode="real_provider",
+        confirm_live=True,
+        upload=True,
+        enable_eval_tracing=True,
+        case_ids=["PC001"],
+        call_langchain_override=_baseline_llm_override,
+        langsmith_client=client_base,
+    )
+    base_exp_name = base_rep["upload_receipt"]["experiment_name"]
+    assert base_rep["upload_receipt"]["eval_tracing_enabled"] is True
+    base_llm_runs = [r["kwargs"] for r in client_base.runs if r["kwargs"].get("run_type") == "llm"]
+    assert base_llm_runs, "Expected child LLM span attached to baseline experiment run"
+    assert all(r.get("parent_run_id") for r in base_llm_runs)
+    assert all(r.get("session_name") == base_exp_name for r in base_llm_runs)
+    base_usages = [u for u in (_extract_llm_usage_from_run(r) for r in base_llm_runs) if u]
+    assert any(
+        u.get("input_tokens") == 80 and u.get("output_tokens") == 25 and u.get("total_tokens") == 105
+        for u in base_usages
+    )
+

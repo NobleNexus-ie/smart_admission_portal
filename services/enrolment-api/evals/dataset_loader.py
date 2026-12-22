@@ -51,8 +51,18 @@ def load_dataset_records(path: Path = DEFAULT_DATASET_PATH) -> list[dict[str, An
     return [json.loads(line) for line in raw_text.splitlines() if line.strip()]
 
 
+def is_v2_record(record: dict[str, Any]) -> bool:
+    """Return True if a dataset record uses the v2 schema (initial_state / expected_fields_delta)."""
+    if not isinstance(record, dict):
+        return False
+    if isinstance(record.get("initial_state"), dict):
+        return True
+    expected = record.get("expected")
+    return isinstance(expected, dict) and "expected_fields_delta" in expected
+
+
 def partition_dataset(path: Path = DEFAULT_DATASET_PATH) -> DatasetPartition:
-    """Split dataset into confirmed-safe (39), policy-pending (19), and infra (3)."""
+    """Split dataset into confirmed-safe, policy-pending, and infra fixtures."""
     dataset_path = Path(path)
     raw_bytes = dataset_path.read_bytes()
     dataset_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -69,7 +79,7 @@ def partition_dataset(path: Path = DEFAULT_DATASET_PATH) -> DatasetPartition:
     for record in records:
         case_id = record.get("id")
         rule_status = record.get("rule_status", "")
-        if rule_status == CONFIRMED_SAFE_STATUS:
+        if rule_status == CONFIRMED_SAFE_STATUS or (not rule_status and is_v2_record(record)):
             confirmed_safe.append(record)
         elif rule_status == INFRA_FIXTURE_STATUS or case_id in INFRA_FIXTURE_IDS:
             infra_fixtures.append(record)

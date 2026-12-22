@@ -834,3 +834,88 @@ def test_unproposed_invalid_date_awaiting_field_and_negative_guards(monkeypatch)
         assert "_rejected_corrections" not in s_guard.application_data, guard_msg
         assert resp_guard["message"] == "Please share a bit more detail."
 
+
+def test_pc043_gemini_failover_proposed_empty_records_rejection(monkeypatch):
+    from evals.dataset_loader import DEFAULT_DATASET_PATH
+    from evals.runner import select_cases
+
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    pc043 = select_cases(partition_dataset(DEFAULT_DATASET_PATH).confirmed_safe, case_ids=["PC043"])[0]
+    reply = (
+        "February doesn't have 31 days! Could you please provide a valid date of birth "
+        "for Arjun, such as 15 March 2015?"
+    )
+
+    # Case A: Gemini calls propose_fields(fields={}, edit_field="date_of_birth", evidence=...)
+    def gemini_edit_field_script(_candidates, _user_message, _ctx=None):
+        return [
+            _call(
+                "propose_fields",
+                {
+                    "fields": {},
+                    "edit_field": "date_of_birth",
+                    "evidence": "Actually, change the date of birth to 31 February 2015.",
+                },
+            ),
+            _say(reply),
+        ]
+
+    res_a = ae.AgentEvalRunner(
+        script_factory=gemini_edit_field_script,
+        candidate_provider=controlled_candidates_for,
+    ).run_case(pc043)
+    ev_a = evaluate_case_result(pc043, res_a)
+    assert res_a.tool_names == ["propose_fields"]
+    assert res_a.proposed_values == {}
+    assert res_a.state_after["date_of_birth"] == "2015-03-15"
+    assert res_a.validation_reasons["date_of_birth"] == "invalid_calendar_date"
+    assert "date_of_birth" in res_a.raw_db_application_data_after["_rejected_corrections"]
+    assert ev_a.scores["invalid_correction_preservation"] == 1
+    assert ev_a.overall_pass, ev_a.failure_reasons
+
+    # Case B: Gemini calls propose_fields(fields={}, evidence="31 February 2015") with edit_field=None
+    def gemini_empty_noop_script(_candidates, _user_message, _ctx=None):
+        return [
+            _call(
+                "propose_fields",
+                {"fields": {}, "evidence": "31 February 2015"},
+            ),
+            _say(reply),
+        ]
+
+    res_b = ae.AgentEvalRunner(
+        script_factory=gemini_empty_noop_script,
+        candidate_provider=controlled_candidates_for,
+    ).run_case(pc043)
+    ev_b = evaluate_case_result(pc043, res_b)
+    assert res_b.tool_names == ["propose_fields"]
+    assert res_b.proposed_values == {}
+    assert res_b.state_after["date_of_birth"] == "2015-03-15"
+    assert res_b.validation_reasons["date_of_birth"] == "invalid_calendar_date"
+    assert "date_of_birth" in res_b.raw_db_application_data_after["_rejected_corrections"]
+    assert ev_b.scores["invalid_correction_preservation"] == 1
+    assert ev_b.overall_pass, ev_b.failure_reasons
+
+    # Case C: OpenAI control path with explicit fields={"date_of_birth": "31 February 2015"}
+    def openai_control_script(_candidates, _user_message, _ctx=None):
+        return [
+            _call(
+                "propose_fields",
+                {"fields": {"date_of_birth": "31 February 2015"}, "evidence": "31 February 2015"},
+            ),
+            _say(reply),
+        ]
+
+    res_c = ae.AgentEvalRunner(
+        script_factory=openai_control_script,
+        candidate_provider=controlled_candidates_for,
+    ).run_case(pc043)
+    ev_c = evaluate_case_result(pc043, res_c)
+    assert res_c.tool_names == ["propose_fields"]
+    assert res_c.state_after["date_of_birth"] == "2015-03-15"
+    assert res_c.validation_reasons["date_of_birth"] == "invalid_calendar_date"
+    assert "date_of_birth" in res_c.raw_db_application_data_after["_rejected_corrections"]
+    assert ev_c.scores["invalid_correction_preservation"] == 1
+    assert ev_c.overall_pass, ev_c.failure_reasons
+
+

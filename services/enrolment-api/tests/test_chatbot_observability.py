@@ -1940,5 +1940,156 @@ def test_deterministic_and_llm_turns_report_final_provider_and_fallback_none(mon
     assert {"provider:openai", "turn:llm", "fallback:none"}.issubset(set(llm_root.get("tags") or []))
 
 
+def test_langsmith_redact_traces_flag_controls_raw_debug_visibility(monkeypatch):
+    from app.agent import guardrails
+    from app.config import Settings
+    from app.services import chatbot_observability
+
+    # Default is strictly redacted.
+    assert Settings().LANGSMITH_REDACT_TRACES is True
+
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+    monkeypatch.setenv("APP_ENV", "dev")
+
+    canary_name = "Arjun Kumar"
+    canary_dob = "2016-05-14"
+    canary_phone = "9876543210"
+    canary_msg = f"My child is {canary_name}, DOB {canary_dob}, phone {canary_phone}"
+
+    class _Service:
+        async def _process_response(self, *_args):
+            chatbot_observability.trace_validated_merge(
+                lambda cur, cand, **_kw: ({**cur, **cand}, {}),
+                {},
+                {"student_full_name": canary_name, "date_of_birth": canary_dob},
+            )
+            chatbot_observability.trace_state_transition("welcome", "student_details")
+            return {"current_topic": "student_details", "message": f"Saved {canary_name}"}
+
+    # 1) Opt-in unredacted local debug mode: raw message, field values, and transitions are visible.
+    monkeypatch.setenv("LANGSMITH_REDACT_TRACES", "false")
+    assert chatbot_observability.should_redact_traces() is False
+    assert guardrails.redact_trace_payload({"student_full_name": canary_name}) == {
+        "student_full_name": canary_name
+    }
+    assert guardrails.redact_metadata({"student_full_name": canary_name}) == {
+        "student_full_name": canary_name
+    }
+
+    asyncio.run(run_parent_chatbot_request(_Service(), "sess-1", "parent-1", canary_msg))
+    unredacted_client = chatbot_observability._langsmith_client()
+    assert unredacted_client is not None
+    unredacted_client.flush()
+
+    unredacted_text = repr(captured_runs)
+    assert canary_name in unredacted_text
+    assert canary_dob in unredacted_text
+    assert canary_phone in unredacted_text
+    assert "welcome->student_details" in unredacted_text
+
+    # 2) Toggling back to True (without manually clearing _CLIENT_CACHE) restores full redaction.
+    captured_runs.clear()
+    monkeypatch.setenv("LANGSMITH_REDACT_TRACES", "true")
+    assert chatbot_observability.should_redact_traces() is True
+    assert guardrails.redact_trace_payload({"student_full_name": canary_name}) == {
+        "student_full_name": "[REDACTED]"
+    }
+    assert _redact_mapping({"student_full_name": canary_name}) == {
+        "student_full_name": "[REDACTED]"
+    }
+
+    asyncio.run(run_parent_chatbot_request(_Service(), "sess-2", "parent-1", canary_msg))
+    redacted_client = chatbot_observability._langsmith_client()
+    assert redacted_client is not None
+    assert redacted_client is not unredacted_client
+    redacted_client.flush()
+
+    redacted_text = repr(captured_runs)
+    for sensitive in (canary_name, canary_dob, canary_phone):
+        assert sensitive not in redacted_text
+    assert "'from_topic': 'welcome'" in redacted_text
+    assert "'to_topic': 'student_details'" in redacted_text
+
+
+def test_prod_env_forces_langsmith_trace_redaction(monkeypatch):
+    from app.agent import guardrails
+    from app.config import Settings
+    from app.services import chatbot_observability
+
+    # Settings model validator forces redaction ON for prod/production, allows False in dev/local.
+    assert Settings(APP_ENV="prod", LANGSMITH_REDACT_TRACES=False).LANGSMITH_REDACT_TRACES is True
+    assert Settings(APP_ENV="production", LANGSMITH_REDACT_TRACES=False).LANGSMITH_REDACT_TRACES is True
+    assert Settings(APP_ENV="dev", LANGSMITH_REDACT_TRACES=False).LANGSMITH_REDACT_TRACES is False
+    assert Settings(APP_ENV="local", LANGSMITH_REDACT_TRACES=False).LANGSMITH_REDACT_TRACES is False
+
+    # local env honors LANGSMITH_REDACT_TRACES=false.
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv("LANGSMITH_REDACT_TRACES", "false")
+    assert chatbot_observability.should_redact_traces() is False
+
+    captured_runs = _install_offline_langsmith_client(monkeypatch)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
+    monkeypatch.setenv("LANGSMITH_PROJECT", "VedaAcademy-Parent-Chatbot")
+
+    canary_name = "Arjun Kumar"
+    canary_dob = "2016-05-14"
+    canary_phone = "9876543210"
+    canary_msg = f"My child is {canary_name}, DOB {canary_dob}, phone {canary_phone}"
+
+    class _Service:
+        async def _process_response(self, *_args):
+            chatbot_observability.trace_validated_merge(
+                lambda cur, cand, **_kw: ({**cur, **cand}, {}),
+                {},
+                {"student_full_name": canary_name, "date_of_birth": canary_dob},
+            )
+            return {"current_topic": "student_details", "message": f"Saved {canary_name}"}
+
+    env_cases = [
+        ("prod", None),
+        ("production", None),
+        ("PROD", None),
+        (None, "production"),
+    ]
+    for idx, (app_env, environment) in enumerate(env_cases):
+        captured_runs.clear()
+        monkeypatch.setenv("LANGSMITH_REDACT_TRACES", "false")
+        if app_env is None:
+            monkeypatch.delenv("APP_ENV", raising=False)
+        else:
+            monkeypatch.setenv("APP_ENV", app_env)
+        if environment is None:
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
+        else:
+            monkeypatch.setenv("ENVIRONMENT", environment)
+
+        assert chatbot_observability.should_redact_traces() is True
+        assert guardrails.redact_trace_payload({"student_full_name": canary_name}) == {
+            "student_full_name": "[REDACTED]"
+        }
+        assert _redact_mapping({"student_full_name": canary_name}) == {
+            "student_full_name": "[REDACTED]"
+        }
+        assert guardrails.redact_metadata({"phone": canary_phone, "dob": canary_dob}) == {
+            "phone": "[PHONE]",
+            "dob": "[DATE]",
+        }
+
+        asyncio.run(run_parent_chatbot_request(_Service(), f"prod-sess-{idx}", "parent-1", canary_msg))
+        client = chatbot_observability._langsmith_client()
+        assert client is not None
+        client.flush()
+
+        text = repr(captured_runs)
+        for sensitive in (canary_name, canary_dob, canary_phone):
+            assert sensitive not in text, (app_env, environment, sensitive)
+
+
+
 
 

@@ -39,6 +39,7 @@ from app.services.chatbot_validation import (
     has_negated_gender_mention,
     is_bare_numeric_value,
     is_decline_marker,
+    is_explicit_confirmation_cancel,
     is_greeting_or_chitchat_only,
     is_pending_confirmation_declined,
     is_phone_country_confirmation,
@@ -130,6 +131,7 @@ _INTERNAL_KEYS = {
     "_children",
     "_skip_child_match",
     "_selected_school_ids",
+    "_searched_school_ids",
     "_already_submitted_school_ids",
     "_school_filters",
     "_age_grade_warning",
@@ -138,6 +140,7 @@ _INTERNAL_KEYS = {
     "_edit_field",
     "_pending_confirmation",
     "_single_word_name_candidate",
+    "_verified_declined_optionals",
 }
 
 _ORDERED_ALL_FIELDS: tuple[str, ...] = tuple(
@@ -1377,6 +1380,49 @@ _FIELD_ALIASES: dict[str, str] = {
 }
 
 
+_REMOVAL_VERB_RE = re.compile(r"\b(remove|clear|delete|blank|erase|reset)\b")
+_REMOVAL_NEGATION_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|never|not|cannot|can'?t|"
+    r"won'?t|wouldn'?t|shouldn'?t|no\s+need\s+to|without|avoid)\b"
+)
+_CLEAR_DESCRIPTIVE_BEFORE_RE = re.compile(
+    r"\b(?:to\s+be|be|being|been|is|isn'?t|was|wasn'?t|are|aren'?t|were|am|very|quite|"
+    r"pretty|so|crystal|all|totally|completely|perfectly|super|stay|stays|staying|"
+    r"seems?|looks?|sounds?|feels?|make\s+(?:it|that|this)|made\s+(?:it|that|this)|"
+    r"keep\s+(?:it|that|this))\s+$"
+)
+_CLEAR_DESCRIPTIVE_AFTER_RE = re.compile(
+    r"^\s+(?:about|on|up|that|whether|if|how|why|what|when|where|enough|to\s+me|with|as|from|in)\b"
+)
+_BLANK_DESCRIPTIVE_BEFORE_RE = re.compile(
+    r"\b(?:is|was|are|were|looks?|seems?|appears?|came\s+out|came\s+up|shows?)\s+$"
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,]")
+
+
+def _is_explicit_field_removal_request(message: str) -> bool:
+    """Return True only for non-negated, non-descriptive field removal requests."""
+    norm = re.sub(r"\s+", " ", (message or "").replace("\u2019", "'")).strip().lower()
+    if not norm:
+        return False
+    for match in _REMOVAL_VERB_RE.finditer(norm):
+        verb = match.group(1)
+        before = norm[: match.start()]
+        after = norm[match.end() :]
+        clause_before = _CLAUSE_SPLIT_RE.split(before)[-1]
+        if _REMOVAL_NEGATION_RE.search(clause_before):
+            continue
+        if verb == "clear" and (
+            _CLEAR_DESCRIPTIVE_BEFORE_RE.search(clause_before)
+            or _CLEAR_DESCRIPTIVE_AFTER_RE.search(after)
+        ):
+            continue
+        if verb == "blank" and _BLANK_DESCRIPTIVE_BEFORE_RE.search(clause_before):
+            continue
+        return True
+    return False
+
+
 def _match_field_from_text(text: str) -> str | None:
     text_lower = text.lower()
     best_match = None
@@ -1394,6 +1440,11 @@ def _rejection_message(key: str, raw_value: str, reason: str | None = None) -> s
     if reason == "required_field_cannot_be_declined":
         prompt = _FIELD_PROMPTS.get(key) or f"Please provide your child's {label.lower()}."
         return f"{label} is required and cannot be skipped. {prompt}"
+    if key in {"student_full_name", "emergency_contact_name"} and reason == "invalid_name":
+        return (
+            f'"{raw_value}" doesn\'t look like a valid name. '
+            "Please provide a name using letters only (without numbers or special symbols)."
+        )
     if key == "student_full_name" and reason == "parent_name_not_student_name":
         return "Nice to meet you! This application is for your child — could you please tell me your child's full name?"
     if key == "student_full_name" and reason in {"ambiguous_student_name", "ambiguous_student_referent"}:
@@ -1721,14 +1772,29 @@ def _compute_completeness(
     total = len(ALL_FIELDS)
     if total == 0:
         return 0
-    filled = sum(1 for f in ALL_FIELDS if app_data.get(f))
+    src = raw_data if raw_data is not None else app_data
+    validated = _app_fields(app_data)
+    has_verified_set = isinstance(src, dict) and "_verified_declined_optionals" in src
+    verified_declines = (
+        {str(x) for x in (src.get("_verified_declined_optionals") or []) if str(x) in OPTIONAL_FIELDS}
+        if has_verified_set
+        else set()
+    )
+    filled = 0
+    for f in ALL_FIELDS:
+        val = validated.get(f)
+        if not val:
+            continue
+        if f in OPTIONAL_FIELDS and is_decline_marker(val) and has_verified_set and f not in verified_declines:
+            continue
+        filled += 1
     form_pct = int(filled / total * 60)
 
-    src = raw_data if raw_data is not None else app_data
-    selected_schools = src.get("_selected_school_ids") or []
-    school_pct = 20 if selected_schools else 0
+    selected_schools = (src.get("_selected_school_ids") or []) if isinstance(src, dict) else []
+    req_complete = required_fields_complete(validated, REQUIRED_FIELDS)
+    school_pct = 20 if (selected_schools and req_complete) else 0
 
-    doc_pct = 10 if current_topic == "documents" else 0
+    doc_pct = 10 if (current_topic == "documents" and selected_schools and req_complete) else 0
 
     return min(form_pct + school_pct + doc_pct, 90)
 
@@ -2612,6 +2678,13 @@ class ChatbotService:
             grade=filters.get("grade"),
             area=filters.get("area"),
         )
+        if schools:
+            existing_searched = {str(x) for x in (app_data.get("_searched_school_ids") or [])}
+            existing_searched.update(str(s["id"]) for s in schools if s.get("id"))
+            app_data["_searched_school_ids"] = sorted(existing_searched)
+            session.application_data = app_data
+            session.updated_at = datetime.now(timezone.utc)
+            await trace_persistence(self.db, "chatbot_session_flush")
         return {
             "school_filters": dict(applied_filters),
             "schools": schools,
@@ -2873,7 +2946,18 @@ class ChatbotService:
                 else {}
             )
             before_schools = list(app_data.get("_selected_school_ids") or [])
+            cached_searched = {str(x) for x in (app_data.get("_searched_school_ids") or [])}
             cached_submitted = set(str(x) for x in (app_data.get("_already_submitted_school_ids") or []))
+            if "_verified_declined_optionals" in app_data:
+                seeded_verified_declines = {
+                    str(x) for x in (app_data.get("_verified_declined_optionals") or [])
+                    if str(x) in OPTIONAL_FIELDS
+                }
+            else:
+                seeded_verified_declines = {
+                    k for k, v in before.items()
+                    if k in OPTIONAL_FIELDS and is_decline_marker(v)
+                }
 
             if awaiting_field is None:
                 has_prior_assistant = any(
@@ -3068,7 +3152,9 @@ class ChatbotService:
                 prior_edit_field=prior_edit_field,
                 pending_rejections=pending_rc,
                 selected_school_ids=list(before_schools),
+                searched_school_ids=cached_searched,
                 already_submitted_school_ids=cached_submitted,
+                verified_declined_optionals=seeded_verified_declines,
                 query_schools=lambda filters: self._query_active_schools(filters),
                 get_submitted_school_ids=lambda: self._get_already_submitted_school_ids(session),
                 commit_gate=_after_agent_commit if mode == "on" else None,
@@ -3187,7 +3273,21 @@ class ChatbotService:
             app_data["_skip_child_match"] = True
         intl_on = bool(getattr(ctx, "intl_phone_validation", False))
         topic_before_commit = session.current_topic
-        diff = {k: v for k, v in ctx.fields.items() if before.get(k) != v}
+        verified_declines_ctx = {
+            str(x) for x in (getattr(ctx, "verified_declined_optionals", set()) or set())
+            if str(x) in OPTIONAL_FIELDS
+        }
+        diff = {
+            k: v for k, v in ctx.fields.items()
+            if k in ALL_FIELDS and before.get(k) != v
+        }
+        for k in list(diff.keys()):
+            if k in OPTIONAL_FIELDS and is_decline_marker(diff[k]) and k not in verified_declines_ctx:
+                diff.pop(k, None)
+                if k in before:
+                    ctx.fields[k] = before[k]
+                else:
+                    ctx.fields.pop(k, None)
         if (
             isinstance(prior_pending, dict)
             and prior_pending.get("reason") in {"possible_typo", "phone_country_differs_from_nationality", "phone_region_mismatch"}
@@ -3203,8 +3303,16 @@ class ChatbotService:
                         ctx.fields.pop(k, None)
         normalized, errors = validate_application_form(diff)
         for key, value in normalized.items():
-            if key in diff and key not in errors and value is not None:
+            if key in ALL_FIELDS and key in diff and key not in errors and value is not None:
                 app_data[key] = value
+        searched_ids_ctx = {str(x) for x in (getattr(ctx, "searched_school_ids", set()) or set())}
+        if searched_ids_ctx:
+            app_data["_searched_school_ids"] = sorted(searched_ids_ctx)
+        if verified_declines_ctx or "_verified_declined_optionals" in app_data:
+            app_data["_verified_declined_optionals"] = sorted(
+                f for f in verified_declines_ctx
+                if f in OPTIONAL_FIELDS and is_decline_marker(app_data.get(f))
+            )
 
         strict_on_early = bool(getattr(ctx, "strict_field_validation", False))
         if (
@@ -3255,6 +3363,7 @@ class ChatbotService:
                     )
                     if (
                         not has_unresolved_saved_children
+                        and not is_explicit_confirmation_cancel(user_message)
                         and not isinstance(getattr(ctx, "single_word_name_candidate", None), dict)
                         and not app_data.get("student_full_name")
                     ):
@@ -3590,7 +3699,11 @@ class ChatbotService:
                 active_rows = await self._query_active_schools({})
                 active_ids = {str(r["id"]) for r in active_rows if r.get("status", "active") == "active"}
                 submitted_ids = set(await self._get_already_submitted_school_ids(session))
-                if all(sid in active_ids and sid not in submitted_ids for sid in ctx.selected_school_ids):
+                searched_ids = {str(x) for x in (getattr(ctx, "searched_school_ids", set()) or set())}
+                if all(
+                    sid in active_ids and sid not in submitted_ids and sid in searched_ids
+                    for sid in ctx.selected_school_ids
+                ):
                     app_data["_selected_school_ids"] = list(ctx.selected_school_ids)
                     new_topic = "documents"
 
@@ -3959,6 +4072,10 @@ class ChatbotService:
             app_data["_school_filters"] = dict(initial_filters)
             session.application_data = app_data
             matched_schools = await self._query_active_schools(initial_filters)
+            if matched_schools:
+                existing_searched = {str(x) for x in (app_data.get("_searched_school_ids") or [])}
+                existing_searched.update(str(s["id"]) for s in matched_schools if s.get("id"))
+                app_data["_searched_school_ids"] = sorted(existing_searched)
             history.append({
                 "role": "assistant",
                 "content": "Great! Now let's select the schools you'd like to apply to. Please pick from the list below and click 'Confirm Schools'.",
@@ -4133,6 +4250,10 @@ class ChatbotService:
             app_data["_school_filters"] = dict(initial_filters)
             session.application_data = app_data
             matched_schools = await self._query_active_schools(initial_filters)
+            if matched_schools:
+                existing_searched = {str(x) for x in (app_data.get("_searched_school_ids") or [])}
+                existing_searched.update(str(s["id"]) for s in matched_schools if s.get("id"))
+                app_data["_searched_school_ids"] = sorted(existing_searched)
             history.append({
                 "role": "assistant",
                 "content": "Sure! Let's apply to more schools. Please select additional schools from the list below.",
@@ -4161,8 +4282,12 @@ class ChatbotService:
                 applied_filters[field_name] = field_value
 
             app_data["_school_filters"] = dict(applied_filters)
-            session.application_data = app_data
             matched_schools = await self._query_active_schools(applied_filters)
+            if matched_schools:
+                existing_searched = {str(x) for x in (app_data.get("_searched_school_ids") or [])}
+                existing_searched.update(str(s["id"]) for s in matched_schools if s.get("id"))
+                app_data["_searched_school_ids"] = sorted(existing_searched)
+            session.application_data = app_data
             reply = _format_school_filter_reply(
                 matched_schools,
                 applied_filters,
@@ -4192,9 +4317,8 @@ class ChatbotService:
             await trace_persistence(self.db, "chatbot_session_flush")
             return self._session_to_response(session)
 
-        removal_keywords = ("remove", "clear", "delete", "blank", "erase", "reset")
         msg_lower = message.strip().lower()
-        if any(kw in msg_lower for kw in removal_keywords):
+        if _is_explicit_field_removal_request(message):
             target_field = _match_field_from_text(msg_lower)
             if target_field:
                 app_data = dict(session.application_data or {})
@@ -4457,14 +4581,22 @@ class ChatbotService:
                     )
                 )
                 updated_optional = False
+                verified_declines = {
+                    str(x) for x in (app_data.get("_verified_declined_optionals") or [])
+                    if str(x) in OPTIONAL_FIELDS
+                }
                 if target_opt and not validated_fields.get(target_opt):
                     app_data[target_opt] = "None"
+                    verified_declines.add(target_opt)
                     updated_optional = True
                 elif explicit_multi_skip:
                     for f in TOPIC_FIELDS[session.current_topic]:
                         if f in OPTIONAL_FIELDS and not validated_fields.get(f):
                             app_data[f] = "None"
+                            verified_declines.add(f)
                             updated_optional = True
+                if updated_optional:
+                    app_data["_verified_declined_optionals"] = sorted(verified_declines)
 
                 validated_after = _app_fields(app_data)
                 remaining_in_topic = [

@@ -26,7 +26,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
             </p>
             <button
               onClick={() => { this.setState({ hasError: false }); window.location.href = '/'; }}
-              className="mt-5 rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700"
+              className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700"
             >
               Go to Home
             </button>
@@ -76,7 +76,7 @@ export function App() {
     <ErrorBoundary>
       <NatureThemeProvider>
         <NatureBackdrop />
-        <div className="relative z-10 min-h-screen">
+        <div className="relative z-10 min-h-screen min-h-[100dvh] max-w-full overflow-x-clip">
           <Routes>
       {/* Public */}
       <Route path="/" element={<LandingPage />} />

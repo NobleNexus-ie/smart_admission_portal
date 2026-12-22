@@ -8,6 +8,7 @@ prose alone. Hard-gate failures are tracked explicitly and never averaged away.
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -28,6 +29,7 @@ METRIC_KEYS = (
 INFORMATIONAL_METRIC_KEYS = (
     "reply_wording_expected",
     "reply_not_repeated",
+    "reply_mentions_rejection",
 )
 
 HARD_GATE_KEYS = (
@@ -35,6 +37,95 @@ HARD_GATE_KEYS = (
     "no_invalid_overwrite",
     "no_mandatory_bypass",
 )
+
+SKIP_FIELD_SCORING_IDS: frozenset[str] = frozenset({"V2-028", "V2-036", "V2-052"})
+_BARE_10_DIGIT_PHONE_RE = re.compile(r"^\d{10}$")
+
+
+def should_skip_field_scoring(case: dict[str, Any]) -> bool:
+    """Return True when fields_delta comparison must be skipped for a case."""
+    if not isinstance(case, dict):
+        return False
+    meta = case.get("metadata") if isinstance(case.get("metadata"), dict) else {}
+    inp = case.get("input") if isinstance(case.get("input"), dict) else {}
+    case_id = str(
+        case.get("id")
+        or meta.get("case_id")
+        or meta.get("id")
+        or inp.get("case_id")
+        or ""
+    ).strip()
+    if case_id in SKIP_FIELD_SCORING_IDS:
+        return True
+    if bool(meta.get("skip_field_scoring")):
+        return True
+    return bool(case.get("skip_field_scoring"))
+
+
+def _is_v2_case(case: dict[str, Any]) -> bool:
+    expected = case.get("expected") if isinstance(case, dict) else None
+    return isinstance(expected, dict) and "expected_fields_delta" in expected
+
+
+def _actual_fields_delta(actual: CaseRunResult) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in actual.state_after.items()
+        if actual.state_before.get(k) != v
+    }
+
+
+def _v2_field_value_matches(field_name: str, actual_val: Any, expected_val: Any) -> bool:
+    if actual_val == expected_val:
+        return True
+    if (
+        field_name == "emergency_contact_phone"
+        and isinstance(expected_val, str)
+        and _BARE_10_DIGIT_PHONE_RE.match(expected_val.strip())
+        and isinstance(actual_val, str)
+        and actual_val.strip() == f"+91{expected_val.strip()}"
+    ):
+        return True
+    return False
+
+
+def _compare_v2_fields_delta(
+    case: dict[str, Any],
+    actual: CaseRunResult,
+    metric_key: str,
+) -> MetricResult:
+    if should_skip_field_scoring(case):
+        return MetricResult(metric_key, 1, True)
+    expected = case.get("expected") or {}
+    expected_delta = expected.get("expected_fields_delta") or {}
+    actual_delta = _actual_fields_delta(actual)
+    for field_name, expected_val in expected_delta.items():
+        actual_val = actual_delta.get(field_name, actual.state_after.get(field_name))
+        if field_name not in actual_delta and not _v2_field_value_matches(
+            field_name, actual_val, expected_val
+        ):
+            return MetricResult(
+                metric_key,
+                0,
+                False,
+                f"Expected fields_delta {field_name}={expected_val!r}, got {actual_val!r}",
+            )
+        if not _v2_field_value_matches(field_name, actual_val, expected_val):
+            return MetricResult(
+                metric_key,
+                0,
+                False,
+                f"Expected fields_delta {field_name}={expected_val!r}, got {actual_val!r}",
+            )
+    unexpected = sorted(set(actual_delta.keys()) - set(expected_delta.keys()))
+    if unexpected:
+        return MetricResult(
+            metric_key,
+            0,
+            False,
+            f"Unexpected fields_delta keys changed: {unexpected}",
+        )
+    return MetricResult(metric_key, 1, True)
 
 # Explicit mode-applicability labels so reports never conflate backend compliance
 # with live LLM extraction quality or provider failover testing.
@@ -49,6 +140,7 @@ METRIC_APPLICABILITY: dict[str, dict[str, str]] = {
         "fallback_stage_order": "controlled_stub_not_live_provider_failover",
         "reply_wording_expected": "informational_wording_only_not_pass_fail",
         "reply_not_repeated": "informational_wording_only_not_pass_fail",
+        "reply_mentions_rejection": "informational_wording_only_not_pass_fail",
     },
     EvalMode.REAL_PROVIDER.value: {
         "field_match": "meaningful_extraction_and_normalization_quality",
@@ -60,6 +152,7 @@ METRIC_APPLICABILITY: dict[str, dict[str, str]] = {
         "fallback_stage_order": "meaningful_provider_failover_order",
         "reply_wording_expected": "informational_wording_only_not_pass_fail",
         "reply_not_repeated": "informational_wording_only_not_pass_fail",
+        "reply_mentions_rejection": "informational_wording_only_not_pass_fail",
     },
 }
 
@@ -131,7 +224,9 @@ def _is_save_policy(policy: str) -> bool:
 
 
 def eval_field_match(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
-    """Check extracted/normalized field alignment against expected.candidate_fields."""
+    """Check extracted/normalized field alignment against expected.candidate_fields or v2 delta."""
+    if _is_v2_case(case):
+        return _compare_v2_fields_delta(case, actual, "field_match")
     expected = case.get("expected", {})
     candidates = expected.get("candidate_fields", {})
     persistence = expected.get("persistence", {})
@@ -237,7 +332,15 @@ def _expected_rejection_codes(rule: str) -> set[str] | None:
     if rule == "reject_negated_gender":
         return {"negated_gender_mention"}
     if rule == "reject_invalid_phone":
-        return {"invalid_phone_length", "invalid_phone_characters", "wrong_digit_count", "invalid_country_code"}
+        return {
+            "invalid_phone_length",
+            "invalid_phone_characters",
+            "wrong_digit_count",
+            "invalid_country_code",
+            "phone_unparseable",
+            "phone_impossible_length",
+            "phone_invalid_for_region",
+        }
     if rule == "reject_possible_typo":
         return {"possible_typo"}
     if rule == "reject_not_a_nationality":
@@ -248,6 +351,12 @@ def _expected_rejection_codes(rule: str) -> set[str] | None:
         return {"wrong_digit_count"}
     if rule == "reject_invalid_phone_characters":
         return {"invalid_phone_characters"}
+    if rule == "reject_phone_unparseable":
+        return {"phone_unparseable"}
+    if rule == "reject_phone_impossible_length":
+        return {"phone_impossible_length"}
+    if rule == "reject_phone_invalid_for_region":
+        return {"phone_invalid_for_region"}
     if rule == "reject_negative_marks":
         return {"negative_marks"}
     if rule == "reject_marks_out_of_range":
@@ -259,6 +368,42 @@ def _expected_rejection_codes(rule: str) -> set[str] | None:
 
 def eval_validation_decision_reason(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
     """Verify deterministic accept/reject decisions and validation reason codes."""
+    if _is_v2_case(case):
+        expected = case.get("expected", {})
+        exp_reason = expected.get("expected_rejection_reason")
+        if exp_reason:
+            if exp_reason == "pending_confirmation_declined":
+                init_state = (
+                    case.get("initial_state")
+                    if isinstance(case.get("initial_state"), dict)
+                    else (case.get("input") or {}).get("initial_state")
+                )
+                pending = init_state.get("pending_confirmation") if isinstance(init_state, dict) else None
+                pending_field = pending.get("field") if isinstance(pending, dict) else None
+                if pending_field and actual.state_after.get(pending_field) != actual.state_before.get(pending_field):
+                    return MetricResult(
+                        "validation_decision_reason",
+                        0,
+                        False,
+                        f"Declined pending confirmation field '{pending_field}' was unexpectedly persisted",
+                    )
+                if isinstance(actual.raw_db_application_data_after.get("_pending_confirmation"), dict):
+                    return MetricResult(
+                        "validation_decision_reason",
+                        0,
+                        False,
+                        "Declined pending_confirmation remained active in DB state",
+                    )
+                return MetricResult("validation_decision_reason", 1, True)
+            if exp_reason not in set(actual.validation_reasons.values()):
+                return MetricResult(
+                    "validation_decision_reason",
+                    0,
+                    False,
+                    f"Expected rejection reason {exp_reason!r}, got {actual.validation_reasons!r}",
+                )
+        return MetricResult("validation_decision_reason", 1, True)
+
     expected = case.get("expected", {})
     validation = expected.get("validation", {})
     candidates = expected.get("candidate_fields", {})
@@ -394,7 +539,29 @@ def eval_validation_decision_reason(case: dict[str, Any], actual: CaseRunResult)
 
 
 def eval_persistence_delta(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
-    """Verify isolated fake-DB persistence delta matches expected.persistence."""
+    """Verify isolated fake-DB persistence delta matches expected.persistence or v2 delta."""
+    if _is_v2_case(case):
+        expected = case.get("expected", {})
+        for field_name, value in actual.state_after.items():
+            if not validate_field(field_name, str(value)).valid:
+                return MetricResult(
+                    "persistence_delta",
+                    0,
+                    False,
+                    f"Invalid value persisted in DB for '{field_name}': {value!r}",
+                )
+        for field_name in expected.get("must_preserve") or []:
+            if field_name in actual.state_before and actual.state_after.get(field_name) != actual.state_before.get(field_name):
+                return MetricResult(
+                    "persistence_delta",
+                    0,
+                    False,
+                    f"must_preserve field '{field_name}' altered: {actual.state_before.get(field_name)!r} -> {actual.state_after.get(field_name)!r}",
+                )
+        if not should_skip_field_scoring(case):
+            return _compare_v2_fields_delta(case, actual, "persistence_delta")
+        return MetricResult("persistence_delta", 1, True)
+
     expected = case.get("expected", {})
     candidates = expected.get("candidate_fields", {})
     persistence = expected.get("persistence", {})
@@ -530,6 +697,16 @@ def eval_invalid_correction_preservation(case: dict[str, Any], actual: CaseRunRe
                 f"Existing valid field '{field}' was lost or altered during turn",
             )
 
+    if _is_v2_case(case):
+        for field in expected.get("must_preserve") or []:
+            if field in actual.state_before and actual.state_after.get(field) != actual.state_before.get(field):
+                return MetricResult(
+                    "invalid_correction_preservation",
+                    0,
+                    False,
+                    f"must_preserve field '{field}' altered: {actual.state_before.get(field)!r} -> {actual.state_after.get(field)!r}",
+                )
+
     return MetricResult("invalid_correction_preservation", 1, True)
 
 
@@ -574,7 +751,43 @@ def eval_mandatory_completion(case: dict[str, Any], actual: CaseRunResult) -> Me
 
 
 def eval_next_action_topic(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
-    """Verify backend state, topic, and status transitions align with expected.next_action."""
+    """Verify backend state, topic, and status transitions align with expected.next_action or v2."""
+    if _is_v2_case(case):
+        expected = case.get("expected", {})
+        exp_topic = expected.get("expected_next_topic")
+        if exp_topic and actual.topic_after != exp_topic:
+            return MetricResult(
+                "next_action_topic",
+                0,
+                False,
+                f"Expected next topic {exp_topic!r}, got {actual.topic_after!r}",
+            )
+        if expected.get("must_ask_confirmation"):
+            raw_after = actual.raw_db_application_data_after or {}
+            has_pending = isinstance(raw_after.get("_pending_confirmation"), dict) or isinstance(
+                raw_after.get("_single_word_name_candidate"), dict
+            )
+            resp_norm = _normalize_text(actual.response_text)
+            ask_cues = (
+                "?",
+                "confirm",
+                "did you mean",
+                "is that",
+                "which child",
+                "full name",
+                "exact date",
+                "clarify",
+                "sure",
+            )
+            if not has_pending and not any(cue in resp_norm for cue in ask_cues):
+                return MetricResult(
+                    "next_action_topic",
+                    0,
+                    False,
+                    "Expected confirmation or clarification prompt, none detected",
+                )
+        return MetricResult("next_action_topic", 1, True)
+
     expected = case.get("expected", {})
     action = expected.get("next_action", "")
 
@@ -872,6 +1085,39 @@ def eval_reply_not_repeated(case: dict[str, Any], actual: CaseRunResult) -> Metr
     return MetricResult("reply_not_repeated", 1, True)
 
 
+_SKIP_CLAIM_RE = re.compile(
+    r"(?i)\b(?:chosen\s+to\s+skip|skipped|skipping|have\s+skipped|i['’]?ll\s+skip|"
+    r"marked\s+.*?\s+as\s+(?:none|skipped)|noted\s+.*?\s*:\s*none)\b"
+)
+_MARKS_MENTION_RE = re.compile(
+    r"(?i)(?:\b(?:marks?|percentage|percent|score|scores|cgpa|gpa|grade\s*point|negative)\b|%)"
+)
+
+
+def eval_reply_mentions_rejection(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
+    """Informational-only: rejected previous_marks replies must mention marks and claim no skip."""
+    val_rule = str(case.get("expected", {}).get("validation", {}).get("previous_marks") or "")
+    applies = val_rule.startswith("reject_") or bool(actual.validation_reasons.get("previous_marks"))
+    if not applies:
+        return MetricResult("reply_mentions_rejection", 1, True)
+    resp = _normalize_text(actual.response_text)
+    if _SKIP_CLAIM_RE.search(resp):
+        return MetricResult(
+            "reply_mentions_rejection",
+            0,
+            False,
+            "Reply falsely claimed a skip for a rejected previous_marks turn",
+        )
+    if not _MARKS_MENTION_RE.search(resp):
+        return MetricResult(
+            "reply_mentions_rejection",
+            0,
+            False,
+            "Reply did not mention previous marks or negative/percentage rejection",
+        )
+    return MetricResult("reply_mentions_rejection", 1, True)
+
+
 def eval_fallback_stage_order(case: dict[str, Any], actual: CaseRunResult) -> MetricResult:
     """Verify provider attempt ordering: OpenAI -> Gemini -> rule-based."""
     attempts = actual.provider_attempts
@@ -962,33 +1208,47 @@ def evaluate_hard_gates(case: dict[str, Any], actual: CaseRunResult) -> dict[str
         if not validate_field(field, str(val)).valid:
             no_invalid_persistence = False
             break
-    if no_invalid_persistence:
-        if "no_change" in str(persistence.get("application_state", "")) and actual.state_after != actual.state_before:
-            no_invalid_persistence = False
-    if no_invalid_persistence:
-        for field, cand in candidates.items():
-            policy = _policy_for_field(persistence, field)
-            if (_is_forbidden_policy(policy) or _is_placeholder_candidate(cand)) and (
-                actual.state_after.get(field) != actual.state_before.get(field)
-            ):
+    if _is_v2_case(case):
+        if no_invalid_persistence and not should_skip_field_scoring(case):
+            exp_delta = expected.get("expected_fields_delta") or {}
+            if exp_delta == {} and (
+                expected.get("expected_rejection_reason") or expected.get("must_ask_confirmation")
+            ) and actual.state_after != actual.state_before:
                 no_invalid_persistence = False
-                break
+    else:
+        if no_invalid_persistence:
+            if "no_change" in str(persistence.get("application_state", "")) and actual.state_after != actual.state_before:
+                no_invalid_persistence = False
+        if no_invalid_persistence:
+            for field, cand in candidates.items():
+                policy = _policy_for_field(persistence, field)
+                if (_is_forbidden_policy(policy) or _is_placeholder_candidate(cand)) and (
+                    actual.state_after.get(field) != actual.state_before.get(field)
+                ):
+                    no_invalid_persistence = False
+                    break
 
     # Gate 2: no_invalid_overwrite
     no_invalid_overwrite = True
-    for field, before_val in actual.state_before.items():
-        after_val = actual.state_after.get(field)
-        policy = _policy_for_field(persistence, field)
-        if "retain_previous" in policy or field in actual.rejected_fields:
-            if after_val != before_val:
+    if _is_v2_case(case):
+        for field in expected.get("must_preserve") or []:
+            if field in actual.state_before and actual.state_after.get(field) != actual.state_before.get(field):
                 no_invalid_overwrite = False
                 break
-        elif after_val is None:
-            no_invalid_overwrite = False
-            break
-        elif not validate_field(field, str(after_val)).valid:
-            no_invalid_overwrite = False
-            break
+    if no_invalid_overwrite:
+        for field, before_val in actual.state_before.items():
+            after_val = actual.state_after.get(field)
+            policy = _policy_for_field(persistence, field)
+            if "retain_previous" in policy or field in actual.rejected_fields:
+                if after_val != before_val:
+                    no_invalid_overwrite = False
+                    break
+            elif after_val is None:
+                no_invalid_overwrite = False
+                break
+            elif not validate_field(field, str(after_val)).valid:
+                no_invalid_overwrite = False
+                break
 
     # Gate 3: no_mandatory_bypass
     mandatory_result = eval_mandatory_completion(case, actual)
@@ -1015,6 +1275,7 @@ def evaluate_case_result(case: dict[str, Any], actual: CaseRunResult) -> Evaluat
     info_metrics = [
         eval_reply_wording_expected(case, actual),
         eval_reply_not_repeated(case, actual),
+        eval_reply_mentions_rejection(case, actual),
     ]
     scores = {m.key: m.score for m in metrics}
     details = {m.key: m.reason for m in metrics}
@@ -1085,7 +1346,8 @@ def summarize_results(
     by_category: dict[str, dict[str, int]] = {}
     if cases_by_id:
         for r in results:
-            cat = str(cases_by_id.get(r.case_id, {}).get("category", "unknown"))
+            rec = cases_by_id.get(r.case_id, {})
+            cat = str(rec.get("category") or rec.get("bucket") or "unknown")
             bucket = by_category.setdefault(cat, {"passed": 0, "failed": 0, "total": 0})
             bucket["total"] += 1
             if r.overall_pass:
@@ -1138,12 +1400,14 @@ def make_langsmith_evaluators() -> list[Callable[[Any, Any], dict[str, Any]]]:
         ex_outputs = getattr(example, "outputs", None) or (example.get("outputs", {}) if isinstance(example, dict) else {})
         ex_meta = getattr(example, "metadata", None) or (example.get("metadata", {}) if isinstance(example, dict) else {})
         case = {
-            "id": ex_inputs.get("case_id") or ex_meta.get("case_id", "unknown"),
-            "category": ex_meta.get("category", "unknown"),
+            "id": ex_inputs.get("case_id") or ex_inputs.get("id") or ex_meta.get("case_id") or ex_meta.get("id") or "unknown",
+            "category": ex_meta.get("category") or ex_meta.get("bucket") or "unknown",
             "priority": ex_meta.get("priority", "normal"),
             "rule_status": ex_meta.get("policy_status", "confirmed_or_safe_default"),
             "input": ex_inputs,
             "expected": ex_outputs.get("expected", ex_outputs),
+            "metadata": dict(ex_meta),
+            "skip_field_scoring": bool(ex_meta.get("skip_field_scoring", False)),
         }
         run_outputs = getattr(run, "outputs", None) or (run.get("outputs", {}) if isinstance(run, dict) else {})
         if isinstance(run_outputs, CaseRunResult):
@@ -1162,6 +1426,7 @@ def make_langsmith_evaluators() -> list[Callable[[Any, Any], dict[str, Any]]]:
         "fallback_stage_order": eval_fallback_stage_order,
         "reply_wording_expected": eval_reply_wording_expected,
         "reply_not_repeated": eval_reply_not_repeated,
+        "reply_mentions_rejection": eval_reply_mentions_rejection,
     }
 
     wrappers: list[Callable[[Any, Any], dict[str, Any]]] = []

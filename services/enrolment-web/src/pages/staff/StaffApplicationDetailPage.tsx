@@ -168,7 +168,7 @@ export function StaffApplicationDetailPage() {
     <AnimatedPage className="page-container max-w-4xl space-y-6">
       <Link
         to="/staff/applications"
-        className="inline-flex items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
+        className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
       >
         <ArrowLeft className="h-4 w-4" />
         All applications
@@ -228,9 +228,9 @@ export function StaffApplicationDetailPage() {
               ['Special needs', fd?.special_needs],
               ['Medical conditions', fd?.medical_conditions],
             ] as [string, string | undefined][]).map(([k, v]) => (
-              <div key={k}>
+              <div key={k} className="min-w-0">
                 <dt className="text-slate-400">{k}</dt>
-                <dd className="font-medium text-slate-800">{v || '—'}</dd>
+                <dd className="break-words font-medium text-slate-800">{v || '—'}</dd>
               </div>
             ))}
           </dl>
@@ -245,15 +245,15 @@ export function StaffApplicationDetailPage() {
           ) : (
             <ul className="mt-4 space-y-2">
               {app.documents.map((doc) => (
-                <li key={doc.id} className="flex items-center gap-2 text-sm text-slate-700">
-                  <FileText className="h-4 w-4 text-brand-500" />
+                <li key={doc.id} className="flex flex-wrap items-center gap-2 text-sm text-slate-700">
+                  <FileText className="h-4 w-4 shrink-0 text-brand-500" />
                   <span className="font-medium">{doc.category}</span>
                   <span className="text-slate-300">·</span>
                   <a
                     href={authenticatedUrl(doc.download_url)}
                     target="_blank"
                     rel="noreferrer"
-                    className="text-brand-600 hover:text-brand-700 transition"
+                    className="inline-flex min-h-[44px] items-center break-all text-brand-600 transition hover:text-brand-700"
                   >
                     {doc.file_name}
                   </a>
@@ -271,7 +271,7 @@ export function StaffApplicationDetailPage() {
             <ul className="mt-4 space-y-4">
               {app.info_requests.map((req) => (
                 <li key={req.id} className="text-sm">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge variant={req.status === 'pending' ? 'info' : 'neutral'} dot>
                       {req.status}
                     </Badge>
@@ -363,15 +363,15 @@ export function StaffApplicationDetailPage() {
             placeholder="Select a reason..."
           />
           <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label className="field-label">Additional details</label>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label className="field-label mb-0">Additional details</label>
               <button
                 type="button"
                 disabled={!reason.trim() || improving}
                 onClick={() => handleImproveText(reason, setReason, 'rejection')}
-                className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 disabled:opacity-40"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 disabled:opacity-40"
               >
-                <Sparkles className="h-3 w-3" />
+                <Sparkles className="h-3.5 w-3.5" />
                 {improving ? 'Improving...' : 'Improve with AI'}
               </button>
             </div>
@@ -380,7 +380,7 @@ export function StaffApplicationDetailPage() {
               onChange={(e) => setReason(e.target.value)}
               placeholder="Provide additional context for the parent (optional)..."
               rows={4}
-              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-800 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base leading-relaxed text-slate-800 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
             />
           </div>
         </div>
@@ -430,7 +430,7 @@ export function StaffApplicationDetailPage() {
                   <button
                     type="button"
                     onClick={() => setShowPrevRequest(!showPrevRequest)}
-                    className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-amber-700 transition hover:text-amber-900"
+                    className="mt-1 inline-flex min-h-[44px] items-center gap-1 pr-2 text-xs font-medium text-amber-700 transition hover:text-amber-900"
                   >
                     {showPrevRequest ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                     {showPrevRequest ? 'Hide previous request' : 'View previous request'}
@@ -480,12 +480,12 @@ export function StaffApplicationDetailPage() {
           </div>
 
           {/* Subject line */}
-          <div className="flex items-center gap-2 border-b border-slate-100 py-2">
-            <span className="text-xs font-medium text-slate-400 w-14 shrink-0">Subject:</span>
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 py-2">
+            <span className="w-14 shrink-0 text-xs font-medium text-slate-400">Subject:</span>
             <input
               value={infoSubject}
               onChange={(e) => setInfoSubject(e.target.value)}
-              className="flex-1 bg-transparent text-sm font-medium text-slate-800 outline-none placeholder:text-slate-300"
+              className="min-h-[44px] min-w-0 flex-1 bg-transparent text-base font-medium text-slate-800 outline-none placeholder:text-slate-300 sm:text-sm"
               placeholder="Subject line..."
             />
           </div>
@@ -500,7 +500,7 @@ export function StaffApplicationDetailPage() {
                     key={f}
                     type="button"
                     onClick={() => toggleItem(infoFields, f, setInfoFields)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all ${
+                    className={`min-h-[44px] rounded-xl px-3 py-2 text-xs font-medium transition-all ${
                       infoFields.includes(f)
                         ? 'bg-brand-600 text-white shadow-sm'
                         : 'bg-slate-50 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-100'
@@ -519,13 +519,13 @@ export function StaffApplicationDetailPage() {
                     key={d}
                     type="button"
                     onClick={() => toggleItem(infoDocs, d, setInfoDocs)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-all ${
+                    className={`min-h-[44px] rounded-xl px-3 py-2 text-xs font-medium transition-all ${
                       infoDocs.includes(d)
                         ? 'bg-brand-600 text-white shadow-sm'
                         : 'bg-slate-50 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-100'
                     }`}
                   >
-                    <FileText className="mr-1 inline h-3 w-3" />
+                    <FileText className="mr-1 inline h-3.5 w-3.5" />
                     {d.replace(/_/g, ' ')}
                   </button>
                 ))}
@@ -535,15 +535,15 @@ export function StaffApplicationDetailPage() {
 
           {/* Compose area */}
           <div className="pt-3">
-            <div className="mb-1.5 flex items-center justify-between">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-400">Message</span>
               <button
                 type="button"
                 disabled={!infoMessage.trim() || improving}
                 onClick={() => handleImproveText(infoMessage, setInfoMessage, 'info_request')}
-                className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 hover:shadow-sm disabled:opacity-40"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 hover:shadow-sm disabled:opacity-40"
               >
-                <Sparkles className="h-3 w-3" />
+                <Sparkles className="h-3.5 w-3.5" />
                 {improving ? 'Improving...' : 'Improve with AI'}
               </button>
             </div>
@@ -552,7 +552,7 @@ export function StaffApplicationDetailPage() {
               onChange={(e) => setInfoMessage(e.target.value)}
               placeholder="Dear Parent,&#10;&#10;We are reviewing your child's application and require the following additional information...&#10;&#10;Best regards,&#10;Admissions Team"
               rows={8}
-              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm leading-relaxed text-slate-800 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 placeholder:text-slate-300"
+              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-base leading-relaxed text-slate-800 shadow-sm transition placeholder:text-slate-300 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
             />
           </div>
 

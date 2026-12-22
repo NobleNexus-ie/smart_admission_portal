@@ -52,6 +52,10 @@ def redact_text(text: str) -> str:
 def redact_trace_payload(payload: Any) -> Any:
     """Redact PII from anything bound for a trace. Never raises."""
     try:
+        from app.services.chatbot_observability import should_redact_traces
+
+        if not should_redact_traces():
+            return payload
         if isinstance(payload, str):
             return redact_text(payload)
         if isinstance(payload, dict):
@@ -67,6 +71,10 @@ def redact_trace_payload(payload: Any) -> Any:
 
 def redact_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """Run/trace metadata: keep allow-listed hashed session IDs and scalars, scrub strings."""
+    from app.services.chatbot_observability import should_redact_traces
+
+    if not should_redact_traces():
+        return dict(metadata)
     safe: dict[str, Any] = {}
     for key, value in metadata.items():
         if key == "session_id" and isinstance(value, str) and _HASHED_SESSION_RE.fullmatch(value):
@@ -140,6 +148,10 @@ class _PersistenceGateMiddleware(AgentMiddleware):
                     self._ctx.edit_field = snap[9]
                 if len(snap) >= 11:
                     self._ctx.prior_edit_field = snap[10]
+                if len(snap) >= 12:
+                    self._ctx.searched_school_ids = set(snap[11])
+                if len(snap) >= 13:
+                    self._ctx.verified_declined_optionals = set(snap[12])
             self._ctx.rejections.clear()
             self._ctx.rejected_attempts.clear()
             self._ctx.needs_confirmation.clear()

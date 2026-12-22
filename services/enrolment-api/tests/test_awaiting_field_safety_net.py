@@ -246,7 +246,7 @@ def test_vrm003_decline_optional_blocked_when_pending_typo_or_phone_confirm(monk
             ]
         if user_message == "no":
             return [
-                _call("decline_optional", {"field": "nationality"}),
+                _call("decline_optional", {"field": "nationality", "evidence": "no"}),
                 _say("Got it—could you please type your child's nationality again?"),
             ]
         return ae.default_script(candidates, user_message, ctx)

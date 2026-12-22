@@ -637,7 +637,7 @@ def test_decline_previous_marks_then_sam_saves_emergency_contact_on_first_try(mo
         strict_field_validation=True,
     )
     decline_tool = next(t for t in build_agent_tools(ctx_dup) if t.name == "decline_optional")
-    dup_out = decline_tool.invoke({"field": "previous_marks"})
+    dup_out = decline_tool.invoke({"field": "previous_marks", "evidence": "no"})
     assert dup_out["ok"] is False
     assert dup_out["error"]["code"] == "already_set"
 
@@ -1666,5 +1666,212 @@ def test_zero_saved_children_snapshot_prompt_hint_and_no_forced_picker_lock(monk
     assert saved_resp["no_saved_children"] is False
     assert saved_resp["saved_children_count"] == 1
     assert saved_resp["awaiting_child_selection"] is True
+
+
+@pytest.mark.parametrize("affirmative", ["yes", "yeah", "yep", "sure", "ok"])
+@pytest.mark.parametrize("mode", ["fields_and_new_child", "empty_fields_new_child", "zero_tool_calls"])
+def test_bare_affirmative_confirms_active_pending_single_word_name(monkeypatch, affirmative, mode):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    saved_children = [
+        {"id": "c1", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"},
+        {"id": "c2", "name": "Meera Sharma", "dob": "2017-08-19", "gender": "Female"},
+    ]
+    s = _Session(
+        topic="student_details",
+        data={
+            "_children": saved_children,
+            "_awaiting_field": "student_full_name",
+            "_pending_confirmation": {
+                "field": "student_full_name",
+                "value": "Ahaan",
+                "reason": "single_word_name",
+            },
+        },
+        history=[{"role": "assistant", "content": "Is Ahaan a new child's full name to add?"}],
+    )
+    if mode == "fields_and_new_child":
+        script = [
+            _call(
+                "propose_fields",
+                {"fields": {"student_full_name": "Ahaan"}, "new_child": True, "evidence": affirmative},
+            ),
+            _say("Great! What is Ahaan's date of birth?"),
+        ]
+    elif mode == "empty_fields_new_child":
+        script = [
+            _call(
+                "propose_fields",
+                {"fields": {}, "new_child": True, "evidence": affirmative},
+            ),
+            _say("Great! What is Ahaan's date of birth?"),
+        ]
+    else:
+        script = [_say("Great! What is Ahaan's date of birth?")]
+
+    fake = _FakeModel(script=script)
+    _use_fake_agent(monkeypatch, fake)
+    resp = _respond(s, affirmative)
+
+    sys_msg = next(str(m.content) for m in fake.seen[0] if isinstance(m, SystemMessage))
+    assert "Saved children exist (" not in sys_msg
+    assert resp["application_data"]["student_full_name"] == "Ahaan"
+    assert "pending_confirmation" not in resp
+    assert "_pending_confirmation" not in s.application_data
+    assert resp["awaiting_field"] == "date_of_birth"
+    assert resp["children"] == []
+
+
+@pytest.mark.parametrize("affirmative", ["yes", "sure", "ok"])
+def test_bare_affirmative_without_pending_confirmation_does_not_invent_or_commit(monkeypatch, affirmative):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+
+    saved_children = [{"id": "c1", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"}]
+
+    # A) awaiting_child_selection with no pending confirmation: empty new_child or field="Yes" blocked
+    for tool_args in (
+        {"fields": {}, "new_child": True, "evidence": affirmative},
+        {"fields": {"student_full_name": affirmative.title()}, "new_child": True, "evidence": affirmative},
+    ):
+        memory.reset_checkpointer()
+        s_child = _Session(
+            topic="student_details",
+            data={"_children": saved_children, "_awaiting_field": "student_full_name"},
+            history=[{"role": "assistant", "content": "Would you like Aarav Sharma or a new child?"}],
+        )
+        _use_fake_agent(
+            monkeypatch,
+            _FakeModel(
+                script=[
+                    _call("propose_fields", tool_args),
+                    _say("Could you clarify whether to select Aarav Sharma or add a new child?"),
+                ]
+            ),
+        )
+        r_child = _respond(s_child, affirmative)
+        assert r_child["application_data"] == {}
+        assert r_child["skip_child_match"] is False
+        assert r_child["awaiting_child_selection"] is True
+        assert "_pending_confirmation" not in s_child.application_data
+
+    # B) mid-form awaiting date_of_birth with no pending confirmation
+    memory.reset_checkpointer()
+    s_dob = _Session(
+        topic="student_details",
+        data={"student_full_name": "Ahaan Patel", "_awaiting_field": "date_of_birth"},
+        history=[{"role": "assistant", "content": "What is Ahaan Patel's date of birth?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[_say("Could you please share Ahaan Patel's date of birth?")]),
+    )
+    r_dob = _respond(s_dob, affirmative)
+    assert "date_of_birth" not in r_dob["application_data"]
+    assert r_dob["awaiting_field"] == "date_of_birth"
+    assert "_pending_confirmation" not in s_dob.application_data
+
+
+@pytest.mark.parametrize("negated_reply", ["no", "wait, don't add", "yes, wait, don't add"])
+def test_negated_reply_does_not_confirm_pending_and_clears_state(monkeypatch, negated_reply):
+    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
+    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
+    monkeypatch.setattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", True)
+
+    # A) single_word_name pending confirmation with saved children
+    saved_children = [{"id": "c1", "name": "Aarav Sharma", "dob": "2015-03-14", "gender": "Male"}]
+    s_name = _Session(
+        topic="student_details",
+        data={
+            "_children": saved_children,
+            "_awaiting_field": "student_full_name",
+            "_pending_confirmation": {
+                "field": "student_full_name",
+                "value": "Ahaan",
+                "reason": "single_word_name",
+            },
+        },
+        history=[{"role": "assistant", "content": "Is Ahaan a new child's full name to add?"}],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(
+            script=[
+                _call("propose_fields", {"fields": {}, "new_child": True, "evidence": negated_reply}),
+                _say("No problem, I won't add Ahaan."),
+            ]
+        ),
+    )
+    r_name = _respond(s_name, negated_reply)
+    assert "student_full_name" not in r_name["application_data"]
+    assert r_name["skip_child_match"] is False
+    assert "_pending_confirmation" not in s_name.application_data
+    assert "_single_word_name_candidate" not in s_name.application_data
+
+    # Subsequent bare "yes" must NOT commit cancelled Ahaan
+    _use_fake_agent(
+        monkeypatch,
+        _FakeModel(script=[_say("Would you like to select Aarav Sharma or add a new child?")]),
+    )
+    r_follow = _respond(s_name, "yes")
+    assert "student_full_name" not in r_follow["application_data"]
+    assert r_follow["skip_child_match"] is False
+
+    # B) possible_typo pending confirmation
+    memory.reset_checkpointer()
+    s_typo = _Session(
+        topic="student_details",
+        data={
+            "student_full_name": "Udhay Kumar",
+            "_awaiting_field": "date_of_birth",
+            "_pending_confirmation": {
+                "field": "date_of_birth",
+                "value": "2006-09-08",
+                "raw_value": "8september 2006",
+                "candidates": ["2006-09-08"],
+                "reason": "possible_typo",
+            },
+        },
+        history=[{"role": "assistant", "content": "Did you mean 8 September 2006?"}],
+    )
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say("Okay, I won't save that date.")]))
+    r_typo = _respond(s_typo, negated_reply)
+    assert "date_of_birth" not in r_typo["application_data"]
+    assert "_pending_confirmation" not in s_typo.application_data
+
+    # C) phone_region_mismatch pending confirmation
+    memory.reset_checkpointer()
+    s_phone = _Session(
+        topic="additional_info",
+        data={
+            "student_full_name": "Kriti Sanon",
+            "date_of_birth": "2006-11-08",
+            "gender": "Female",
+            "nationality": "Russian",
+            "grade_applying_for": "Grade 7",
+            "previous_school_name": "St. Anna",
+            "previous_board": "ICSE",
+            "previous_marks": "None",
+            "emergency_contact_name": "Sam",
+            "_awaiting_field": "emergency_contact_phone",
+            "_pending_confirmation": {
+                "field": "emergency_contact_phone",
+                "value": "+353878798299",
+                "reason": "phone_region_mismatch",
+                "nationality": "Russian",
+                "phone_region": "IE",
+                "nationality_region": "RU",
+                "phone_country_code": "+353",
+                "nationality_country_code": "+7",
+            },
+        },
+        history=[{"role": "assistant", "content": "Confirm +353878798299?"}],
+    )
+    _use_fake_agent(monkeypatch, _FakeModel(script=[_say("Okay, please share another phone number.")]))
+    r_phone = _respond(s_phone, negated_reply)
+    assert "emergency_contact_phone" not in r_phone["application_data"]
+    assert "_pending_confirmation" not in s_phone.application_data
+
 
 

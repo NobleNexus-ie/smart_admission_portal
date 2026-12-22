@@ -32,3 +32,4 @@ API_KEYS_AND_SERVICES.md
 services/enrolment-api/evals/out/
 VedaAcademy Agentic AI Engineering Handoff.pdf
 VedaAcademy_LangSmith_Observability_Evaluation_Implementation_Plan.md
+*.tsbuildinfo

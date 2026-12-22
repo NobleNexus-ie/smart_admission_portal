@@ -143,7 +143,7 @@ def test_next_field_skips_declined_optional_fields():
     tools = {t.name: t for t in build_agent_tools(ctx)}
     assert _state_snapshot(ctx)["next_field"] == "previous_school_name"
 
-    declined = tools["decline_optional"].invoke({"field": "previous_school_name"})
+    declined = tools["decline_optional"].invoke({"field": "previous_school_name", "evidence": "no"})
     assert declined["ok"] is True
     assert ctx.fields["previous_school_name"] == "None"
     assert _state_snapshot(ctx)["next_field"] == "previous_board"
@@ -165,7 +165,7 @@ def test_next_field_skips_declined_optional_fields():
     )
     tools_nat = {t.name: t for t in build_agent_tools(ctx_nat)}
     assert _state_snapshot(ctx_nat)["next_field"] == "nationality"
-    tools_nat["decline_optional"].invoke({"field": "nationality"})
+    tools_nat["decline_optional"].invoke({"field": "nationality", "evidence": "skip"})
     assert _state_snapshot(ctx_nat)["next_field"] is None
 
     fake_nat = _FakeToolModel(script=[_say("Moving on.")])
@@ -606,7 +606,7 @@ def test_at006_skip_nationality_direct_agent_turn_calls_decline_optional():
     )
     fake = _FakeToolModel(
         script=[
-            _call("decline_optional", {"field": "nationality"}),
+            _call("decline_optional", {"field": "nationality", "evidence": "skip"}),
             _call("advance_topic"),
             _say("No problem! What grade would you like to apply for?"),
         ]

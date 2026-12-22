@@ -131,6 +131,7 @@ export function DocumentUpload({
                     if (inputRef.current) inputRef.current.value = '';
                   }}
                   aria-label="Remove file"
+                  className="!h-11 !w-11 min-h-[44px] min-w-[44px] shrink-0 !p-0"
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -142,7 +143,7 @@ export function DocumentUpload({
             type="button"
             disabled={disabled}
             onClick={() => inputRef.current?.click()}
-            className="flex w-full flex-col items-center gap-2 py-2 text-sm text-slate-600"
+            className="flex min-h-[88px] w-full flex-col items-center justify-center gap-2 py-2 text-center text-sm text-slate-600"
           >
             <FileUp className="h-8 w-8 text-brand-600" />
             <span>

@@ -59,11 +59,11 @@ export function ApplyEmbedPage() {
           Sign in or create a parent account to continue your application.
         </p>
         <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
-          <Link to="/register">
-            <Button size="lg">Register</Button>
+          <Link to="/register" className="w-full sm:w-auto">
+            <Button size="lg" className="w-full sm:w-auto">Register</Button>
           </Link>
-          <Link to="/login">
-            <Button size="lg" variant="outline">
+          <Link to="/login" className="w-full sm:w-auto">
+            <Button size="lg" variant="outline" className="w-full sm:w-auto">
               Login
             </Button>
           </Link>

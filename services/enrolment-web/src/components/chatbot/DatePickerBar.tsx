@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
 import {
   Calendar,
   Check,
@@ -7,6 +14,7 @@ import {
   SendHorizontal,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
+import { Dropdown, type DropdownOption } from '@/components/ui/Dropdown';
 
 const MONTH_NAMES = [
   'January',
@@ -97,6 +105,9 @@ export function DatePickerBar({
   disabled,
   errorHint,
 }: DatePickerBarProps) {
+  const dateInputId = useId();
+  const errorId = `${dateInputId}-error`;
+
   const today = useMemo(() => {
     const now = new Date();
     return {
@@ -112,6 +123,13 @@ export function DatePickerBar({
   const [viewYear, setViewYear] = useState<number>(parsed?.year ?? defaultYear);
   const [viewMonth, setViewMonth] = useState<number>(parsed?.month ?? 1);
   const [showGrid, setShowGrid] = useState(true);
+  const [dateInputValue, setDateInputValue] = useState<string>(value);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDateInputValue(value);
+    setLocalError(null);
+  }, [value]);
 
   useEffect(() => {
     if (parsed) {
@@ -130,12 +148,38 @@ export function DatePickerBar({
     return list;
   }, [today.year, parsed?.year]);
 
+  const minAllowedYear = years[years.length - 1];
+  const maxAllowedYear = years[0];
+  const minIso = toIsoDate(minAllowedYear, 1, 1);
+  const maxIso = toIsoDate(maxAllowedYear, 12, 31);
+
+  const monthOptions = useMemo<DropdownOption[]>(
+    () =>
+      MONTH_NAMES.map((name, idx) => ({
+        value: String(idx + 1),
+        label: name,
+      })),
+    [],
+  );
+
+  const yearOptions = useMemo<DropdownOption[]>(
+    () => years.map((y) => ({ value: String(y), label: String(y) })),
+    [years],
+  );
+
   const totalDays = daysInMonth(viewYear, viewMonth);
   const firstWeekday = new Date(viewYear, viewMonth - 1, 1).getDay();
 
-  const dayOptions = useMemo(() => {
-    return Array.from({ length: totalDays }, (_, i) => i + 1);
-  }, [totalDays]);
+  const dayDropdownOptions = useMemo<DropdownOption[]>(
+    () => [
+      { value: '', label: 'Day' },
+      ...Array.from({ length: totalDays }, (_, i) => ({
+        value: String(i + 1),
+        label: String(i + 1),
+      })),
+    ],
+    [totalDays],
+  );
 
   const calendarCells = useMemo(() => {
     const cells: Array<number | null> = [];
@@ -154,9 +198,12 @@ export function DatePickerBar({
   function applyMonthYear(nextYear: number, nextMonth: number) {
     setViewYear(nextYear);
     setViewMonth(nextMonth);
+    setLocalError(null);
     if (parsed) {
       const clampedDay = Math.min(parsed.day, daysInMonth(nextYear, nextMonth));
-      onChange(toIsoDate(nextYear, nextMonth, clampedDay));
+      const nextIso = toIsoDate(nextYear, nextMonth, clampedDay);
+      setDateInputValue(nextIso);
+      onChange(nextIso);
     }
   }
 
@@ -175,40 +222,82 @@ export function DatePickerBar({
 
   function handleDaySelect(day: number) {
     if (disabled) return;
-    onChange(toIsoDate(viewYear, viewMonth, day));
+    const nextIso = toIsoDate(viewYear, viewMonth, day);
+    setDateInputValue(nextIso);
+    setLocalError(null);
+    onChange(nextIso);
   }
+
+  function handleNativeDateChange(e: ChangeEvent<HTMLInputElement>) {
+    const raw = e.target.value;
+    if (e.target.validity.badInput) {
+      setLocalError('Please enter a complete, valid date (YYYY-MM-DD).');
+      return;
+    }
+    if (!raw) {
+      setDateInputValue('');
+      setLocalError(null);
+      onChange('');
+      return;
+    }
+    setDateInputValue(raw);
+    const nextParsed = parseIsoDate(raw);
+    if (!nextParsed) {
+      setLocalError('Please enter a valid calendar date.');
+      return;
+    }
+    if (raw < minIso || raw > maxIso) {
+      setLocalError(`Please choose a date between ${minAllowedYear} and ${maxAllowedYear}.`);
+      return;
+    }
+    setLocalError(null);
+    setViewYear(nextParsed.year);
+    setViewMonth(nextParsed.month);
+    onChange(raw);
+  }
+
+  const canSubmit = Boolean(parsed) && !localError && dateInputValue === value;
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (disabled || !parsed) return;
+    if (disabled) return;
+    if (localError) return;
+    if (!parsed || dateInputValue !== value) {
+      setLocalError('Please select or enter a complete date of birth.');
+      return;
+    }
     onSend(toIsoDate(parsed.year, parsed.month, parsed.day));
   }
 
-  const minAllowedYear = years[years.length - 1];
-  const maxAllowedYear = years[0];
   const canPrevMonth = viewYear > minAllowedYear || (viewYear === minAllowedYear && viewMonth > 1);
   const canNextMonth = viewYear < maxAllowedYear || (viewYear === maxAllowedYear && viewMonth < 12);
+  const displayError = localError || errorHint;
 
   return (
-    <div className="mx-auto mb-2.5 max-w-3xl rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 shadow-sm backdrop-blur-sm">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div
+      data-nature-quiet="true"
+      className="mx-auto mb-2.5 max-w-3xl rounded-xl border border-slate-200/85 bg-white/90 px-3 py-2.5 shadow-soft backdrop-blur-md"
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
         <div className="flex items-center gap-1.5 font-medium text-slate-700">
-          <Calendar className="h-3.5 w-3.5 text-brand-500" />
-          <span>Date of birth</span>
+          <Calendar className="h-3.5 w-3.5 text-emerald-600" />
+          <label htmlFor={dateInputId} className="cursor-pointer">
+            Date of birth
+          </label>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span
             className={`font-medium ${
-              parsed ? 'text-emerald-600' : 'text-slate-400'
+              parsed && !localError ? 'text-emerald-600' : 'text-slate-400'
             }`}
           >
-            {parsed ? formatDisplayDate(value) : 'Select a date'}
+            {parsed && !localError ? formatDisplayDate(value) : 'Select or type a date'}
           </span>
           <button
             type="button"
             onClick={() => setShowGrid((prev) => !prev)}
             disabled={disabled}
-            className="text-xs text-slate-500 underline-offset-2 transition hover:text-brand-600 hover:underline disabled:opacity-50"
+            className="inline-flex min-h-[44px] items-center px-2 text-xs text-slate-500 underline-offset-2 transition hover:text-emerald-700 hover:underline disabled:opacity-50"
           >
             {showGrid ? 'Hide calendar' : 'Show calendar'}
           </button>
@@ -217,7 +306,7 @@ export function DatePickerBar({
               type="button"
               onClick={onCancelEdit}
               disabled={disabled}
-              className="text-xs text-slate-500 underline-offset-2 transition hover:text-slate-700 hover:underline disabled:opacity-50"
+              className="inline-flex min-h-[44px] items-center px-2 text-xs text-slate-500 underline-offset-2 transition hover:text-slate-700 hover:underline disabled:opacity-50"
             >
               Cancel
             </button>
@@ -225,88 +314,39 @@ export function DatePickerBar({
         </div>
       </div>
 
+      {/* Primary native date input + Send/Confirm action */}
       <form
         onSubmit={handleSubmit}
         className="flex flex-col gap-2 sm:flex-row sm:items-center"
       >
-        <div className="flex flex-1 flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            aria-label="Previous month"
-            onClick={() => stepMonth(-1)}
-            disabled={disabled || !canPrevMonth}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-sm transition hover:border-brand-300 hover:text-brand-600 disabled:opacity-40"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </button>
-
-          <select
-            aria-label="Birth month"
-            value={viewMonth}
-            onChange={(e) => applyMonthYear(viewYear, Number(e.target.value))}
+        <div className="flex flex-1 flex-wrap items-center gap-2">
+          <input
+            id={dateInputId}
+            type="date"
+            aria-label="Date of birth (YYYY-MM-DD)"
+            aria-invalid={Boolean(displayError)}
+            aria-describedby={displayError ? errorId : undefined}
+            value={dateInputValue}
+            min={minIso}
+            max={maxIso}
+            onChange={handleNativeDateChange}
             disabled={disabled}
-            className="min-w-[116px] flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 disabled:opacity-50 sm:flex-none"
-          >
-            {MONTH_NAMES.map((name, idx) => (
-              <option key={name} value={idx + 1}>
-                {name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Birth year"
-            value={viewYear}
-            onChange={(e) => applyMonthYear(Number(e.target.value), viewMonth)}
-            disabled={disabled}
-            className="w-20 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 disabled:opacity-50"
-          >
-            {years.map((y) => (
-              <option key={y} value={y}>
-                {y}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            aria-label="Next month"
-            onClick={() => stepMonth(1)}
-            disabled={disabled || !canNextMonth}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-sm transition hover:border-brand-300 hover:text-brand-600 disabled:opacity-40"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
-
-          <select
-            aria-label="Birth day"
-            value={
-              parsed && parsed.year === viewYear && parsed.month === viewMonth
-                ? parsed.day
-                : ''
-            }
-            onChange={(e) => {
-              const raw = e.target.value;
-              if (!raw) return;
-              handleDaySelect(Number(raw));
-            }}
-            disabled={disabled}
-            className="w-20 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 disabled:opacity-50"
-          >
-            <option value="">Day</option>
-            {dayOptions.map((d) => (
-              <option key={d} value={d}>
-                {d}
-              </option>
-            ))}
-          </select>
+            className={`nature-date-input min-h-[44px] flex-1 rounded-xl border bg-white px-3 text-base font-medium text-slate-800 shadow-soft transition focus:outline-none focus:ring-2 disabled:opacity-50 sm:max-w-[210px] sm:text-sm ${
+              displayError
+                ? 'border-amber-400 focus:border-amber-400 focus:ring-amber-300/40'
+                : 'border-slate-200/90 hover:border-emerald-300 focus:border-emerald-400 focus:ring-emerald-300/45'
+            }`}
+          />
+          <span className="hidden text-[11px] text-slate-400 sm:inline">
+            Type or pick a date
+          </span>
         </div>
 
         <Button
           type="submit"
           size="sm"
-          disabled={disabled || !parsed}
-          className="shrink-0"
+          disabled={disabled || !canSubmit}
+          className="w-full shrink-0 sm:w-auto"
         >
           {isUpdating ? (
             <>
@@ -322,8 +362,77 @@ export function DatePickerBar({
         </Button>
       </form>
 
+      {/* Dropdown controls (Month / Year / Day) */}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          aria-label="Previous month"
+          onClick={() => stepMonth(-1)}
+          disabled={disabled || !canPrevMonth}
+          className="flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-200/90 bg-white text-slate-600 shadow-soft transition hover:border-emerald-300 hover:text-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/45 disabled:opacity-40"
+        >
+          <ChevronLeft className="h-4 w-4" />
+        </button>
+
+        <Dropdown
+          ariaLabel="Birth month"
+          size="sm"
+          preferredPlacement="top"
+          minMenuWidth={150}
+          value={String(viewMonth)}
+          onChange={(v) => applyMonthYear(viewYear, Number(v))}
+          options={monthOptions}
+          disabled={disabled}
+          triggerClassName="min-w-[110px] flex-1 sm:flex-none"
+        />
+
+        <Dropdown
+          ariaLabel="Birth year"
+          size="sm"
+          preferredPlacement="top"
+          minMenuWidth={132}
+          searchable
+          searchPlaceholder="Type year..."
+          value={String(viewYear)}
+          onChange={(v) => applyMonthYear(Number(v), viewMonth)}
+          options={yearOptions}
+          disabled={disabled}
+          triggerClassName="w-[96px]"
+        />
+
+        <button
+          type="button"
+          aria-label="Next month"
+          onClick={() => stepMonth(1)}
+          disabled={disabled || !canNextMonth}
+          className="flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-200/90 bg-white text-slate-600 shadow-soft transition hover:border-emerald-300 hover:text-emerald-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/45 disabled:opacity-40"
+        >
+          <ChevronRight className="h-4 w-4" />
+        </button>
+
+        <Dropdown
+          ariaLabel="Birth day"
+          size="sm"
+          preferredPlacement="top"
+          minMenuWidth={112}
+          placeholder="Day"
+          value={
+            parsed && parsed.year === viewYear && parsed.month === viewMonth
+              ? String(parsed.day)
+              : ''
+          }
+          onChange={(v) => {
+            if (!v) return;
+            handleDaySelect(Number(v));
+          }}
+          options={dayDropdownOptions}
+          disabled={disabled}
+          triggerClassName="w-[96px]"
+        />
+      </div>
+
       {showGrid && (
-        <div className="mt-2 rounded-lg border border-slate-200/80 bg-white p-2 shadow-sm">
+        <div className="mt-2 rounded-xl border border-slate-200/80 bg-white p-2 shadow-soft">
           <div className="mb-1 grid grid-cols-7 gap-1 text-center">
             {WEEKDAYS.map((wd) => (
               <span
@@ -337,7 +446,7 @@ export function DatePickerBar({
           <div className="grid grid-cols-7 gap-1">
             {calendarCells.map((day, idx) => {
               if (day === null) {
-                return <div key={`empty-${idx}`} className="h-7" />;
+                return <div key={`empty-${idx}`} className="h-11" />;
               }
               const isSelected =
                 parsed !== null &&
@@ -356,12 +465,12 @@ export function DatePickerBar({
                   disabled={disabled}
                   aria-label={`${day} ${MONTH_NAMES[viewMonth - 1]} ${viewYear}`}
                   aria-pressed={isSelected}
-                  className={`flex h-7 items-center justify-center rounded-md text-xs transition disabled:opacity-40 ${
+                  className={`flex min-h-[44px] w-full items-center justify-center rounded-lg text-xs transition disabled:opacity-40 sm:text-sm ${
                     isSelected
                       ? 'bg-brand-600 font-semibold text-white shadow-sm'
                       : isToday
-                        ? 'font-medium text-brand-700 ring-1 ring-brand-300 hover:bg-brand-50'
-                        : 'text-slate-700 hover:bg-brand-50 hover:text-brand-700'
+                        ? 'font-medium text-emerald-700 ring-1 ring-emerald-300 hover:bg-emerald-50'
+                        : 'text-slate-700 hover:bg-emerald-50 hover:text-emerald-800'
                   }`}
                 >
                   {day}
@@ -372,8 +481,10 @@ export function DatePickerBar({
         </div>
       )}
 
-      {errorHint && (
-        <p className="mt-1.5 text-xs text-amber-700">{errorHint}</p>
+      {displayError && (
+        <p id={errorId} role="alert" className="mt-1.5 text-xs font-medium text-amber-700">
+          {displayError}
+        </p>
       )}
     </div>
   );

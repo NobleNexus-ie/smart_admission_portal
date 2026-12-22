@@ -12,12 +12,12 @@ Usage (from services/enrolment-api):
 from __future__ import annotations
 
 import argparse
-import asyncio
 import copy
 import dataclasses
 import hashlib
 import json
 import sys
+import time
 import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -44,7 +44,12 @@ from evals.runner import (
     ChatbotEvalRunner,
     EvalMode,
     ProviderAttempt,
+    clear_langchain_llm_cache,
     controlled_candidates_for,
+    eval_loop_scope,
+    log_eval_progress,
+    normalize_record_input,
+    run_in_eval_loop,
     select_cases,
 )
 
@@ -236,7 +241,7 @@ class AgentEvalRunner(ChatbotEvalRunner):
         from app.agent.agent import run_agent_turn as real_run_agent_turn
         from app.services import chatbot_service
 
-        src = record.get("input", {})
+        src = normalize_record_input(record)
         by_message: dict[str, dict[str, Any]] = {}
         for turn in src.get("prior_turns") or []:
             if isinstance(turn, dict):
@@ -348,7 +353,7 @@ class RealAgentEvalRunner(ChatbotEvalRunner):
         from app.config import get_settings
         from app.services import chatbot_service
 
-        src = record.get("input", {})
+        src = normalize_record_input(record)
         final_message = src.get("user_message", "")
         turns: list[dict[str, Any]] = []
         case_checkpointer = InMemorySaver()
@@ -536,12 +541,14 @@ TRAJECTORY_FUNCS = {
 def _case_from(example: Any) -> dict[str, Any]:
     inp, out, meta = example.inputs or {}, example.outputs or {}, example.metadata or {}
     return {
-        "id": inp.get("case_id") or meta.get("case_id", "unknown"),
-        "category": meta.get("category", "unknown"),
+        "id": inp.get("case_id") or inp.get("id") or meta.get("case_id") or meta.get("id") or "unknown",
+        "category": meta.get("category") or meta.get("bucket") or "unknown",
         "priority": meta.get("priority", "normal"),
         "rule_status": meta.get("policy_status", "confirmed_or_safe_default"),
         "input": inp,
         "expected": out.get("expected", out),
+        "metadata": dict(meta),
+        "skip_field_scoring": bool(meta.get("skip_field_scoring", False)),
     }
 
 
@@ -586,42 +593,81 @@ def build_examples(records: list[dict[str, Any]], candidate_fn: Callable[[dict],
     ds_id = uuid.uuid4()
     examples = []
     for r in records:
-        inputs = copy.deepcopy(r["input"])
-        inputs["case_id"] = r["id"]
+        if isinstance(r.get("initial_state"), dict) and "input" not in r:
+            inputs: dict[str, Any] = {
+                "case_id": r["id"],
+                "initial_state": copy.deepcopy(r["initial_state"]),
+                "conversation_history": copy.deepcopy(r.get("conversation_history", [])),
+                "user_message": r.get("user_message", ""),
+            }
+        else:
+            inputs = copy.deepcopy(r["input"])
+            inputs["case_id"] = r["id"]
         inputs["controlled_candidates"] = candidate_fn(r)
+        meta: dict[str, Any] = {
+            "case_id": r["id"],
+            "category": r.get("category") or r.get("bucket"),
+            "priority": r.get("priority"),
+            "policy_status": r.get("rule_status"),
+        }
+        if "skip_field_scoring" in r:
+            meta["skip_field_scoring"] = bool(r.get("skip_field_scoring"))
         examples.append(schemas.Example(
             id=uuid.uuid4(), dataset_id=ds_id, created_at=datetime.now(timezone.utc),
             inputs=inputs, outputs={"expected": r["expected"]},
-            metadata={"case_id": r["id"], "category": r.get("category"),
-                      "priority": r.get("priority"), "policy_status": r.get("rule_status")},
+            metadata=meta,
         ))
     return examples
 
 
 def _record_from_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
-    inp = {k: v for k, v in inputs.items() if k not in ("case_id", "controlled_candidates")}
-    return {"id": inputs["case_id"], "input": inp,
-            "expected": {"candidate_fields": inputs.get("controlled_candidates", {})}}
+    from evals.langsmith_experiments import normalize_eval_inputs
+
+    normalized = normalize_eval_inputs(inputs)
+    case_id = normalized.get("case_id") or normalized.get("id")
+    if isinstance(normalized.get("initial_state"), dict):
+        return {
+            "id": case_id,
+            "initial_state": normalized["initial_state"],
+            "conversation_history": normalized.get("conversation_history", []),
+            "user_message": normalized.get("user_message", ""),
+            "expected": {"candidate_fields": normalized.get("controlled_candidates", {})},
+        }
+    inp = {k: v for k, v in normalized.items() if k not in ("case_id", "controlled_candidates")}
+    return {"id": case_id, "input": inp,
+            "expected": {"candidate_fields": normalized.get("controlled_candidates", {})}}
 
 
 def make_targets(
-    *, agent_fallback_case_ids: list[str] | None = None
+    *,
+    agent_fallback_case_ids: list[str] | None = None,
+    disable_langsmith_tracing: bool = True,
 ) -> tuple[Callable, Callable]:
-    import asyncio
-
     def _provider(record: dict[str, Any]) -> dict[str, Any]:
         return record["expected"]["candidate_fields"]
 
     def agent_target(inputs: dict[str, Any]) -> dict[str, Any]:
-        runner = AgentEvalRunner(candidate_provider=_provider)
-        res = asyncio.run(runner.run_case_async(_record_from_inputs(inputs)))
+        runner = AgentEvalRunner(
+            candidate_provider=_provider,
+            disable_langsmith_tracing=disable_langsmith_tracing,
+        )
+        try:
+            res = run_in_eval_loop(runner.run_case_async(_record_from_inputs(inputs)))
+        finally:
+            clear_langchain_llm_cache()
         if agent_fallback_case_ids is not None and res.agent_failed:
             agent_fallback_case_ids.append(res.case_id)
         return dataclasses.asdict(res)
 
     def pipeline_target(inputs: dict[str, Any]) -> dict[str, Any]:
-        runner = ChatbotEvalRunner(candidate_provider=_provider)
-        return dataclasses.asdict(asyncio.run(runner.run_case_async(_record_from_inputs(inputs))))
+        runner = ChatbotEvalRunner(
+            candidate_provider=_provider,
+            disable_langsmith_tracing=disable_langsmith_tracing,
+        )
+        try:
+            return dataclasses.asdict(run_in_eval_loop(runner.run_case_async(_record_from_inputs(inputs))))
+        finally:
+            clear_langchain_llm_cache()
 
     return agent_target, pipeline_target
 
@@ -631,16 +677,25 @@ def run_experiment(target, examples, evaluators, name: str, upload: bool) -> dic
     """Run langsmith evaluate(); return {case_id: {metric_key: score}}."""
     from langsmith import evaluate
 
-    res = evaluate(
-        target, data=examples, evaluators=evaluators, experiment_prefix=name,
-        max_concurrency=1, upload_results=upload,
-        metadata={"experiment": name, "mode": "mocked", "uploaded": upload},
-    )
-    per_case: dict[str, dict[str, Any]] = {}
-    for row in res:
-        cid = row["example"].inputs["case_id"]
-        scores = {r.key: r.score for r in row["evaluation_results"]["results"]}
-        per_case[cid] = scores
+    from evals.langsmith_experiments import normalize_eval_inputs
+
+    def _normalized_target(inputs: dict[str, Any]) -> Any:
+        try:
+            return target(normalize_eval_inputs(inputs))
+        finally:
+            clear_langchain_llm_cache()
+
+    with eval_loop_scope():
+        res = evaluate(
+            _normalized_target, data=examples, evaluators=evaluators, experiment_prefix=name,
+            max_concurrency=1, upload_results=upload,
+            metadata={"experiment": name, "mode": "mocked", "uploaded": upload},
+        )
+        per_case: dict[str, dict[str, Any]] = {}
+        for row in res:
+            cid = row["example"].inputs["case_id"]
+            scores = {r.key: r.score for r in row["evaluation_results"]["results"]}
+            per_case[cid] = scores
     return per_case
 
 
@@ -793,8 +848,10 @@ def _score_real_agent_case(case: dict[str, Any], result: AgentCaseRunResult) -> 
         k for k, v in scores.items() if v == 0
     )
     overall_pass = ev_res.overall_pass and all(scores[k] == 1 for k in TRAJECTORY_METRICS)
+    expected = case.get("expected", {})
     field_names = sorted(
-        set(case.get("expected", {}).get("candidate_fields", {}).keys())
+        set(expected.get("candidate_fields", {}).keys())
+        | set((expected.get("expected_fields_delta") or {}).keys())
         | set(result.proposed_values.keys())
         | set(result.accepted_fields.keys())
         | set(result.rejected_fields.keys())
@@ -908,6 +965,7 @@ def run_real_agent_eval(
     upload: bool = False,
     dataset_name: str | None = None,
     disable_langsmith_tracing: bool = True,
+    enable_eval_tracing: bool = False,
     langsmith_client: Any | None = None,
     natural_judge: bool = False,
     confirm_single_word_name: bool = False,
@@ -938,6 +996,17 @@ def run_real_agent_eval(
         from evals.judge import NaturalConvJudge
 
         judge_inst = NaturalConvJudge(confirm_live=confirm_live)
+
+    is_v2_dataset = (
+        Path(dataset_path).name == "veda_parent_chatbot_v2.jsonl"
+        or (dataset_name or "").strip() == "veda_parent_chatbot_v2"
+    )
+    if is_v2_dataset:
+        if tuning_dataset_path is not None and Path(tuning_dataset_path) == DEFAULT_TUNING_DATASET:
+            tuning_dataset_path = None
+        confirm_single_word_name = True
+        confirm_strict_validation = True
+        intl_phone_validation = True
 
     confirmed_all, pending_all = load_real_eval_datasets(dataset_path, tuning_dataset_path)
     if case_ids and include_policy_pending:
@@ -981,9 +1050,12 @@ def run_real_agent_eval(
         candidate_provider=controlled_candidates_for,
         disable_langsmith_tracing=True,
     )
+    effective_disable_tracing = (
+        False if (upload and enable_eval_tracing) else disable_langsmith_tracing
+    )
     agent_runner = RealAgentEvalRunner(
         confirm_live=confirm_live,
-        disable_langsmith_tracing=disable_langsmith_tracing,
+        disable_langsmith_tracing=effective_disable_tracing,
     )
 
     def _run_upload_experiment(prompt_hash: str) -> dict[str, Any]:
@@ -1047,15 +1119,32 @@ def run_real_agent_eval(
             "repeat_records_by_id": {},
         }
         cases_by_id = {c["id"]: c for c in selected_confirmed}
+        run_start = time.monotonic()
+        row_counter = {"n": 0}
+        total_rows = len(selected_confirmed) * repeats
 
         def _target(inputs: dict[str, Any]) -> dict[str, Any]:
-            cid = str(inputs["case_id"])
-            case = cases_by_id[cid]
+            from evals.langsmith_experiments import normalize_eval_inputs
+
+            row_start = time.monotonic()
+            row_counter["n"] += 1
+            row_idx = row_counter["n"]
+            normalized_inputs = normalize_eval_inputs(inputs)
+            cid = str(normalized_inputs.get("case_id") or normalized_inputs.get("id"))
+            case = copy.deepcopy(cases_by_id[cid])
+            if isinstance(normalized_inputs.get("initial_state"), dict):
+                case["initial_state"] = copy.deepcopy(normalized_inputs["initial_state"])
             rep = state["rep_counts"].get(cid, 0) + 1
             state["rep_counts"][cid] = rep
 
             if cid not in state["legacy_eval_by_id"]:
-                legacy_res = asyncio.run(legacy_runner.run_case_async(case))
+                from app.services import chatbot_service
+
+                try:
+                    with mock.patch.object(chatbot_service, "_agent_mode", lambda: "off"):
+                        legacy_res = run_in_eval_loop(legacy_runner.run_case_async(case))
+                finally:
+                    clear_langchain_llm_cache()
                 state["legacy_eval_by_id"][cid] = evaluate_case_result(case, legacy_res)
             legacy_eval = state["legacy_eval_by_id"][cid]
 
@@ -1064,18 +1153,30 @@ def run_real_agent_eval(
                 state["stop_reason"] = (
                     f"max_cost_usd_exceeded (${state['total_cost']:.6f} >= ${max_cost_usd:.4f})"
                 )
+                now = time.monotonic()
+                log_eval_progress(
+                    label="agent-real",
+                    index=row_idx,
+                    total=total_rows,
+                    case_id=cid,
+                    row_elapsed_s=now - row_start,
+                    total_elapsed_s=now - run_start,
+                    status="stopped_early",
+                    detail=f"cost=${state['total_cost']:.5f}",
+                )
+                norm_src = normalize_record_input(case)
                 return {
                     "case_id": cid,
                     "mode": EvalMode.REAL_PROVIDER.value,
                     "status_code": 0,
                     "response_text": "",
-                    "topic_before": case.get("input", {}).get("current_topic", "student_details"),
-                    "topic_after": case.get("input", {}).get("current_topic", "student_details"),
+                    "topic_before": norm_src.get("current_topic", "student_details"),
+                    "topic_after": norm_src.get("current_topic", "student_details"),
                     "status_before": "active",
                     "status_after": "active",
-                    "state_before": copy.deepcopy(case.get("input", {}).get("application_data", {})),
-                    "state_after": copy.deepcopy(case.get("input", {}).get("application_data", {})),
-                    "raw_db_application_data_after": copy.deepcopy(case.get("input", {}).get("application_data", {})),
+                    "state_before": copy.deepcopy(norm_src.get("application_data", {})),
+                    "state_after": copy.deepcopy(norm_src.get("application_data", {})),
+                    "raw_db_application_data_after": copy.deepcopy(norm_src.get("application_data", {})),
                     "missing_mandatory": [],
                     "missing_optional": [],
                     "extracted_candidates": {},
@@ -1091,7 +1192,10 @@ def run_real_agent_eval(
                     "stopped_early": True,
                 }
 
-            agent_res = asyncio.run(agent_runner.run_case_async(case))
+            try:
+                agent_res = run_in_eval_loop(agent_runner.run_case_async(case))
+            finally:
+                clear_langchain_llm_cache()
             scored = _score_real_agent_case(case, agent_res)
 
             case_models = list(agent_res.models_used)
@@ -1153,7 +1257,13 @@ def run_real_agent_eval(
                 "estimated_cost_usd": round(case_cost, 6),
             }
             if judge_inst is not None:
-                nj_res = asyncio.run(judge_inst.evaluate_case(case, agent_res))
+                if enable_eval_tracing:
+                    from app.services.chatbot_observability import _tracing_disabled_context
+
+                    with _tracing_disabled_context():
+                        nj_res = run_in_eval_loop(judge_inst.evaluate_case(case, agent_res))
+                else:
+                    nj_res = run_in_eval_loop(judge_inst.evaluate_case(case, agent_res))
                 state["natural_judge_results"].append(nj_res)
                 nj_payload = {
                     "scores": dict(nj_res.scores),
@@ -1177,6 +1287,24 @@ def run_real_agent_eval(
                     "proposed_values": dict(agent_res.proposed_values),
                     "failure_reasons": scored["failure_reasons"],
                 })
+            now = time.monotonic()
+            detail = (
+                f"tools={len(agent_res.tool_names)} "
+                f"fallback={int(bool(agent_res.agent_failed))} "
+                f"cost=${state['total_cost']:.5f}"
+            )
+            if repeats > 1:
+                detail = f"rep={rep}/{repeats} {detail}"
+            log_eval_progress(
+                label="agent-real",
+                index=row_idx,
+                total=total_rows,
+                case_id=cid,
+                row_elapsed_s=now - row_start,
+                total_elapsed_s=now - run_start,
+                status="pass" if scored["overall_pass"] else "fail",
+                detail=detail,
+            )
             return out_dict
 
         def _finalize_meta(base_meta: dict[str, Any]) -> dict[str, Any]:
@@ -1201,6 +1329,7 @@ def run_real_agent_eval(
             metadata=init_meta,
             num_repetitions=repeats,
             finalize_metadata_fn=_finalize_meta,
+            enable_eval_tracing=enable_eval_tracing,
         )
 
         for case in selected_confirmed:
@@ -1230,7 +1359,10 @@ def run_real_agent_eval(
                     f"max_cost_usd_exceeded (${state['total_cost']:.6f} >= ${max_cost_usd:.4f})"
                 )
                 break
-            agent_res = asyncio.run(agent_runner.run_case_async(case))
+            try:
+                agent_res = run_in_eval_loop(agent_runner.run_case_async(case))
+            finally:
+                clear_langchain_llm_cache()
             if agent_res.agent_failed:
                 pp_cid = case["id"]
                 state["agent_fallbacks_to_legacy"] += 1
@@ -1346,11 +1478,18 @@ def run_real_agent_eval(
         agent_fallback_case_ids: list[str] = []
         agent_fallback_counts_by_case: dict[str, int] = {}
 
+        run_start = time.monotonic()
+        row_idx = 0
+        total_rows = len(selected_confirmed) * repeats
+
         for case in selected_confirmed:
             if stopped_early:
                 break
             cid = case["id"]
-            legacy_res = await legacy_runner.run_case_async(case)
+            from app.services import chatbot_service
+
+            with mock.patch.object(chatbot_service, "_agent_mode", lambda: "off"):
+                legacy_res = await legacy_runner.run_case_async(case)
             legacy_eval = evaluate_case_result(case, legacy_res)
 
             repeat_records: list[dict[str, Any]] = []
@@ -1360,6 +1499,8 @@ def run_real_agent_eval(
                     stop_reason = f"max_cost_usd_exceeded (${total_cost:.6f} >= ${max_cost_usd:.4f})"
                     break
 
+                row_start = time.monotonic()
+                row_idx += 1
                 agent_res = await agent_runner.run_case_async(case)
                 scored = _score_real_agent_case(case, agent_res)
 
@@ -1438,6 +1579,24 @@ def run_real_agent_eval(
                         "proposed_values": dict(agent_res.proposed_values),
                         "failure_reasons": scored["failure_reasons"],
                     })
+                now = time.monotonic()
+                detail = (
+                    f"tools={len(agent_res.tool_names)} "
+                    f"fallback={int(bool(agent_res.agent_failed))} "
+                    f"cost=${total_cost:.5f}"
+                )
+                if repeats > 1:
+                    detail = f"rep={rep}/{repeats} {detail}"
+                log_eval_progress(
+                    label="agent-real",
+                    index=row_idx,
+                    total=total_rows,
+                    case_id=cid,
+                    row_elapsed_s=now - row_start,
+                    total_elapsed_s=now - run_start,
+                    status="pass" if scored["overall_pass"] else "fail",
+                    detail=detail,
+                )
 
             if repeat_records and all(r["agent_passed"] for r in repeat_records):
                 if legacy_eval.overall_pass:
@@ -1553,9 +1712,11 @@ def run_real_agent_eval(
             "runs": per_case_runs,
         }
 
+    prev_agent_mode = str(getattr(settings, "AGENT_MODE", "off"))
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
     prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
     prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
+    setattr(settings, "AGENT_MODE", "on")
     if confirm_single_word_name:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
     if confirm_strict_validation:
@@ -1563,10 +1724,13 @@ def run_real_agent_eval(
     if intl_phone_validation:
         setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
     try:
-        if upload:
-            return _run_upload_experiment(compute_agent_prompt_hash())
-        return asyncio.run(_execute())
+        with eval_loop_scope():
+            if upload:
+                return _run_upload_experiment(compute_agent_prompt_hash())
+            return run_in_eval_loop(_execute())
     finally:
+        clear_langchain_llm_cache()
+        setattr(settings, "AGENT_MODE", prev_agent_mode)
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
         setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
@@ -1584,6 +1748,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cost-usd", type=float, default=0.25, help="Budget cap in USD for real mode (default: 0.25).")
     p.add_argument("--include-policy-pending", action="store_true", help="Also run policy-pending cases as informational.")
     p.add_argument("--upload", action="store_true", help="Upload experiments to LangSmith (default: local only).")
+    p.add_argument("--enable-eval-tracing", action="store_true", default=False, help="Keep LangSmith LLM span tracing enabled during --upload runs so Tokens & Cost populate in Datasets & Experiments.")
     p.add_argument("--dry-run-upload", action="store_true", help="Print LangSmith dataset/experiment upload plan with zero network or LLM calls.")
     p.add_argument("--dataset-name", default=None, help="Optional LangSmith dataset name override.")
     p.add_argument("--confirm-live", action="store_true", help="Opt in to live LLM calls (real agent or LLM judge).")
@@ -1608,20 +1773,27 @@ def _build_agent_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         load_tagged_cases,
     )
 
+    is_v2_dataset = (
+        Path(args.dataset).name == "veda_parent_chatbot_v2.jsonl"
+        or (args.dataset_name or "").strip() == "veda_parent_chatbot_v2"
+    )
     settings = get_settings()
+    prev_agent_mode = str(getattr(settings, "AGENT_MODE", "off"))
     prev_confirm_single = bool(getattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", False))
     prev_strict = bool(getattr(settings, "AGENT_STRICT_FIELD_VALIDATION", False))
     prev_intl_phone = bool(getattr(settings, "AGENT_INTL_PHONE_VALIDATION", False))
-    if args.confirm_single_word_name:
+    if args.agent_model == "real" or is_v2_dataset:
+        setattr(settings, "AGENT_MODE", "on")
+    if args.confirm_single_word_name or (is_v2_dataset and args.agent_model == "real"):
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
-    if args.confirm_strict_validation:
+    if args.confirm_strict_validation or (is_v2_dataset and args.agent_model == "real"):
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", True)
-    if args.intl_phone_validation:
+    if args.intl_phone_validation or (is_v2_dataset and args.agent_model == "real"):
         setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
     try:
         tuning_path = (
             Path(args.tuning_dataset)
-            if args.agent_model == "real" and str(args.tuning_dataset or "").strip()
+            if args.agent_model == "real" and not is_v2_dataset and str(args.tuning_dataset or "").strip()
             else None
         )
         spec, confirmed_tagged, _pending_tagged, counts = load_tagged_cases(
@@ -1710,6 +1882,7 @@ def _build_agent_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
             experiments=experiments,
         )
     finally:
+        setattr(settings, "AGENT_MODE", prev_agent_mode)
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)
         setattr(settings, "AGENT_INTL_PHONE_VALIDATION", prev_intl_phone)
@@ -1742,6 +1915,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_cost_usd=args.max_cost_usd,
                 include_policy_pending=args.include_policy_pending,
                 upload=args.upload,
+                enable_eval_tracing=args.enable_eval_tracing,
                 dataset_name=args.dataset_name,
                 natural_judge=args.natural_judge,
                 confirm_single_word_name=args.confirm_single_word_name,
@@ -1786,7 +1960,10 @@ def main(argv: list[str] | None = None) -> int:
     fallback_case_ids: list[str] = []
     upload_receipts: dict[str, Any] = {}
     try:
-        agent_target, pipeline_target = make_targets(agent_fallback_case_ids=fallback_case_ids)
+        agent_target, pipeline_target = make_targets(
+            agent_fallback_case_ids=fallback_case_ids,
+            disable_langsmith_tracing=not (args.upload and args.enable_eval_tracing),
+        )
         if args.upload:
             from evals.langsmith_experiments import (
                 INFO_FEEDBACK_PREFIX,
@@ -1812,45 +1989,48 @@ def main(argv: list[str] | None = None) -> int:
             )
             client = resolve_langsmith_client()
             prompt_hash = compute_agent_prompt_hash()
-            agent_receipt, agent_rows = run_langsmith_experiment(
-                target=agent_target,
-                client=client,
-                dataset_spec=spec,
-                examples_payload=examples_payload,
-                evaluators=make_single_turn_upload_evaluators(trajectory=True, judge=judge),
-                experiment_name=build_experiment_name("agent-mocked", prompt_hash=prompt_hash),
-                metadata=build_experiment_metadata(
-                    prompt_hash=prompt_hash,
-                    model="scripted-fake-eval-model",
-                    repeats=args.repeats,
+            with eval_loop_scope():
+                agent_receipt, agent_rows = run_langsmith_experiment(
+                    target=agent_target,
+                    client=client,
                     dataset_spec=spec,
-                    estimated_cost_usd=0.0,
-                    agent_fallbacks_to_legacy=0,
-                ),
-                num_repetitions=args.repeats,
-                finalize_metadata_fn=lambda m: {
-                    **m,
-                    "agent_fallbacks_to_legacy": len(fallback_case_ids),
-                    "Agent fallbacks to legacy": len(fallback_case_ids),
-                },
-            )
-            pipeline_receipt, pipeline_rows = run_langsmith_experiment(
-                target=pipeline_target,
-                client=client,
-                dataset_spec=spec,
-                examples_payload=examples_payload,
-                evaluators=make_single_turn_upload_evaluators(trajectory=False, judge=judge),
-                experiment_name=build_experiment_name("pipeline-mocked", prompt_hash=prompt_hash),
-                metadata=build_experiment_metadata(
-                    prompt_hash=prompt_hash,
-                    model="controlled-candidate-stub",
-                    repeats=args.repeats,
+                    examples_payload=examples_payload,
+                    evaluators=make_single_turn_upload_evaluators(trajectory=True, judge=judge),
+                    experiment_name=build_experiment_name("agent-mocked", prompt_hash=prompt_hash),
+                    metadata=build_experiment_metadata(
+                        prompt_hash=prompt_hash,
+                        model="scripted-fake-eval-model",
+                        repeats=args.repeats,
+                        dataset_spec=spec,
+                        estimated_cost_usd=0.0,
+                        agent_fallbacks_to_legacy=0,
+                    ),
+                    num_repetitions=args.repeats,
+                    enable_eval_tracing=args.enable_eval_tracing,
+                    finalize_metadata_fn=lambda m: {
+                        **m,
+                        "agent_fallbacks_to_legacy": len(fallback_case_ids),
+                        "Agent fallbacks to legacy": len(fallback_case_ids),
+                    },
+                )
+                pipeline_receipt, pipeline_rows = run_langsmith_experiment(
+                    target=pipeline_target,
+                    client=client,
                     dataset_spec=spec,
-                    estimated_cost_usd=0.0,
-                    agent_fallbacks_to_legacy=0,
-                ),
-                num_repetitions=args.repeats,
-            )
+                    examples_payload=examples_payload,
+                    evaluators=make_single_turn_upload_evaluators(trajectory=False, judge=judge),
+                    experiment_name=build_experiment_name("pipeline-mocked", prompt_hash=prompt_hash),
+                    metadata=build_experiment_metadata(
+                        prompt_hash=prompt_hash,
+                        model="controlled-candidate-stub",
+                        repeats=args.repeats,
+                        dataset_spec=spec,
+                        estimated_cost_usd=0.0,
+                        agent_fallbacks_to_legacy=0,
+                    ),
+                    num_repetitions=args.repeats,
+                    enable_eval_tracing=args.enable_eval_tracing,
+                )
             upload_receipts = {"agent": agent_receipt, "pipeline": pipeline_receipt}
 
             def _rows_to_per_case(rows: list[Any]) -> dict[str, dict[str, Any]]:

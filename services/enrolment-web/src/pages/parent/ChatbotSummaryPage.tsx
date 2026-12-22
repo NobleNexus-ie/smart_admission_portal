@@ -8,6 +8,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
+import { Dropdown } from '@/components/ui/Dropdown';
 import { DocumentUpload } from '@/components/forms/DocumentUpload';
 import { getErrorMessage } from '@/lib/utils';
 import { chatbotApi, type ChatSummary, type SchoolResult } from '@/api/chatbot';
@@ -288,7 +289,7 @@ export function ChatbotSummaryPage() {
     <div className="page-container max-w-3xl space-y-6">
       <Link
         to="/enrolment/chatbot"
-        className="inline-flex items-center gap-1 text-sm text-slate-600 hover:text-brand-700"
+        className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-600 hover:text-brand-700"
       >
         <ArrowLeft className="h-4 w-4" />
         Back to chat
@@ -336,7 +337,7 @@ export function ChatbotSummaryPage() {
       {SECTIONS.map((section) => (
         <section
           key={section.title}
-          className="rounded-xl border border-slate-200/80 bg-white/90 p-6 shadow-soft"
+          className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft sm:p-6"
         >
           <div className="flex items-center justify-between">
             <h2 className="font-display text-lg font-semibold">
@@ -385,7 +386,7 @@ export function ChatbotSummaryPage() {
       ))}
 
       {/* Documents */}
-      <section className="rounded-xl border border-slate-200/80 bg-white/90 p-6 shadow-soft">
+      <section className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft sm:p-6">
         <h2 className="font-display text-lg font-semibold">
           Upload Documents
         </h2>
@@ -437,7 +438,7 @@ export function ChatbotSummaryPage() {
       </section>
 
       {/* School selection */}
-      <section className="rounded-xl border border-slate-200/80 bg-white/90 p-6 shadow-soft">
+      <section className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft sm:p-6">
         <h2 className="font-display text-lg font-semibold">
           Select Schools
         </h2>
@@ -449,33 +450,31 @@ export function ChatbotSummaryPage() {
         {/* Filters */}
         <div className="mt-4 grid gap-3 sm:grid-cols-3">
           <div className="relative">
-            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
               placeholder="Search by name..."
               value={searchName}
               onChange={(e) => setSearchName(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-base shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 sm:text-sm"
             />
           </div>
-          <select
+          <Dropdown
+            size="md"
+            ariaLabel="Filter by board"
             value={filterBoard}
-            onChange={(e) => setFilterBoard(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
-          >
-            <option value="">All boards</option>
-            {SCHOOL_BOARDS.map((b) => (
-              <option key={b} value={b}>
-                {b}
-              </option>
-            ))}
-          </select>
+            onChange={setFilterBoard}
+            options={[
+              { value: '', label: 'All boards' },
+              ...SCHOOL_BOARDS.map((b) => ({ value: b, label: b })),
+            ]}
+          />
           <input
             type="text"
             placeholder="Filter by city..."
             value={filterCity}
             onChange={(e) => setFilterCity(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+            className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-base shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 sm:text-sm"
           />
         </div>
 
@@ -491,7 +490,7 @@ export function ChatbotSummaryPage() {
               return (
                 <label
                   key={school.id}
-                  className={`flex items-center gap-3 rounded-lg border p-3 transition ${
+                  className={`flex min-h-[44px] flex-wrap items-center gap-3 rounded-xl border p-3 transition sm:flex-nowrap ${
                     !isActive
                       ? 'cursor-not-allowed border-slate-200 bg-slate-50 opacity-60'
                       : isSelected
@@ -504,17 +503,17 @@ export function ChatbotSummaryPage() {
                     checked={isSelected}
                     disabled={!isActive}
                     onChange={() => toggleSchool(school.id)}
-                    className="h-4 w-4 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
+                    className="h-5 w-5 shrink-0 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
                   />
-                  <div className="flex-1">
-                    <p className="text-sm font-medium text-slate-900">
+                  <div className="min-w-0 flex-1">
+                    <p className="break-words text-sm font-medium text-slate-900">
                       {school.name}
                     </p>
                     <p className="text-xs text-slate-500">
                       {school.board} · {school.area}, {school.city}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2">
                     {isActive ? (
                       <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700">
                         Active
@@ -554,7 +553,7 @@ export function ChatbotSummaryPage() {
       )}
 
       {/* Submit */}
-      <div className="flex gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row">
         <Button
           onClick={handleSubmit}
           disabled={
@@ -563,11 +562,16 @@ export function ChatbotSummaryPage() {
             summary.missing_mandatory.length > 0
           }
           loading={submitting}
+          className="w-full sm:w-auto"
         >
           Submit to {activeSelected.length || '...'} school
           {activeSelected.length !== 1 ? 's' : ''}
         </Button>
-        <Button variant="outline" onClick={() => navigate(`/enrolment/chatbot?session_id=${sessionId}`)}>
+        <Button
+          variant="outline"
+          className="w-full sm:w-auto"
+          onClick={() => navigate(`/enrolment/chatbot?session_id=${sessionId}`)}
+        >
           Back to chat
         </Button>
       </div>

@@ -13,15 +13,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import copy
+import gc
+import inspect
 import json
+import logging
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, TypeVar
 from uuid import uuid4
 
 import httpx
@@ -124,11 +130,424 @@ class CaseRunResult:
     db_flush_count: int = 0
 
 
+def normalize_record_input(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a normalized input dict for v1 or v2 evaluation records.
+
+    For v2 records carrying ``initial_state`` (either at the top level or under
+    ``record['input']``), normalizes ``initial_state['needs_confirmation']`` to
+    ``dict[str, dict]`` on a copy and maps fields, saved_children, and
+    pending_confirmation into ``application_data``.
+    """
+    from evals.langsmith_experiments import normalize_needs_confirmation
+
+    raw_input = record.get("input") if isinstance(record.get("input"), dict) else None
+    has_top_v2 = isinstance(record.get("initial_state"), dict)
+    has_nested_v2 = isinstance(raw_input, dict) and isinstance(raw_input.get("initial_state"), dict)
+    if not has_top_v2 and not has_nested_v2:
+        return copy.deepcopy(raw_input) if raw_input is not None else {}
+
+    src = raw_input if has_nested_v2 and raw_input is not None else record
+    initial_state = copy.deepcopy(src.get("initial_state") or {})
+    pending_raw = initial_state.get("pending_confirmation")
+    normalized_needs = normalize_needs_confirmation(
+        initial_state.get("needs_confirmation"),
+        pending_raw,
+    )
+    initial_state["needs_confirmation"] = normalized_needs
+
+    app_data = copy.deepcopy(initial_state.get("fields") or {})
+    if "saved_children" in initial_state:
+        saved_children = initial_state.get("saved_children") or []
+        mapped_children: list[dict[str, Any]] = []
+        for idx, item in enumerate(saved_children):
+            if isinstance(item, dict):
+                mapped_children.append(copy.deepcopy(item))
+            elif isinstance(item, str) and item.strip():
+                mapped_children.append({"id": f"saved-child-{idx + 1}", "name": item.strip()})
+        app_data["_children"] = mapped_children
+
+    if isinstance(pending_raw, dict):
+        app_data["_pending_confirmation"] = copy.deepcopy(pending_raw)
+    elif normalized_needs:
+        first_entry = next(
+            (v for v in normalized_needs.values() if isinstance(v, dict) and v.get("field")),
+            None,
+        )
+        if first_entry is not None:
+            app_data["_pending_confirmation"] = copy.deepcopy(first_entry)
+
+    return {
+        "user_message": src.get("user_message", ""),
+        "current_topic": initial_state.get("current_topic", "student_details"),
+        "application_data": app_data,
+        "conversation_history": copy.deepcopy(src.get("conversation_history") or []),
+        "status": src.get("status", "active"),
+        "prior_turns": copy.deepcopy(src.get("prior_turns") or []),
+        "initial_state": initial_state,
+    }
+
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+_PENDING_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+_EVAL_LOOP_STATE = threading.local()
+_EVAL_SCOPE_LOCK = threading.Lock()
+_ACTIVE_SCOPE_DEPTH = 0
+_SCOPE_LOOPS: dict[int, asyncio.AbstractEventLoop] = {}
+
+
+def _is_aclose_coro(coro: Any) -> bool:
+    if coro is None:
+        return False
+    qualname = str(getattr(coro, "__qualname__", "") or "")
+    name = str(getattr(coro, "__name__", "") or "")
+    return "aclose" in qualname or "aclose" in name
+
+
+def _eval_loop_exception_handler(
+    loop: asyncio.AbstractEventLoop,
+    context: dict[str, Any],
+) -> None:
+    """Suppress orphaned AsyncClient.aclose() RuntimeError('Event loop is closed')."""
+    exc = context.get("exception")
+    if isinstance(exc, RuntimeError) and "event loop is closed" in str(exc).lower():
+        future = context.get("future")
+        coro = None
+        if future is not None and hasattr(future, "get_coro"):
+            try:
+                coro = future.get_coro()
+            except Exception:
+                coro = None
+        msg = str(context.get("message", "") or "").lower()
+        if (
+            _is_aclose_coro(coro)
+            or "aclose" in msg
+            or (future is not None and "aclose" in repr(future).lower())
+        ):
+            logger.debug("Suppressed orphaned aclose() error on closed loop: %s", exc)
+            return
+    loop.default_exception_handler(context)
+
+
+def _get_existing_eval_loop() -> asyncio.AbstractEventLoop | None:
+    loop = getattr(_EVAL_LOOP_STATE, "loop", None)
+    if loop is None or loop.is_closed():
+        return None
+    return loop
+
+
+def _get_or_create_eval_loop() -> asyncio.AbstractEventLoop:
+    loop = _get_existing_eval_loop()
+    if loop is None:
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(_eval_loop_exception_handler)
+        _EVAL_LOOP_STATE.loop = loop
+    with _EVAL_SCOPE_LOCK:
+        if _ACTIVE_SCOPE_DEPTH > 0:
+            _SCOPE_LOOPS[threading.get_ident()] = loop
+    asyncio.set_event_loop(loop)
+    return loop
+
+
+async def aclose_llm_client(llm: Any, *, _seen: set[int] | None = None) -> None:
+    """Close an LLM wrapper and its nested async HTTP/SDK clients while a loop is open."""
+    if llm is None:
+        return
+    seen = _seen if _seen is not None else set()
+
+    root_async = getattr(llm, "root_async_client", None)
+    async_client = getattr(llm, "async_client", None)
+    sync_or_genai_client = getattr(llm, "client", None)
+
+    candidates = [
+        getattr(root_async, "_client", None) if root_async is not None else None,
+        root_async,
+        getattr(llm, "http_async_client", None),
+        getattr(async_client, "_client", None) if async_client is not None else None,
+        async_client,
+        getattr(sync_or_genai_client, "aio", None) if sync_or_genai_client is not None else None,
+        getattr(sync_or_genai_client, "_api_client", None) if sync_or_genai_client is not None else None,
+        llm,
+    ]
+
+    for target in candidates:
+        if target is None:
+            continue
+        obj_id = id(target)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if getattr(target, "is_closed", False):
+            continue
+        aclose = getattr(target, "aclose", None)
+        if callable(aclose):
+            try:
+                res = aclose()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.debug("Ignoring error during aclose() of %s: %s", type(target).__name__, exc)
+            continue
+        close = getattr(target, "close", None)
+        if callable(close) and inspect.iscoroutinefunction(close):
+            try:
+                await close()
+            except Exception as exc:
+                logger.debug("Ignoring error during async close() of %s: %s", type(target).__name__, exc)
+
+
+async def aclose_langchain_llm_cache() -> int:
+    """Clear chatbot_service._LANGCHAIN_LLM_CACHE and await aclose() on cached clients."""
+    cache = getattr(chatbot_service, "_LANGCHAIN_LLM_CACHE", None)
+    if not isinstance(cache, dict):
+        return 0
+    items = list(cache.values())
+    count = len(items)
+    cache.clear()
+    seen: set[int] = set()
+    for llm in items:
+        await aclose_llm_client(llm, _seen=seen)
+    return count
+
+
+async def drain_async_client_cleanups(*, timeout: float = 5.0) -> None:
+    """Finalize and await any pending aclose() tasks scheduled on the current loop."""
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task(loop)
+    gc.collect()
+    await asyncio.sleep(0)
+
+    targets: list[asyncio.Task[Any]] = []
+    for task in asyncio.all_tasks(loop):
+        if task is current or task.done():
+            continue
+        coro = None
+        try:
+            coro = task.get_coro()
+        except Exception:
+            coro = None
+        if task in _PENDING_CLEANUP_TASKS or _is_aclose_coro(coro):
+            targets.append(task)
+
+    if targets:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*targets, return_exceptions=True),
+                timeout=timeout,
+            )
+        except Exception as exc:
+            logger.debug("Ignoring error while draining async client cleanups: %s", exc)
+
+
+async def _shutdown_eval_loop_async() -> None:
+    await aclose_langchain_llm_cache()
+    await drain_async_client_cleanups()
+    gc.collect()
+    await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task(loop)
+    remaining = [t for t in asyncio.all_tasks(loop) if t is not current and not t.done()]
+    for task in remaining:
+        task.cancel()
+    if remaining:
+        await asyncio.gather(*remaining, return_exceptions=True)
+
+
+def clear_langchain_llm_cache() -> int:
+    """Clear chatbot_service._LANGCHAIN_LLM_CACHE and close cached async clients safely."""
+    cache = getattr(chatbot_service, "_LANGCHAIN_LLM_CACHE", None)
+    if not isinstance(cache, dict):
+        return 0
+    items = list(cache.values())
+    count = len(items)
+    cache.clear()
+    if not items:
+        return 0
+
+    async def _close_items(llms: list[Any]) -> None:
+        seen: set[int] = set()
+        for llm in llms:
+            await aclose_llm_client(llm, _seen=seen)
+
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is not None and not running_loop.is_closed():
+        task = running_loop.create_task(_close_items(items))
+        _PENDING_CLEANUP_TASKS.add(task)
+        task.add_done_callback(_PENDING_CLEANUP_TASKS.discard)
+        return count
+
+    eval_loop = _get_existing_eval_loop()
+    if eval_loop is not None and not eval_loop.is_running():
+        try:
+            eval_loop.run_until_complete(_close_items(items))
+        except Exception as exc:
+            logger.debug("Ignoring error closing cached LLM clients on eval loop: %s", exc)
+        return count
+
+    del items
+    gc.collect()
+    return count
+
+
+def _close_specific_eval_loop(loop: asyncio.AbstractEventLoop | None, *, is_current_thread: bool = False) -> None:
+    if loop is None or loop.is_closed():
+        return
+
+    if loop.is_running():
+        task = loop.create_task(aclose_langchain_llm_cache())
+        _PENDING_CLEANUP_TASKS.add(task)
+        task.add_done_callback(_PENDING_CLEANUP_TASKS.discard)
+        return
+
+    try:
+        loop.run_until_complete(_shutdown_eval_loop_async())
+    except Exception as exc:
+        logger.debug("Ignoring error during eval loop async shutdown: %s", exc)
+    try:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except Exception as exc:
+        logger.debug("Ignoring error during shutdown_asyncgens: %s", exc)
+    if hasattr(loop, "shutdown_default_executor"):
+        try:
+            loop.run_until_complete(loop.shutdown_default_executor())
+        except Exception as exc:
+            logger.debug("Ignoring error during shutdown_default_executor: %s", exc)
+    if is_current_thread:
+        try:
+            asyncio.set_event_loop(None)
+        except Exception:
+            pass
+    try:
+        loop.close()
+    except Exception as exc:
+        logger.debug("Ignoring error closing eval loop: %s", exc)
+
+
+def close_eval_loop() -> None:
+    """Drain async client cleanups and close the current thread's persistent eval loop."""
+    current_tid = threading.get_ident()
+    loop = getattr(_EVAL_LOOP_STATE, "loop", None)
+    _EVAL_LOOP_STATE.loop = None
+    with _EVAL_SCOPE_LOCK:
+        tracked = _SCOPE_LOOPS.pop(current_tid, None)
+    target = loop if loop is not None else tracked
+
+    if target is None or target.is_closed():
+        clear_langchain_llm_cache()
+        return
+
+    _close_specific_eval_loop(target, is_current_thread=True)
+
+
+def _close_all_scope_loops() -> None:
+    global _ACTIVE_SCOPE_DEPTH
+    current_tid = threading.get_ident()
+    with _EVAL_SCOPE_LOCK:
+        loops = dict(_SCOPE_LOOPS)
+        _SCOPE_LOOPS.clear()
+        _ACTIVE_SCOPE_DEPTH = 0
+
+    current_loop = getattr(_EVAL_LOOP_STATE, "loop", None)
+    _EVAL_LOOP_STATE.loop = None
+    if current_loop is not None:
+        loops[current_tid] = current_loop
+
+    if not loops:
+        clear_langchain_llm_cache()
+        return
+
+    for tid, loop in loops.items():
+        _close_specific_eval_loop(loop, is_current_thread=(tid == current_tid))
+
+
+@contextmanager
+def eval_loop_scope():
+    """Keep persistent event loops open per thread for the duration of an eval run.
+
+    ``langsmith.evaluate(..., max_concurrency=1)`` runs targets inside a worker thread
+    rather than the caller thread, so ``_ACTIVE_SCOPE_DEPTH`` lets worker threads
+    reuse one persistent loop each and closes all tracked loops when the outermost
+    scope exits.
+    """
+    global _ACTIVE_SCOPE_DEPTH
+    depth = int(getattr(_EVAL_LOOP_STATE, "depth", 0))
+    _EVAL_LOOP_STATE.depth = depth + 1
+    with _EVAL_SCOPE_LOCK:
+        _ACTIVE_SCOPE_DEPTH += 1
+    try:
+        yield _get_or_create_eval_loop()
+    finally:
+        next_depth = max(0, int(getattr(_EVAL_LOOP_STATE, "depth", 1)) - 1)
+        _EVAL_LOOP_STATE.depth = next_depth
+        should_close_all = False
+        with _EVAL_SCOPE_LOCK:
+            _ACTIVE_SCOPE_DEPTH = max(0, _ACTIVE_SCOPE_DEPTH - 1)
+            if _ACTIVE_SCOPE_DEPTH == 0:
+                should_close_all = True
+        if should_close_all:
+            _close_all_scope_loops()
+
+
+def run_in_eval_loop(coro: Awaitable[_T]) -> _T:
+    """Run a coroutine on the current thread's persistent eval event loop."""
+    with _EVAL_SCOPE_LOCK:
+        in_scope = _ACTIVE_SCOPE_DEPTH > 0
+    if int(getattr(_EVAL_LOOP_STATE, "depth", 0)) > 0 or in_scope:
+        return _get_or_create_eval_loop().run_until_complete(coro)
+    with eval_loop_scope():
+        return _get_or_create_eval_loop().run_until_complete(coro)
+
+
+atexit.register(_close_all_scope_loops)
+
+
+def log_eval_progress(
+    *,
+    label: str,
+    index: int,
+    total: int,
+    case_id: str,
+    row_elapsed_s: float,
+    total_elapsed_s: float,
+    status: str = "",
+    detail: str = "",
+    stream: Any | None = None,
+) -> str:
+    """Emit a single concise progress line to stderr (never stdout) and return it."""
+    parts = [
+        f"[eval:{label}]",
+        f"{index}/{total}",
+        f"case={case_id}",
+        f"row={row_elapsed_s:.2f}s",
+        f"elapsed={total_elapsed_s:.1f}s",
+    ]
+    if status:
+        parts.append(f"status={status}")
+    if detail:
+        parts.append(detail)
+    line = " ".join(parts)
+    out = stream if stream is not None else sys.stderr
+    print(line, file=out, flush=True)
+    return line
+
+
+def log_eval_phase(message: str, *, stream: Any | None = None) -> str:
+    """Emit a concise eval phase marker line to stderr (never stdout) and return it."""
+    line = f"[eval] {message}"
+    out = stream if stream is not None else sys.stderr
+    print(line, file=out, flush=True)
+    return line
+
+
 class IsolatedChatSession:
     """Fresh per-case session mirroring ChatbotSession attributes."""
 
     def __init__(self, record: dict[str, Any]) -> None:
-        source = record.get("input", {})
+        source = normalize_record_input(record)
         self.id = uuid4()
         self.parent_id = uuid4()
         self.current_topic = source.get("current_topic", "student_details")
@@ -178,7 +597,12 @@ def controlled_candidates_for(record: dict[str, Any]) -> dict[str, Any]:
     Includes adversarial candidates on ambiguous/invented-value cases so
     backend validation and rejection paths are exercised rather than skipped.
     """
-    raw_expected = copy.deepcopy(record.get("expected", {}).get("candidate_fields", {}))
+    expected = record.get("expected", {})
+    raw_expected = copy.deepcopy(
+        expected.get("candidate_fields")
+        if "candidate_fields" in expected
+        else expected.get("expected_fields_delta", {})
+    )
     candidates: dict[str, Any] = {
         key: value
         for key, value in raw_expected.items()
@@ -306,8 +730,10 @@ class ChatbotEvalRunner:
             "_langsmith_client": chatbot_observability._langsmith_client,
         }
 
+        eval_tracing_token = None
         if self.disable_langsmith_tracing:
             chatbot_observability._langsmith_client = lambda: None
+            eval_tracing_token = chatbot_observability._EVAL_TRACING_ACTIVE.set(False)
 
         async def wrapped_call_llm(
             messages: list[dict[str, str]], **kwargs: Any
@@ -477,6 +903,8 @@ class ChatbotEvalRunner:
         try:
             yield
         finally:
+            if eval_tracing_token is not None:
+                chatbot_observability._EVAL_TRACING_ACTIVE.reset(eval_tracing_token)
             for attr, original in originals.items():
                 if attr == "_langsmith_client":
                     chatbot_observability._langsmith_client = original
@@ -486,7 +914,7 @@ class ChatbotEvalRunner:
     async def run_case_async(self, record: dict[str, Any]) -> CaseRunResult:
         """Replay a single dataset case against an isolated DB/session."""
         case_id = record["id"]
-        source_input = record.get("input", {})
+        source_input = normalize_record_input(record)
         session = IsolatedChatSession(record)
         db = IsolatedChatDB(session)
         app = self._build_app(db)
@@ -499,60 +927,64 @@ class ChatbotEvalRunner:
         }
         prior_turn_results: list[dict[str, Any]] = []
 
-        with self._instrument_services(capture, controlled_ref):
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://eval-test",
-            ) as client:
-                for turn in source_input.get("prior_turns") or []:
+        try:
+            with self._instrument_services(capture, controlled_ref):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://eval-test",
+                ) as client:
+                    for turn in source_input.get("prior_turns") or []:
+                        capture.reset()
+                        if isinstance(turn, dict):
+                            turn_msg = turn.get("user_message", "")
+                            if self.mode == EvalMode.BACKEND_COMPLIANCE:
+                                controlled_ref["current"] = copy.deepcopy(
+                                    turn.get("controlled_candidates", {})
+                                )
+                        else:
+                            turn_msg = str(turn)
+                            if self.mode == EvalMode.BACKEND_COMPLIANCE:
+                                controlled_ref["current"] = {}
+
+                        prior_resp = await client.post(
+                            "/api/v1/chatbot/respond",
+                            json={"session_id": str(session.id), "message": turn_msg},
+                        )
+                        prior_payload = (
+                            prior_resp.json()
+                            if "application/json" in prior_resp.headers.get("content-type", "")
+                            else {}
+                        )
+                        prior_turn_results.append({
+                            "user_message": turn_msg,
+                            "status_code": prior_resp.status_code,
+                            "topic_after": session.current_topic,
+                            "state_after": copy.deepcopy(
+                                chatbot_service._app_fields(session.application_data or {})
+                            ),
+                            "response_text": prior_payload.get("message", ""),
+                        })
+
+                    if self.mode == EvalMode.BACKEND_COMPLIANCE:
+                        controlled_ref["current"] = self.candidate_provider(record)
+
                     capture.reset()
-                    if isinstance(turn, dict):
-                        turn_msg = turn.get("user_message", "")
-                        if self.mode == EvalMode.BACKEND_COMPLIANCE:
-                            controlled_ref["current"] = copy.deepcopy(
-                                turn.get("controlled_candidates", {})
-                            )
-                    else:
-                        turn_msg = str(turn)
-                        if self.mode == EvalMode.BACKEND_COMPLIANCE:
-                            controlled_ref["current"] = {}
+                    topic_before = session.current_topic
+                    status_before = session.status
+                    state_before = copy.deepcopy(
+                        chatbot_service._app_fields(session.application_data or {})
+                    )
 
-                    prior_resp = await client.post(
+                    response = await client.post(
                         "/api/v1/chatbot/respond",
-                        json={"session_id": str(session.id), "message": turn_msg},
+                        json={
+                            "session_id": str(session.id),
+                            "message": source_input.get("user_message", ""),
+                        },
                     )
-                    prior_payload = (
-                        prior_resp.json()
-                        if "application/json" in prior_resp.headers.get("content-type", "")
-                        else {}
-                    )
-                    prior_turn_results.append({
-                        "user_message": turn_msg,
-                        "status_code": prior_resp.status_code,
-                        "topic_after": session.current_topic,
-                        "state_after": copy.deepcopy(
-                            chatbot_service._app_fields(session.application_data or {})
-                        ),
-                        "response_text": prior_payload.get("message", ""),
-                    })
-
-                if self.mode == EvalMode.BACKEND_COMPLIANCE:
-                    controlled_ref["current"] = self.candidate_provider(record)
-
-                capture.reset()
-                topic_before = session.current_topic
-                status_before = session.status
-                state_before = copy.deepcopy(
-                    chatbot_service._app_fields(session.application_data or {})
-                )
-
-                response = await client.post(
-                    "/api/v1/chatbot/respond",
-                    json={
-                        "session_id": str(session.id),
-                        "message": source_input.get("user_message", ""),
-                    },
-                )
+        finally:
+            await aclose_langchain_llm_cache()
+            await drain_async_client_cleanups()
 
         payload = (
             response.json()
@@ -608,13 +1040,14 @@ class ChatbotEvalRunner:
 
     def run_case(self, record: dict[str, Any]) -> CaseRunResult:
         """Synchronous convenience wrapper for run_case_async."""
-        return asyncio.run(self.run_case_async(record))
+        return run_in_eval_loop(self.run_case_async(record))
 
     def run_dataset(
         self,
         records: list[dict[str, Any]] | None = None,
         *,
         dataset_path: Path = DEFAULT_DATASET_PATH,
+        progress_label: str | None = None,
     ) -> tuple[EvalRunMetadata, list[CaseRunResult]]:
         """Run all provided cases (default: the 39 confirmed-safe cases)."""
         partition = partition_dataset(dataset_path)
@@ -626,11 +1059,27 @@ class ChatbotEvalRunner:
 
         async def _run_all() -> list[CaseRunResult]:
             results: list[CaseRunResult] = []
-            for record in selected_records:
-                results.append(await self.run_case_async(record))
+            run_start = time.monotonic()
+            total = len(selected_records)
+            for idx, record in enumerate(selected_records, start=1):
+                row_start = time.monotonic()
+                res = await self.run_case_async(record)
+                results.append(res)
+                if progress_label:
+                    now = time.monotonic()
+                    log_eval_progress(
+                        label=progress_label,
+                        index=idx,
+                        total=total,
+                        case_id=str(record.get("id", res.case_id)),
+                        row_elapsed_s=now - row_start,
+                        total_elapsed_s=now - run_start,
+                        detail=f"provider={res.final_provider or 'none'}",
+                    )
             return results
 
-        results = asyncio.run(_run_all())
+        with eval_loop_scope():
+            results = run_in_eval_loop(_run_all())
         return metadata, results
 
 

@@ -227,34 +227,39 @@ export function ApplicationForm({ schoolId, schoolName }: ApplicationFormProps) 
 
   return (
     <div className="space-y-8">
-      <div className="flex items-center justify-between gap-2">
-        {STEPS.map((s, i) => (
-          <div key={s.id} className="flex flex-1 items-center gap-2">
-            <div
-              className={cn(
-                'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold',
-                step > s.id
-                  ? 'bg-brand-700 text-white'
-                  : step === s.id
-                    ? 'bg-brand-100 text-brand-800 ring-2 ring-brand-600'
-                    : 'bg-slate-100 text-slate-500',
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          {STEPS.map((s, i) => (
+            <div key={s.id} className="flex flex-1 items-center gap-2 last:flex-none sm:last:flex-1">
+              <div
+                className={cn(
+                  'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold',
+                  step > s.id
+                    ? 'bg-brand-700 text-white'
+                    : step === s.id
+                      ? 'bg-brand-100 text-brand-800 ring-2 ring-brand-600'
+                      : 'bg-slate-100 text-slate-500',
+                )}
+              >
+                {step > s.id ? <Check className="h-4 w-4" /> : s.id}
+              </div>
+              <span
+                className={cn(
+                  'hidden text-sm sm:inline',
+                  step === s.id ? 'font-medium text-slate-900' : 'text-slate-500',
+                )}
+              >
+                {s.title}
+              </span>
+              {i < STEPS.length - 1 && (
+                <div className="mx-1 h-px flex-1 bg-slate-200 sm:mx-2" />
               )}
-            >
-              {step > s.id ? <Check className="h-4 w-4" /> : s.id}
             </div>
-            <span
-              className={cn(
-                'hidden text-sm sm:inline',
-                step === s.id ? 'font-medium text-slate-900' : 'text-slate-500',
-              )}
-            >
-              {s.title}
-            </span>
-            {i < STEPS.length - 1 && (
-              <div className="mx-2 hidden h-px flex-1 bg-slate-200 sm:block" />
-            )}
-          </div>
-        ))}
+          ))}
+        </div>
+        <p className="text-xs font-medium text-slate-600 sm:hidden">
+          Step {step} of {STEPS.length}: {STEPS[step - 1]?.title}
+        </p>
       </div>
 
       {schoolName && (
@@ -284,15 +289,15 @@ export function ApplicationForm({ schoolId, schoolName }: ApplicationFormProps) 
                 </div>
                 {filledChildName ? (
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-100 px-3 py-1.5 text-sm font-medium text-brand-800 ring-1 ring-brand-200">
+                    <span className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-brand-100 pl-3.5 pr-1.5 py-1.5 text-sm font-medium text-brand-800 ring-1 ring-brand-200">
                       {filledChildName}
                       <button
                         type="button"
                         onClick={clearChildFill}
-                        className="rounded-full p-0.5 transition hover:bg-brand-200"
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-full transition hover:bg-brand-200"
                         aria-label="Clear auto-filled data"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <X className="h-4 w-4" />
                       </button>
                     </span>
                     <span className="text-xs text-slate-500">Auto-filled</span>
@@ -304,7 +309,7 @@ export function ApplicationForm({ schoolId, schoolName }: ApplicationFormProps) 
                         key={child.id}
                         type="button"
                         onClick={() => fillFromChild(child)}
-                        className="rounded-lg border border-brand-200 bg-white px-3 py-1.5 text-sm font-medium text-brand-700 transition hover:bg-brand-100 hover:shadow-sm"
+                        className="min-h-[44px] rounded-xl border border-brand-200 bg-white px-3.5 py-2 text-sm font-medium text-brand-700 transition hover:bg-brand-100 hover:shadow-sm"
                       >
                         {child.full_name}
                       </button>
@@ -376,7 +381,7 @@ export function ApplicationForm({ schoolId, schoolName }: ApplicationFormProps) 
               step={0.01}
               {...register('previous_marks')}
             />
-            <div />
+            <div className="hidden sm:block" />
             <Input
               label="Emergency contact name"
               required
@@ -392,14 +397,14 @@ export function ApplicationForm({ schoolId, schoolName }: ApplicationFormProps) 
             <div className="sm:col-span-2">
               <label className="field-label">Special needs</label>
               <textarea
-                className="min-h-[80px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                className="min-h-[88px] w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
                 {...register('special_needs')}
               />
             </div>
             <div className="sm:col-span-2">
               <label className="field-label">Medical conditions</label>
               <textarea
-                className="min-h-[80px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                className="min-h-[88px] w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
                 {...register('medical_conditions')}
               />
             </div>
@@ -448,9 +453,9 @@ export function ApplicationForm({ schoolId, schoolName }: ApplicationFormProps) 
                   ['Emergency contact', values.emergency_contact_name],
                   ['Emergency phone', values.emergency_contact_phone],
                 ].map(([k, v]) => (
-                  <div key={k as string}>
+                  <div key={k as string} className="min-w-0">
                     <dt className="text-slate-500">{k}</dt>
-                    <dd className="font-medium text-slate-900">{v || '—'}</dd>
+                    <dd className="break-words font-medium text-slate-900">{v || '—'}</dd>
                   </div>
                 ))}
               </dl>

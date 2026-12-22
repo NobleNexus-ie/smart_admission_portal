@@ -31,7 +31,7 @@ export function ApplicationDetailPage() {
       <FadeIn>
         <Link
           to="/enrolment/applications"
-          className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-brand-600 transition"
+          className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
         >
           <ArrowLeft className="h-4 w-4" />
           All applications
@@ -94,9 +94,9 @@ export function ApplicationDetailPage() {
               ['Special needs', fd?.special_needs],
               ['Medical conditions', fd?.medical_conditions],
             ] as [string, string | undefined][]).map(([k, v]) => (
-              <div key={k}>
+              <div key={k} className="min-w-0">
                 <dt className="text-slate-400">{k}</dt>
-                <dd className="font-medium text-slate-800">{v || '—'}</dd>
+                <dd className="break-words font-medium text-slate-800">{v || '—'}</dd>
               </div>
             ))}
           </dl>
@@ -114,12 +114,12 @@ export function ApplicationDetailPage() {
                 <motion.li
                   key={doc.id}
                   whileHover={{ x: 4 }}
-                  className="flex items-center gap-2 text-sm text-slate-700"
+                  className="flex flex-wrap items-center gap-2 text-sm text-slate-700"
                 >
-                  <FileText className="h-4 w-4 text-brand-500" />
+                  <FileText className="h-4 w-4 shrink-0 text-brand-500" />
                   <span className="font-medium">{doc.category}</span>
                   <span className="text-slate-300">·</span>
-                  <a href={authenticatedUrl(doc.download_url)} target="_blank" rel="noreferrer" className="text-brand-600 hover:text-brand-700 transition">
+                  <a href={authenticatedUrl(doc.download_url)} target="_blank" rel="noreferrer" className="inline-flex min-h-[44px] items-center break-all text-brand-600 transition hover:text-brand-700">
                     {doc.file_name}
                   </a>
                 </motion.li>

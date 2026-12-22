@@ -347,7 +347,7 @@ _GREETING_ONLY_PHRASES = frozenset({
 })
 
 _CONFIRM_SINGLE_NAME_PHRASES = frozenset({
-    "yes", "yeah", "yep", "yup", "correct", "right",
+    "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "correct", "right",
     "that's it", "thats it", "that's all", "thats all",
     "yes that's the full name", "yes thats the full name",
     "yes it is", "yes full name", "full name",
@@ -361,6 +361,127 @@ _CONFIRM_NEGATION_OR_NEW_NAME_RE = re.compile(
     r"(?i)\b(?:surname\s+is|last\s+name\s+is|middle\s+name\s+is|actually|add\s+|his\s+full\s+name\s+is|her\s+full\s+name\s+is)\b"
 )
 
+_EXPLICIT_DECLINE_ACTION_RE = re.compile(
+    r"(?i)\b(?:don['’]?t|do\s+not|never|stop|cancel)\s+"
+    r"(?:add|save|confirm|keep|use|create|proceed|set|update|change|do\s+it)\b"
+    r"|\b(?:wait|hold\s+on)[,\s]+(?:don['’]?t|do\s+not|not|no)\b"
+)
+_CONFIRM_TRAILING_NEGATION_TOKENS = frozenset({
+    "not", "no", "nope", "nah", "don't", "dont", "doesn't", "doesnt",
+    "wrong", "cancel", "wait", "never", "stop",
+})
+
+
+def is_explicit_confirmation_cancel(raw_input: object) -> bool:
+    if raw_input is None:
+        return False
+    return bool(_EXPLICIT_DECLINE_ACTION_RE.search(str(raw_input)))
+
+
+_VALID_NAME_TOKEN_RE = re.compile(r"[^\W\d_]+(?:[.'’\-][^\W\d_]+)*\.?")
+_DISALLOWED_FIELD_SYMBOL_RE = re.compile(r"[_#@$%^&*+=\\|<>{}\[\]~`;]")
+_MARKS_DISALLOWED_SYMBOL_RE = re.compile(r"[_#@$^&*=\\|<>{}\[\]~`;]")
+_SCHOOL_DISALLOWED_SYMBOL_RE = re.compile(r"[_#@$%^*+=\\|<>{}\[\]~`;]")
+_FREE_TEXT_DISALLOWED_SYMBOL_RE = re.compile(r"[_#@$^*=\\|<>{}\[\]~`]")
+_ID_CODE_TOKEN_RE = re.compile(r"^(?:[A-Za-z]+\d+|\d+[A-Za-z]+)$")
+_MARKS_ID_CODE_TOKEN_RE = re.compile(r"^(?:[A-Za-z]{2,}\d+|\d+[A-Za-z]{3,})$")
+_ALLOWED_MARKS_UNIT_WORDS = frozenset({"percent", "cgpa", "gpa"})
+_NATIONALITY_LEGACY_ALLOWED_RE = re.compile(r"^[^\W\d_]+(?:[\s.'’\-][^\W\d_]+)*\.?$")
+
+
+def _validate_person_name(text: str) -> FieldValidation:
+    """Validate a human name: Unicode letters, spaces, '.', '-', and apostrophes only."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned or len(cleaned) > 100:
+        return FieldValidation(None, "invalid_name")
+    if re.search(r"\d", cleaned):
+        return FieldValidation(None, "invalid_name")
+    tokens = cleaned.split(" ")
+    if not all(_VALID_NAME_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        return FieldValidation(None, "invalid_name")
+    if sum(1 for ch in cleaned if ch.isalpha()) < 2:
+        return FieldValidation(None, "invalid_name")
+    return FieldValidation(_normalize_name(cleaned))
+
+
+_DECLINE_COURTESY_PHRASES_RE = re.compile(r"(?i)\b(?:no\s+problem|no\s+worries)\b")
+_DECLINE_INTENT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:skip|none|nil|nothing|nope|nah|n/a|na|pass|no|nahi|nahin|illa|illai)\b"
+    r"|(?:\b(?:leave|keep)\s+(?:it\s+)?blank\b|^\s*blank\s*[.!?]*\s*$)"
+    r"|\b(?:not\s+applicable|no\s+thanks|no\s+thank\s+you|don['’]?t\s+know|do\s+not\s+know|"
+    r"not\s+sure|no\s+idea|no\s+clue|prefer\s+not\s+to|rather\s+not|"
+    r"don['’]?t\s+want\s+to|do\s+not\s+want\s+to|doesn['’]?t\s+have|does\s+not\s+have|"
+    r"don['’]?t\s+have|do\s+not\s+have|has\s+no|have\s+no|had\s+no|"
+    r"didn['’]?t\s+attend|did\s+not\s+attend|never\s+attended|never\s+went|"
+    r"first\s+school|first\s+time|home\s*schooled|kuch\s+nahi|koi\s+nahi|"
+    r"onnum\s+illa|edhum\s+illa|not\s+really)\b"
+    r")"
+)
+_MULTI_SKIP_RE = re.compile(r"(?i)\b(?:skip\s+all|skip\s+optionals?|skip\s+the\s+rest)\b")
+_OPTIONAL_FIELD_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "nationality": ("nationality", "citizen", "citizenship", "country"),
+    "previous_school_name": (
+        "previous school", "prev school", "prior school", "last school",
+        "attended", "school", "homeschool", "home school", "first school", "first time",
+    ),
+    "previous_board": ("board", "cbse", "icse", "state board", "curriculum", "syllabus"),
+    "previous_marks": (
+        "marks", "mark", "score", "scores", "percentage", "percent",
+        "cgpa", "gpa", "result", "results",
+    ),
+    "medical_conditions": (
+        "medical", "health", "allergy", "allergies", "condition", "conditions",
+        "asthma", "illness", "medication",
+    ),
+    "special_needs": (
+        "special need", "special needs", "disability", "disabilities",
+        "accommodation", "accommodations", "learning support", "iep", "support need",
+    ),
+}
+
+
+def has_decline_intent(evidence: str, user_message: str) -> bool:
+    """Return True only when both evidence and user_message express skip/none/decline intent."""
+    if not evidence or not user_message or is_greeting_or_chitchat_only(user_message):
+        return False
+    ev_probe = _DECLINE_COURTESY_PHRASES_RE.sub(" ", str(evidence))
+    msg_probe = _DECLINE_COURTESY_PHRASES_RE.sub(" ", str(user_message))
+    return bool(_DECLINE_INTENT_RE.search(ev_probe) and _DECLINE_INTENT_RE.search(msg_probe))
+
+
+def _message_mentions_optional_field(text: str, field: str) -> bool:
+    keywords = _OPTIONAL_FIELD_KEYWORDS.get(field, ())
+    if not keywords:
+        return False
+    low = str(text or "").casefold()
+    return any(re.search(rf"(?<![a-z]){re.escape(kw)}(?![a-z])", low) for kw in keywords)
+
+
+def is_decline_relevant_to_field(
+    field: str,
+    evidence: str,
+    user_message: str,
+    *,
+    awaiting_field: str | None = None,
+    next_field: str | None = None,
+) -> bool:
+    """Return True when declining ``field`` matches the parent's current message/context."""
+    if field not in _OPTIONAL_FIELD_KEYWORDS:
+        return False
+    if _message_mentions_optional_field(user_message, field):
+        return True
+    if _MULTI_SKIP_RE.search(user_message):
+        return True
+    target = awaiting_field or next_field
+    if field == target:
+        other_mentioned = any(
+            other != field and _message_mentions_optional_field(user_message, other)
+            for other in _OPTIONAL_FIELD_KEYWORDS
+        )
+        return not other_mentioned
+    return False
+
 
 def is_single_word_name(value: object) -> bool:
     """Return True when value is a single alphabetic word/name token."""
@@ -368,7 +489,12 @@ def is_single_word_name(value: object) -> bool:
         return False
     cleaned = str(value).strip().rstrip(".!?").strip()
     tokens = [tok for tok in re.split(r"\s+", cleaned) if tok]
-    return len(tokens) == 1 and bool(re.search(r"[A-Za-z]", tokens[0]))
+    if len(tokens) != 1:
+        return False
+    tok = tokens[0]
+    if re.search(r"\d", tok) or sum(1 for ch in tok if ch.isalpha()) < 2:
+        return False
+    return bool(re.fullmatch(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*", tok))
 
 
 def is_greeting_or_chitchat_only(raw_input: object) -> bool:
@@ -394,6 +520,7 @@ _CONFIRM_FILLER_WORDS = frozenset({
 })
 _CONFIRM_AFFIRMATIVE_STARTERS = frozenset({
     "yes", "yeah", "yep", "yup", "yess", "yea", "yah", "ys", "ya",
+    "sure", "ok", "okay",
     "correct", "right", "ama", "aama", "aamam", "haan", "ha", "ji", "sahi", "bas", "sirf",
 })
 _CONFIRM_NEGATIVE_WORDS = frozenset({"no", "nope", "nah", "nahi", "nahin", "illa", "illai"})
@@ -472,6 +599,8 @@ def classify_single_word_name_reply(
     cleaned = _normalize_confirm_text(raw_str)
     if not cleaned or not pending_key:
         return "other"
+    if is_explicit_confirmation_cancel(raw_str):
+        return "other"
     if _CONFIRM_NEGATION_OR_NEW_NAME_RE.search(raw_str):
         return "other"
     if cleaned == pending_key:
@@ -494,7 +623,10 @@ def classify_single_word_name_reply(
     if tokens and tokens[0] in _CONFIRM_NEGATIVE_WORDS and all_known_tokens:
         return "negative"
 
-    if "not" in tokens:
+    if any(
+        tok in (_CONFIRM_NEGATIVE_WORDS | {"not", "don't", "dont", "doesn't", "doesnt"})
+        for tok in tokens
+    ):
         return "negative" if all_known_tokens else "other"
 
     if not all_known_tokens:
@@ -681,7 +813,7 @@ def is_single_word_name_confirmation(raw_input: object, pending_value: str) -> b
     if raw_input is None or not pending_value:
         return False
     raw_str = str(raw_input).strip()
-    if not raw_str or _CONFIRM_NEGATION_OR_NEW_NAME_RE.search(raw_str):
+    if not raw_str or is_explicit_confirmation_cancel(raw_str) or _CONFIRM_NEGATION_OR_NEW_NAME_RE.search(raw_str):
         return False
     pending_key = _name_key(pending_value.rstrip(".!?"))
     cleaned = re.sub(r"[.!?,~]+", " ", raw_str)
@@ -1626,7 +1758,11 @@ def is_phone_region_confirmation(raw_input: object, pending: dict[str, Any] | No
     if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
         return True
     tokens = cleaned.split()
-    if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+    if (
+        tokens
+        and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS
+        and not (set(tokens[1:]) & _CONFIRM_TRAILING_NEGATION_TOKENS)
+    ):
         return True
     if any(phrase in cleaned for phrase in _PHONE_REGION_CONFIRM_PHRASES) and not (
         set(tokens) & _PHONE_REGION_NEGATION_TOKENS
@@ -1689,6 +1825,8 @@ def is_pending_confirmation_declined(raw_input: object, pending: dict[str, Any] 
     """Return True when the parent explicitly declines a pending confirmation prompt."""
     if not isinstance(pending, dict) or raw_input is None:
         return False
+    if is_explicit_confirmation_cancel(raw_input):
+        return True
     if pending.get("reason") == "single_word_name" and is_single_word_name_confirmation(
         raw_input, str(pending.get("value", ""))
     ):
@@ -1750,7 +1888,11 @@ def resolve_typo_confirmation(raw_input: object, pending: dict[str, Any] | None)
                 if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
                     return cand_iso
                 tokens = cleaned.split()
-                if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+                if (
+                    tokens
+                    and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS
+                    and not (set(tokens[1:]) & _CONFIRM_TRAILING_NEGATION_TOKENS)
+                ):
                     return cand_iso
         return None
 
@@ -1763,7 +1905,11 @@ def resolve_typo_confirmation(raw_input: object, pending: dict[str, Any] | None)
         if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
             return candidates[0]
         tokens = cleaned.split()
-        if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+        if (
+            tokens
+            and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS
+            and not (set(tokens[1:]) & _CONFIRM_TRAILING_NEGATION_TOKENS)
+        ):
             exact_map, _, _ = _country_index()
             other_countries = [
                 tok for tok in tokens[1:]
@@ -1792,7 +1938,11 @@ def is_phone_country_confirmation(raw_input: object, pending: dict[str, Any] | N
     if cleaned in _AFFIRMATIVE_CONFIRM_PHRASES:
         return True
     tokens = cleaned.split()
-    if tokens and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS:
+    if (
+        tokens
+        and tokens[0] in _AFFIRMATIVE_CONFIRM_WORDS
+        and not (set(tokens[1:]) & _CONFIRM_TRAILING_NEGATION_TOKENS)
+    ):
         return True
     if pending_digits and msg_digits == pending_digits:
         return True
@@ -2050,24 +2200,74 @@ def validate_field(
     # Existing board aliases are retained, but the current free-text policy is
     # not narrowed while the dataset marks the board allow-list unconfirmed.
     if key == "previous_board":
+        if is_decline_marker(text) or text.casefold() == "no":
+            return FieldValidation(text)
+        if (
+            is_bare_numeric_value(text)
+            or len(text) > 80
+            or not any(ch.isalpha() for ch in text)
+            or re.search(r"\d", text)
+            or _DISALLOWED_FIELD_SYMBOL_RE.search(text)
+        ):
+            return FieldValidation(None, "invalid_board")
         board = text.casefold().removesuffix(" board").strip()
         return FieldValidation(BOARD_ALIASES.get(board, text))
     if key == "nationality":
         if _strict_validation_enabled():
             return _validate_strict_nationality(text, raw_input=raw_input)
+        if is_decline_marker(text) or text.casefold() == "no":
+            return FieldValidation(text)
+        if (
+            re.search(r"\d", text)
+            or len(text) > 60
+            or not any(ch.isalpha() for ch in text)
+            or not _NATIONALITY_LEGACY_ALLOWED_RE.fullmatch(text)
+        ):
+            return FieldValidation(None, "not_a_nationality")
         return FieldValidation(text.title())
     if key in {"student_full_name", "emergency_contact_name"}:
-        return FieldValidation(_normalize_name(text))
+        return _validate_person_name(text)
     if key == "previous_marks":
+        if is_decline_marker(text) or text.casefold() == "no":
+            return FieldValidation(text)
+        if (
+            len(text) > 50
+            or not any(ch.isalnum() for ch in text)
+            or _MARKS_DISALLOWED_SYMBOL_RE.search(text)
+            or (
+                _MARKS_ID_CODE_TOKEN_RE.fullmatch(text)
+                and re.sub(r"\d+", "", text).casefold() not in _ALLOWED_MARKS_UNIT_WORDS
+            )
+        ):
+            return FieldValidation(None, "invalid_marks")
         if _strict_validation_enabled():
             return _validate_strict_marks(text)
         return FieldValidation(text)
     if key == "previous_school_name":
-        if is_bare_numeric_value(text):
+        if is_decline_marker(text) or text.casefold() == "no":
+            return FieldValidation(text)
+        if (
+            is_bare_numeric_value(text)
+            or len(text) > 120
+            or not any(ch.isalpha() for ch in text)
+            or _SCHOOL_DISALLOWED_SYMBOL_RE.search(text)
+            or _ID_CODE_TOKEN_RE.fullmatch(text)
+        ):
             return FieldValidation(None, "invalid_school_name")
         return FieldValidation(text)
-    # School names and sensitive free-text answers have no approved
-    # character/range restrictions; reject only empty values.
+    if key in {"medical_conditions", "special_needs"}:
+        if is_decline_marker(text) or text.casefold() == "no":
+            return FieldValidation(text)
+        if (
+            is_bare_numeric_value(text)
+            or len(text) > 300
+            or not any(ch.isalpha() for ch in text)
+            or _FREE_TEXT_DISALLOWED_SYMBOL_RE.search(text)
+            or _ID_CODE_TOKEN_RE.fullmatch(text)
+        ):
+            return FieldValidation(None, "invalid_value")
+        return FieldValidation(text)
+    # Fallback for any future allowlisted field: reject only empty values above.
     return FieldValidation(text)
 
 

@@ -184,7 +184,7 @@ def test_decline_optional_is_single_field_and_advance_topic_is_code_gated():
     ctx = AgentContext(user_message="no", topic="student_details",
                        fields={"student_full_name": "Asha Rao", "date_of_birth": "2015-04-12", "gender": "Female"})
     t = {x.name: x for x in build_agent_tools(ctx)}
-    assert t["decline_optional"].invoke({"field": "nationality"})["ok"]
+    assert t["decline_optional"].invoke({"field": "nationality", "evidence": "no"})["ok"]
     assert ctx.fields["nationality"] == "None"
     assert "previous_school_name" not in ctx.fields  # no topic-wide skip
     ctx2 = AgentContext(topic="student_details", fields={"student_full_name": "Asha Rao"})
@@ -221,7 +221,7 @@ def test_save_application_not_in_agent_tools():
 
 def test_tool_call_cap_is_8_and_discards_staged_changes():
     def loop(i):
-        return call("decline_optional", {"field": "nationality"})
+        return call("decline_optional", {"field": "nationality", "evidence": "x"})
 
     ctx = AgentContext(user_message="x", topic="student_details")
     res = run(run_agent_turn(ctx, uuid4(), [], model=FakeToolModel(script=[loop])))
@@ -509,7 +509,7 @@ def test_after_agent_persistence_gate_skips_commit_on_limit_hit():
     commits = []
 
     def loop(_i):
-        return call("decline_optional", {"field": "nationality"})
+        return call("decline_optional", {"field": "nationality", "evidence": "skip"})
 
     ctx_bad = AgentContext(
         user_message="skip",

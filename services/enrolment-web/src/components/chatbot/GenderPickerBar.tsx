@@ -101,15 +101,18 @@ export function GenderPickerBar({
   }
 
   return (
-    <div className="mx-auto mb-2.5 max-w-3xl rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2.5 shadow-sm backdrop-blur-sm">
-      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+    <div
+      data-nature-quiet="true"
+      className="mx-auto mb-2.5 max-w-3xl rounded-xl border border-slate-200/85 bg-white/90 px-3 py-2.5 shadow-soft backdrop-blur-md"
+    >
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 font-medium text-slate-700">
           {mode !== 'primary' ? (
             <button
               type="button"
               onClick={() => setMode(mode === 'manual' ? 'other' : 'primary')}
               disabled={disabled}
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 transition hover:text-brand-600 disabled:opacity-50"
+              className="inline-flex min-h-[44px] items-center gap-1 px-1 text-xs font-medium text-slate-600 transition hover:text-brand-600 disabled:opacity-50"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back
@@ -125,7 +128,7 @@ export function GenderPickerBar({
                 : 'Enter gender manually'}
           </span>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           {currentValue && (
             <span className="font-medium text-slate-500">
               Current: {currentValue}
@@ -136,7 +139,7 @@ export function GenderPickerBar({
               type="button"
               onClick={onCancelEdit}
               disabled={disabled}
-              className="text-xs text-slate-500 underline-offset-2 transition hover:text-slate-700 hover:underline disabled:opacity-50"
+              className="inline-flex min-h-[44px] items-center px-2 text-xs text-slate-500 underline-offset-2 transition hover:text-slate-700 hover:underline disabled:opacity-50"
             >
               Cancel
             </button>
@@ -156,13 +159,13 @@ export function GenderPickerBar({
                 onClick={() => handlePrimaryClick(option)}
                 disabled={disabled}
                 aria-pressed={isCurrent}
-                className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-sm font-medium shadow-sm transition active:scale-[0.98] disabled:opacity-50 ${
+                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium shadow-sm transition active:scale-[0.98] disabled:opacity-50 ${
                   isCurrent
                     ? 'border-brand-500 bg-brand-50 text-brand-700 ring-1 ring-brand-500/30'
                     : 'border-slate-200 bg-white text-slate-700 hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700'
                 }`}
               >
-                {isCurrent && <Check className="h-3.5 w-3.5" />}
+                {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
                 {option}
               </button>
             );
@@ -181,14 +184,14 @@ export function GenderPickerBar({
                 onClick={() => onSelect(preset.value)}
                 disabled={disabled}
                 aria-pressed={isCurrent}
-                className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium shadow-sm transition active:scale-[0.98] disabled:opacity-50 sm:text-sm ${
+                className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 text-center text-xs font-medium leading-tight shadow-sm transition active:scale-[0.98] disabled:opacity-50 sm:text-sm ${
                   isCurrent
                     ? 'border-brand-500 bg-brand-50 text-brand-700 ring-1 ring-brand-500/30'
                     : 'border-slate-200 bg-white text-slate-700 hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700'
                 }`}
               >
                 {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
-                <span className="truncate">{preset.label}</span>
+                <span>{preset.label}</span>
               </button>
             );
           })}
@@ -196,16 +199,16 @@ export function GenderPickerBar({
             type="button"
             onClick={() => setMode('manual')}
             disabled={disabled}
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-sm transition hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700 active:scale-[0.98] disabled:opacity-50 sm:text-sm"
+            className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-white px-2.5 py-2 text-center text-xs font-medium leading-tight text-slate-700 shadow-sm transition hover:border-brand-400 hover:bg-brand-50/60 hover:text-brand-700 active:scale-[0.98] disabled:opacity-50 sm:text-sm"
           >
             <Pencil className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">Type manually</span>
+            <span>Type manually</span>
           </button>
         </div>
       )}
 
       {mode === 'manual' && (
-        <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
+        <form onSubmit={handleManualSubmit} className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
           <input
             ref={manualInputRef}
             type="text"
@@ -214,7 +217,7 @@ export function GenderPickerBar({
             onChange={(e) => setCustomValue(e.target.value)}
             placeholder="Enter gender (e.g. Two-Spirit, Demiboy)..."
             disabled={disabled}
-            className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 disabled:opacity-50"
+            className="min-h-[44px] w-full min-w-0 rounded-xl border border-slate-200/90 bg-white/95 px-3 py-2 text-base text-slate-900 shadow-soft transition focus:border-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-300/45 disabled:opacity-50 sm:flex-1"
           />
           <Button
             type="submit"

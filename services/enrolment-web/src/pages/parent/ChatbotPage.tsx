@@ -20,6 +20,7 @@ import {
   PartyPopper,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
+import { Dropdown } from '@/components/ui/Dropdown';
 import { DocumentUpload } from '@/components/forms/DocumentUpload';
 import {
   PhoneInputBar,
@@ -214,6 +215,7 @@ export function ChatbotPage() {
   const prevAppDataRef = useRef<Record<string, string>>({});
   const prevRejectedRef = useRef<Record<string, RejectedCorrection>>({});
   const lastSelectedDobRef = useRef('');
+  const [viewportStyle, setViewportStyle] = useState<{ maxHeight?: string }>({});
 
   // School selection state
   const [schools, setSchools] = useState<SchoolResult[]>([]);
@@ -248,6 +250,33 @@ export function ChatbotPage() {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading, currentTopic]);
+
+  // Track visualViewport so the chat composer stays above mobile virtual keyboards
+  useEffect(() => {
+    if (view !== 'chat' || typeof window === 'undefined' || !window.visualViewport) {
+      setViewportStyle({});
+      return;
+    }
+    const vv = window.visualViewport;
+    const updateViewport = () => {
+      const keyboardOpen = vv.height < window.innerHeight - 100;
+      if (keyboardOpen) {
+        setViewportStyle({ maxHeight: `${Math.max(220, Math.round(vv.height - 56))}px` });
+        window.requestAnimationFrame(() => {
+          bottomRef.current?.scrollIntoView({ block: 'end' });
+        });
+      } else {
+        setViewportStyle({});
+      }
+    };
+    updateViewport();
+    vv.addEventListener('resize', updateViewport);
+    vv.addEventListener('scroll', updateViewport);
+    return () => {
+      vv.removeEventListener('resize', updateViewport);
+      vv.removeEventListener('scroll', updateViewport);
+    };
+  }, [view]);
 
   const hasPendingAgeMismatch = ageGradeWarning?.status === 'pending';
   const backendPicker = fieldToPicker(editField) ?? fieldToPicker(awaitingField);
@@ -1344,18 +1373,19 @@ export function ChatbotPage() {
   if (view === 'list') {
     return (
       <div className="page-container max-w-3xl space-y-6">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <Link
               to="/dashboard"
-              className="text-slate-400 transition hover:text-brand-600"
+              aria-label="Back to dashboard"
+              className="inline-flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-100 hover:text-brand-600"
             >
               <ArrowLeft className="h-5 w-5" />
             </Link>
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <EnrollmentMascot size="md" />
-              <div>
-                <h1 className="text-lg font-bold text-slate-900">
+              <div className="min-w-0">
+                <h1 className="truncate text-lg font-bold text-slate-900">
                   Enrollment Assistant
                 </h1>
                 <p className="text-sm text-slate-500">
@@ -1384,11 +1414,11 @@ export function ChatbotPage() {
           </div>
         ) : sessions.length > 0 ? (
           <div className="space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wider">
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500">
                 Recent conversations
               </h2>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {selectMode ? (
                   <>
                     <span className="text-xs text-slate-500">
@@ -1439,14 +1469,14 @@ export function ChatbotPage() {
                     Select
                   </Button>
                 )}
-                <div className="relative">
-                  <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <div className="relative min-w-0 flex-1 sm:flex-none">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Search by name..."
                     value={sessionSearch}
                     onChange={(e) => setSessionSearch(e.target.value)}
-                    className="w-48 rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-3 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-base shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 sm:w-56 sm:text-sm"
                   />
                 </div>
               </div>
@@ -1462,24 +1492,24 @@ export function ChatbotPage() {
                   animate={{ opacity: 1, y: 0 }}
                   className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft transition hover:shadow-card"
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-3">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 items-center gap-3">
                       {selectMode && (
                         <input
                           type="checkbox"
                           checked={selectedSessionIds.has(s.session_id)}
                           onChange={() => toggleSessionSelect(s.session_id)}
-                          className="h-4 w-4 rounded text-brand-600 focus:ring-brand-500"
+                          className="h-5 w-5 shrink-0 rounded text-brand-600 focus:ring-brand-500"
                         />
                       )}
-                      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-brand-50">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-50">
                         <MessageSquare className="h-4 w-4 text-brand-500" />
                       </div>
-                      <div>
-                        <p className="text-sm font-medium text-slate-900">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-slate-900">
                           {s.student_name || 'Untitled application'}
                         </p>
-                        <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-400">
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
                           <span>{TOPIC_LABELS[s.current_topic] || s.current_topic}</span>
                           <span>&middot;</span>
                           <span>{s.completeness}% complete</span>
@@ -1492,8 +1522,8 @@ export function ChatbotPage() {
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${style.color}`}>
+                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                      <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${style.color}`}>
                         {style.label}
                       </span>
                       {canResume && !selectMode && (
@@ -1524,8 +1554,9 @@ export function ChatbotPage() {
                             e.stopPropagation();
                             handleDeleteSessions([s.session_id]);
                           }}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-red-50 hover:text-red-500"
+                          className="flex h-11 w-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-400 transition hover:bg-red-50 hover:text-red-500"
                           title="Delete conversation"
+                          aria-label="Delete conversation"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -1557,17 +1588,22 @@ export function ChatbotPage() {
   }
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] flex-col">
-      <div className="border-b border-slate-200/60 bg-white/80 px-4 py-3 shadow-sm backdrop-blur-lg">
-        <div className="mx-auto flex max-w-3xl items-center justify-between">
-          <div className="flex items-center gap-3">
+    <div
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+      style={viewportStyle}
+    >
+      <div className="shrink-0 border-b border-slate-200/60 bg-white/80 px-3 py-2.5 shadow-sm backdrop-blur-lg sm:px-4 sm:py-3">
+        <div className="mx-auto flex max-w-3xl items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
             <button
+              type="button"
               onClick={handleBackToList}
-              className="text-slate-400 transition hover:text-brand-600"
+              aria-label="Back to conversations"
+              className="inline-flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-100 hover:text-brand-600"
             >
               <ArrowLeft className="h-5 w-5" />
             </button>
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <EnrollmentMascot
                 size="sm"
                 isSending={isSending}
@@ -1575,17 +1611,17 @@ export function ChatbotPage() {
                 completeness={completeness}
                 isSubmitted={isSubmitted}
               />
-              <div>
-                <h1 className="text-sm font-bold text-slate-900">
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-bold text-slate-900">
                   Enrollment Assistant
                 </h1>
-                <p className="text-xs text-slate-400">
+                <p className="truncate text-xs text-slate-400">
                   {TOPIC_LABELS[currentTopic] || currentTopic}
                 </p>
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <NatureMotionToggle compact />
             {!isSubmitted && (
               <Button
@@ -1593,9 +1629,12 @@ export function ChatbotPage() {
                 size="sm"
                 onClick={handleSwitchToForm}
                 disabled={!sessionId}
+                className="px-2.5 sm:px-3.5"
+                aria-label="Switch to form"
               >
-                <FileText className="h-3.5 w-3.5" />
-                Switch to form
+                <FileText className="h-4 w-4 shrink-0" />
+                <span className="hidden sm:inline">Switch to form</span>
+                <span className="text-xs sm:hidden">Form</span>
               </Button>
             )}
           </div>
@@ -1615,7 +1654,7 @@ export function ChatbotPage() {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-6">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-4 sm:py-6">
         <div className="mx-auto max-w-3xl space-y-4">
           {messages.map((msg, i) => (
             <motion.div
@@ -1633,7 +1672,7 @@ export function ChatbotPage() {
                 </div>
               )}
               <div
-                className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-line ${
+                className={`max-w-[85%] sm:max-w-[80%] break-words [overflow-wrap:anywhere] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-line ${
                   msg.role === 'user'
                     ? 'bg-gradient-to-r from-brand-600 to-brand-500 text-white shadow-glow'
                     : 'bg-white/80 text-slate-700 shadow-card ring-1 ring-slate-200/40 backdrop-blur-sm'
@@ -1653,7 +1692,7 @@ export function ChatbotPage() {
             <motion.div
               initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              className="ml-11 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-200/60 bg-brand-50/50 px-3.5 py-2.5 text-xs text-slate-600 backdrop-blur-sm"
+              className="ml-0 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-200/60 bg-brand-50/50 px-3.5 py-2.5 text-xs text-slate-600 backdrop-blur-sm sm:ml-11"
             >
               <span className="flex items-center gap-2">
                 <UserCircle className="h-4 w-4 shrink-0 text-brand-600" />
@@ -1663,7 +1702,7 @@ export function ChatbotPage() {
               </span>
               <Link
                 to="/profile/children"
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-brand-200 bg-white px-2.5 py-1 text-xs font-medium text-brand-700 shadow-sm transition hover:border-brand-300 hover:bg-brand-50"
+                className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-xl border border-brand-200 bg-white px-3 py-2 text-xs font-medium text-brand-700 shadow-sm transition hover:border-brand-300 hover:bg-brand-50"
               >
                 Go to Children
                 <ArrowRight className="h-3.5 w-3.5" />
@@ -1686,13 +1725,13 @@ export function ChatbotPage() {
                   <button
                     key={child.id}
                     onClick={() => handleSelectChild(child)}
-                    className="flex w-full items-center gap-3 rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-brand-400 hover:shadow-sm"
+                    className="flex min-h-[44px] w-full items-center gap-3 rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-brand-400 hover:shadow-sm"
                   >
-                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-brand-100">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-100">
                       <UserCircle className="h-5 w-5 text-brand-600" />
                     </div>
-                    <div>
-                      <p className="text-sm font-medium text-slate-900">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-slate-900">
                         {child.name}
                       </p>
                       <p className="text-xs text-slate-500">
@@ -1703,7 +1742,7 @@ export function ChatbotPage() {
                 ))}
                 <button
                   onClick={handleNewChildInstead}
-                  className="w-full rounded-xl border border-dashed border-slate-300 p-3 text-center text-sm text-slate-500 transition hover:border-brand-400 hover:bg-brand-50 hover:text-brand-700"
+                  className="min-h-[44px] w-full rounded-xl border border-dashed border-slate-300 p-3 text-center text-sm text-slate-500 transition hover:border-brand-400 hover:bg-brand-50 hover:text-brand-700"
                 >
                   <Plus className="mr-1 inline-block h-4 w-4" />
                   Add a new child instead
@@ -1744,14 +1783,14 @@ export function ChatbotPage() {
                   const rejectedNote = rejectedCorrections[key];
                   return (
                     <div key={key} className="px-3 py-2 text-xs">
-                      <div className="flex items-center justify-between gap-3">
+                      <div className="flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-3">
                         <span className="text-slate-500">
                           {FIELD_LABELS[key] || key.replace(/_/g, ' ')}
                           {isOptional && (
                             <span className="ml-1 text-slate-400">(Optional)</span>
                           )}
                         </span>
-                        <span className={`font-medium ${isMuted ? 'text-slate-400' : 'text-slate-900'}`}>
+                        <span className={`break-words font-medium sm:text-right ${isMuted ? 'text-slate-400' : 'text-slate-900'}`}>
                           {displayValue}
                         </span>
                       </div>
@@ -1765,7 +1804,7 @@ export function ChatbotPage() {
                 })}
               </div>
 
-              <div className="flex gap-3">
+              <div className="flex flex-wrap gap-3">
                 <Button size="sm" onClick={handleContinueToSchools} className="shadow-glow">
                   <SchoolIcon className="h-3.5 w-3.5" />
                   Select Schools
@@ -1803,7 +1842,7 @@ export function ChatbotPage() {
               {/* Filters */}
               <div className="mb-4 grid gap-2 sm:grid-cols-3">
                 <div className="relative">
-                  <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Search by name..."
@@ -1825,26 +1864,25 @@ export function ChatbotPage() {
                         );
                       }
                     }}
-                    className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-8 pr-3 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-base shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 sm:text-sm"
                   />
                 </div>
-                <select
+                <Dropdown
+                  size="sm"
+                  ariaLabel="Filter by board"
                   value={schoolFilterBoard}
-                  onChange={(e) => {
-                    const nextBoard = e.target.value;
+                  onChange={(nextBoard) => {
                     setSchoolFilterBoard(nextBoard);
                     scheduleManualSchoolSearch(
                       { board: nextBoard, city: schoolFilterCity, name: schoolSearch },
                       true,
                     );
                   }}
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
-                >
-                  <option value="">All boards</option>
-                  {SCHOOL_BOARDS.map((b) => (
-                    <option key={b} value={b}>{b}</option>
-                  ))}
-                </select>
+                  options={[
+                    { value: '', label: 'All boards' },
+                    ...SCHOOL_BOARDS.map((b) => ({ value: b, label: b })),
+                  ]}
+                />
                 <input
                   type="text"
                   placeholder="Filter by city..."
@@ -1866,7 +1904,7 @@ export function ChatbotPage() {
                       );
                     }
                   }}
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-base shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 sm:text-sm"
                 />
               </div>
 
@@ -1877,7 +1915,7 @@ export function ChatbotPage() {
               ) : filteredSchools.length === 0 ? (
                 <p className="py-4 text-center text-xs text-slate-500">No schools match your filters.</p>
               ) : (
-                <div className="max-h-72 space-y-2 overflow-y-auto">
+                <div className="max-h-72 space-y-2 overflow-y-auto overscroll-contain">
                   {filteredSchools.map((school) => {
                     const isActive = school.status === 'active';
                     const isAlreadySubmitted = alreadySubmittedSchoolIds.has(school.id);
@@ -1886,7 +1924,7 @@ export function ChatbotPage() {
                     return (
                       <label
                         key={school.id}
-                        className={`flex items-center gap-3 rounded-lg border p-3 transition ${
+                        className={`flex min-h-[44px] flex-wrap items-center gap-3 rounded-xl border p-3 transition sm:flex-nowrap ${
                           isDisabled
                             ? 'cursor-not-allowed border-slate-200 bg-slate-50 opacity-60'
                             : isSelected
@@ -1899,15 +1937,15 @@ export function ChatbotPage() {
                           checked={isSelected}
                           disabled={isDisabled}
                           onChange={() => toggleSchool(school.id)}
-                          className="h-4 w-4 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
+                          className="h-5 w-5 shrink-0 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
                         />
-                        <div className="flex-1">
-                          <p className="text-xs font-medium text-slate-900">{school.name}</p>
-                          <p className="text-[10px] text-slate-500">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words text-xs font-medium text-slate-900">{school.name}</p>
+                          <p className="text-[11px] text-slate-500">
                             {school.board} · {school.area}, {school.city}
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex shrink-0 items-center gap-2">
                           {isAlreadySubmitted ? (
                             <span className="rounded-full bg-purple-100 px-2 py-0.5 text-[10px] font-medium text-purple-700">
                               Already applied
@@ -1921,7 +1959,7 @@ export function ChatbotPage() {
                               <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600">
                                 Inactive
                               </span>
-                              <p className="mt-0.5 text-[8px] text-slate-400">
+                              <p className="mt-0.5 text-[10px] text-slate-400">
                                 Not accepting applications
                               </p>
                             </div>
@@ -1942,15 +1980,15 @@ export function ChatbotPage() {
                 </p>
               )}
 
-              <div className="mt-4 flex gap-3">
+              <div className="mt-4 flex flex-wrap gap-3">
                 <Button
                   size="sm"
                   onClick={handleConfirmSchools}
                   disabled={activeSelected.length === 0 || isSending}
                   loading={isSending}
-                  className="shadow-glow"
+                  className="w-full whitespace-normal text-center shadow-glow sm:w-auto"
                 >
-                  <Upload className="h-3.5 w-3.5" />
+                  <Upload className="h-4 w-4 shrink-0" />
                   Confirm Schools & Upload Documents
                 </Button>
               </div>
@@ -2113,8 +2151,9 @@ export function ChatbotPage() {
       {!hideTextInput && (
         <div
           data-nature-quiet="true"
-          className="border-t border-slate-200/60 bg-white/80 px-4 py-3 backdrop-blur-lg"
+          className="shrink-0 border-t border-slate-200/60 bg-white/85 px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-lg sm:px-4 sm:py-3"
         >
+          <div className="max-h-[48dvh] overflow-y-auto overscroll-contain">
           {!isChildSelectionPending && activePicker === 'phone' && (
             <PhoneInputBar
               countryIso={phoneCountryIso}
@@ -2229,6 +2268,7 @@ export function ChatbotPage() {
               disabled={isSending || !sessionId}
             />
           )}
+          </div>
           <form
             onSubmit={sendMessage}
             className="mx-auto flex max-w-3xl items-center gap-2"
@@ -2260,20 +2300,21 @@ export function ChatbotPage() {
                           : 'Type your message...'
               }
               disabled={isSending || !sessionId || pickerLocksTextInput}
-              className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-2.5 text-sm shadow-sm backdrop-blur-sm transition-all focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 focus:shadow-glow disabled:opacity-50"
+              className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-2.5 text-base shadow-sm backdrop-blur-sm transition-all focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 focus:shadow-glow disabled:opacity-50"
               autoFocus
             />
             <button
               type="submit"
+              aria-label="Send message"
               disabled={!input.trim() || isSending || !sessionId || pickerLocksTextInput}
-              className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-r from-brand-600 to-brand-500 text-white shadow-glow transition-all hover:from-brand-700 hover:to-brand-600 active:scale-95 disabled:opacity-40 disabled:shadow-none"
+              className="flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl bg-gradient-to-r from-brand-600 to-brand-500 text-white shadow-glow transition-all hover:from-brand-700 hover:to-brand-600 active:scale-95 disabled:opacity-40 disabled:shadow-none"
             >
               <SendHorizontal className="h-4 w-4" />
             </button>
           </form>
           {activePicker !== null &&
             !(activePicker === 'gender' && isGenderManualMode) && (
-            <div className="mx-auto mt-1.5 flex max-w-3xl justify-end">
+            <div className="mx-auto mt-1 flex max-w-3xl justify-end">
               <button
                 type="button"
                 onClick={() => {
@@ -2285,7 +2326,7 @@ export function ChatbotPage() {
                   }, 0);
                 }}
                 disabled={isSending || !sessionId}
-                className="text-[11px] font-medium text-slate-500 underline-offset-2 transition hover:text-brand-600 hover:underline disabled:opacity-50"
+                className="inline-flex min-h-[44px] items-center px-2 text-xs font-medium text-slate-500 underline-offset-2 transition hover:text-brand-600 hover:underline disabled:opacity-50"
               >
                 {useManualTextFallback
                   ? activePicker === 'phone'

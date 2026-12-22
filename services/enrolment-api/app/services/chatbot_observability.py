@@ -13,7 +13,7 @@ import os
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Awaitable, Callable
@@ -26,6 +26,9 @@ _CURRENT_REQUEST_EXECUTION: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 _ROOT_USAGE_CB_VAR: ContextVar[Any | None] = ContextVar(
     "parent_chatbot_usage_cb", default=None,
+)
+_EVAL_TRACING_ACTIVE: ContextVar[bool] = ContextVar(
+    "parent_chatbot_eval_tracing", default=False,
 )
 try:
     from langchain_core.callbacks import BaseCallbackHandler as _BaseCallbackHandler
@@ -98,6 +101,12 @@ _SAFE_CODES = frozenset({
     "possible_existing_child",
     "confirm_child_vs_parent_name",
     "ambiguous_child_selection",
+    "invalid_name",
+    "invalid_board",
+    "invalid_marks",
+    "missing_decline_evidence",
+    "not_in_search_results",
+    "no_prior_school_search",
 })
 _SAFE_OPERATIONS = frozenset({
     "chatbot_session_flush", "chatbot_session_commit", "db_commit",
@@ -392,6 +401,8 @@ def _sanitize_llm_output(value: Any) -> Any:
 
 def _redact_mapping(payload: Any, *, has_error: bool = False) -> Any:
     """LangSmith anonymizer; unknown structures are redacted by default."""
+    if not should_redact_traces():
+        return payload
     if not isinstance(payload, dict):
         return "[REDACTED]"
     safe = {}
@@ -451,6 +462,8 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
     input/output anonymizer does not cover (serialized model reprs, token
     events, invocation parameters, and attachments).
     """
+    if not should_redact_traces():
+        return [dict(run) for run in runs]
     project_name = langsmith_project_name()
     filtered = []
     for run in runs:
@@ -509,7 +522,7 @@ def _privacy_filter_run_operations(runs: list[dict]) -> list[dict]:
     return filtered
 
 
-_CLIENT_CACHE: tuple[tuple[bool, str, str | None], Any] | None = None
+_CLIENT_CACHE: tuple[tuple[bool, str, str | None, bool], Any] | None = None
 
 
 def _is_truthy(val: str | bool | None) -> bool:
@@ -518,6 +531,54 @@ def _is_truthy(val: str | bool | None) -> bool:
     if isinstance(val, str):
         return val.strip().lower() in {"1", "true", "yes", "on"}
     return False
+
+
+def _is_falsy(val: str | bool | None) -> bool:
+    if isinstance(val, bool):
+        return not val
+    if isinstance(val, str):
+        return val.strip().lower() in {"0", "false", "no", "off"}
+    return False
+
+
+_PROD_ENVS = frozenset({"prod", "production"})
+
+
+def should_redact_traces() -> bool:
+    """Return True unless LANGSMITH_REDACT_TRACES is explicitly set to a falsy value.
+
+    In prod/production environments, trace redaction is always forced ON.
+    """
+    if current_env() in _PROD_ENVS:
+        return True
+    settings = get_settings()
+    use_env = isinstance(settings, Settings)
+    if use_env and "LANGSMITH_REDACT_TRACES" in os.environ:
+        raw = os.environ["LANGSMITH_REDACT_TRACES"]
+    else:
+        raw = getattr(settings, "LANGSMITH_REDACT_TRACES", True)
+    return not _is_falsy(raw)
+
+
+@contextmanager
+def eval_tracing_passthrough(enabled: bool = True):
+    """Allow active langsmith.evaluate() spans to flow through without runtime client override."""
+    token = _EVAL_TRACING_ACTIVE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _EVAL_TRACING_ACTIVE.reset(token)
+
+
+def _has_active_eval_tracing() -> bool:
+    if not _EVAL_TRACING_ACTIVE.get():
+        return False
+    try:
+        from langsmith.run_helpers import get_current_run_tree, get_tracing_context
+
+        return get_current_run_tree() is not None or get_tracing_context().get("enabled") is True
+    except Exception:
+        return False
 
 
 def current_env() -> str:
@@ -698,26 +759,35 @@ def _langsmith_client():
     enabled, api_key, project_name, endpoint = _langsmith_env_config()
     if not enabled or not api_key:
         return None
-    cache_key = (enabled, api_key, endpoint)
+    redact = should_redact_traces()
+    cache_key = (enabled, api_key, endpoint, redact)
     if _CLIENT_CACHE is not None and _CLIENT_CACHE[0] == cache_key:
         return _CLIENT_CACHE[1]
     try:
         from langsmith import Client
 
-        kwargs: dict[str, Any] = {
-            "api_key": api_key,
-            "anonymizer": _redact_mapping,
-            "hide_inputs": _redact_mapping,
-            "hide_outputs": _redact_mapping,
-            "hide_metadata": _redact_mapping,
-            "process_buffered_run_ops": _privacy_filter_run_operations,
-            "run_ops_buffer_size": 1,
-        }
+        if redact:
+            kwargs: dict[str, Any] = {
+                "api_key": api_key,
+                "anonymizer": _redact_mapping,
+                "hide_inputs": _redact_mapping,
+                "hide_outputs": _redact_mapping,
+                "hide_metadata": _redact_mapping,
+                "process_buffered_run_ops": _privacy_filter_run_operations,
+                "run_ops_buffer_size": 1,
+            }
+        else:
+            kwargs = {
+                "api_key": api_key,
+            }
         if endpoint:
             kwargs["api_url"] = endpoint
         client = Client(**kwargs)
         _CLIENT_CACHE = (cache_key, client)
-        logger.info("LangSmith tracing enabled, project=%s", project_name)
+        if redact:
+            logger.info("LangSmith tracing enabled, project=%s", project_name)
+        else:
+            logger.info("LangSmith tracing enabled (redaction=OFF), project=%s", project_name)
         return client
     except Exception:
         logger.warning("LangSmith tracing initialization failed; chatbot processing continues")
@@ -732,6 +802,9 @@ def tracing_available() -> bool:
 @contextmanager
 def _safe_tracing_context():
     """Ensure every custom/automatic child run uses the privacy-filtered client."""
+    if _has_active_eval_tracing():
+        yield True
+        return
     enabled, api_key, project_name, _endpoint = _langsmith_env_config()
     client = _langsmith_client()
     if not enabled or not api_key or client is None:
@@ -766,6 +839,9 @@ def agent_tracing_context(
     model: Any = None,
 ):
     """Attach privacy-filtered LangSmith tracing context around native LangGraph agent runs."""
+    if _has_active_eval_tracing():
+        yield True
+        return
     enabled, api_key, project_name, _endpoint = _langsmith_env_config()
     client = _langsmith_client()
     if not enabled or not api_key or client is None:
@@ -825,13 +901,19 @@ async def trace_parent_chatbot_operation(
     session_id: Any = None,
     agent_mode: str | None = None,
     model: Any = None,
+    debug_inputs: dict[str, Any] | None = None,
 ) -> Any:
     """Trace one parent chatbot endpoint operation; never let trace failures block it."""
-    enabled, api_key, project_name, _endpoint = _langsmith_env_config()
-    client = _langsmith_client()
-    if not enabled or not api_key or client is None:
-        with _tracing_disabled_context():
-            return await operation()
+    active_eval = _has_active_eval_tracing()
+    if not active_eval:
+        enabled, api_key, project_name, _endpoint = _langsmith_env_config()
+        client = _langsmith_client()
+        if not enabled or not api_key or client is None:
+            with _tracing_disabled_context():
+                return await operation()
+    else:
+        project_name = None
+        client = None
     try:
         from langsmith import traceable
         from langsmith.run_helpers import get_current_run_tree, tracing_context
@@ -848,15 +930,21 @@ async def trace_parent_chatbot_operation(
         )
         usage_cb = _RootUsageCallbackHandler()
 
+        def _process_inputs(_inputs: Any) -> dict[str, Any]:
+            base = {
+                "component": "parent_chatbot_request",
+                "entrypoint": entrypoint,
+            }
+            if not should_redact_traces() and isinstance(debug_inputs, dict):
+                base.update(debug_inputs)
+            return base
+
         @traceable(
             name="parent_chatbot_request",
             run_type="chain",
             tags=tags,
             metadata=metadata,
-            process_inputs=lambda _inputs: {
-                "component": "parent_chatbot_request",
-                "entrypoint": entrypoint,
-            },
+            process_inputs=_process_inputs,
             process_outputs=lambda output: _parent_request_trace_output(output, execution_state),
         )
         async def traced_request() -> Any:
@@ -902,13 +990,16 @@ async def trace_parent_chatbot_operation(
             state["result"] = result
             return result
 
-        context = tracing_context(
-            enabled=True,
-            project_name=project_name,
-            client=client,
-            tags=tags,
-            metadata=metadata,
-        )
+        if active_eval:
+            context = nullcontext()
+        else:
+            context = tracing_context(
+                enabled=True,
+                project_name=project_name,
+                client=client,
+                tags=tags,
+                metadata=metadata,
+            )
         state: dict[str, Any] = {}
         context.__enter__()
     except Exception:
@@ -946,6 +1037,7 @@ async def run_parent_chatbot_request(
         "chatbot.respond",
         lambda: service._process_response(session_id, parent_id, message),
         session_id=session_id,
+        debug_inputs={"message": message},
     )
 
 
@@ -1088,6 +1180,8 @@ def _parent_request_trace_output(output: Any, execution_state: dict[str, Any]) -
     }
     if execution_state.get("latency_ms") is not None:
         trace_out["latency_ms"] = execution_state["latency_ms"]
+    if not should_redact_traces() and isinstance(output, (dict, list)):
+        trace_out["raw_output"] = output
     return trace_out
 
 
@@ -1132,6 +1226,11 @@ def _resolve_answered_model(final_provider: Any, last_model: str | None = None) 
 
 def _model_output_summary(result: Any) -> dict[str, Any]:
     text = result.get("message") if isinstance(result, dict) else None
+    if not should_redact_traces():
+        return {
+            "text": text if isinstance(text, str) else "",
+            "character_count": len(text) if isinstance(text, str) else 0,
+        }
     return {
         "text": "[REDACTED]" if isinstance(text, str) and text else "",
         "character_count": len(text) if isinstance(text, str) else 0,
@@ -1153,19 +1252,21 @@ async def trace_rule_based_fallback(
 
         state: dict[str, Any] = {}
 
-        @traceable(
-            name="rule_based_fallback",
-            run_type="chain",
-            metadata={"component": "rule_based_fallback"},
-            process_inputs=lambda _inputs: {
+        def _fallback_inputs(_inputs: Any) -> dict[str, Any]:
+            base: dict[str, Any] = {
                 "provider": "fallback",
                 "model": "rule-based",
                 "fallback_reason": reason,
                 "failure_category": failure_category,
                 "failed_provider": failed_provider,
                 "failed_model": failed_model,
-            },
-            process_outputs=lambda result: {
+            }
+            if not should_redact_traces():
+                base["messages"] = messages
+            return base
+
+        def _fallback_outputs(result: Any) -> dict[str, Any]:
+            base: dict[str, Any] = {
                 "provider": "fallback",
                 "model": "rule-based",
                 "generation_success": bool(
@@ -1178,7 +1279,17 @@ async def trace_rule_based_fallback(
                 "candidate_fields": list((result.get("extracted_fields") or {}).keys()) if isinstance(result, dict) else [],
                 "candidate_count": len((result.get("extracted_fields") or {})) if isinstance(result, dict) else 0,
                 "sanitized_model_output": _model_output_summary(result),
-            },
+            }
+            if not should_redact_traces() and isinstance(result, dict):
+                base["extracted_fields"] = dict(result.get("extracted_fields") or {})
+            return base
+
+        @traceable(
+            name="rule_based_fallback",
+            run_type="chain",
+            metadata={"component": "rule_based_fallback"},
+            process_inputs=_fallback_inputs,
+            process_outputs=_fallback_outputs,
         )
         def traced_fallback() -> dict:
             try:
@@ -1209,12 +1320,15 @@ def trace_validated_merge(merge: Callable[..., Any], current: dict, candidates: 
         from langsmith import traceable
 
         state: dict[str, Any] = {}
-        @traceable(
-            name="contextual_semantic_validation_and_merge",
-            run_type="tool",
-            metadata={"component": "deterministic_validation"},
-            process_inputs=lambda _inputs: {"component": "contextual_semantic_validation"},
-            process_outputs=lambda result: {
+        def _merge_inputs(_inputs: Any) -> dict[str, Any]:
+            base: dict[str, Any] = {"component": "contextual_semantic_validation"}
+            if not should_redact_traces():
+                base["current_fields"] = current
+                base["candidate_fields"] = candidates
+            return base
+
+        def _merge_outputs(result: Any) -> dict[str, Any]:
+            base: dict[str, Any] = {
                 "component": "validated_application_data_merge",
                 "field_names": list(result[0].keys()) if isinstance(result, tuple) and result else [],
                 "rejected_fields": list(result[1].keys()) if isinstance(result, tuple) and len(result) > 1 else [],
@@ -1222,7 +1336,22 @@ def trace_validated_merge(merge: Callable[..., Any], current: dict, candidates: 
                     field: reason for field, (_value, reason) in result[1].items()
                 } if isinstance(result, tuple) and len(result) > 1 else {},
                 "validation_status": "rejected" if isinstance(result, tuple) and len(result) > 1 and result[1] else "accepted",
-            },
+            }
+            if not should_redact_traces() and isinstance(result, tuple) and result:
+                base["merged_fields"] = result[0]
+                if len(result) > 1:
+                    base["rejected_values"] = {
+                        field: {"value": val, "reason": reason}
+                        for field, (val, reason) in result[1].items()
+                    }
+            return base
+
+        @traceable(
+            name="contextual_semantic_validation_and_merge",
+            run_type="tool",
+            metadata={"component": "deterministic_validation"},
+            process_inputs=_merge_inputs,
+            process_outputs=_merge_outputs,
         )
         def traced_call():
             try:
@@ -1257,11 +1386,17 @@ def trace_required_fields(required_complete: Callable[..., bool], application_da
         )
 
         state: dict[str, Any] = {}
+        def _req_inputs(_inputs: Any) -> dict[str, Any]:
+            base: dict[str, Any] = {"component": "missing_required_field_detection"}
+            if not should_redact_traces():
+                base["application_data"] = application_data
+            return base
+
         @traceable(
             name="missing_required_field_detection",
             run_type="tool",
             metadata={"component": "required_field_check"},
-            process_inputs=lambda _inputs: {"component": "missing_required_field_detection"},
+            process_inputs=_req_inputs,
             process_outputs=lambda complete: {
                 "component": "missing_required_field_detection",
                 "required_fields": sorted(required),

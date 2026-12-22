@@ -24,10 +24,14 @@ export function LanguageSelector() {
       <button
         type="button"
         onClick={() => setOpen(!open)}
-        className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+        aria-expanded={open}
+        aria-label="Select language"
+        className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
       >
-        <Globe className="h-3.5 w-3.5" />
-        <span>{current.nativeLabel}</span>
+        <span className="flex items-center gap-2">
+          <Globe className="h-4 w-4 shrink-0" />
+          <span>{current.nativeLabel}</span>
+        </span>
       </button>
       <AnimatePresence>
         {open && (
@@ -36,7 +40,7 @@ export function LanguageSelector() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.15 }}
-            className="absolute bottom-full left-0 mb-1 w-40 rounded-xl border border-slate-200/60 bg-white py-1 shadow-lg"
+            className="absolute bottom-full left-0 z-30 mb-1 w-48 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200/60 bg-white py-1 shadow-lg"
           >
             {LANGUAGES.map((lang) => (
               <button
@@ -46,7 +50,7 @@ export function LanguageSelector() {
                   i18n.changeLanguage(lang.code);
                   setOpen(false);
                 }}
-                className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition hover:bg-slate-50 ${
+                className={`flex min-h-[44px] w-full items-center gap-2 px-3 py-2.5 text-left text-sm transition hover:bg-slate-50 ${
                   lang.code === i18n.language
                     ? 'font-semibold text-brand-600'
                     : 'text-slate-600'

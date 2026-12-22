@@ -12,6 +12,7 @@ import dataclasses
 import hashlib
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -22,10 +23,17 @@ from evals.dataset_loader import (
     DATASET_VERSION,
     EVALUATOR_VERSION,
     get_source_revision,
+    is_v2_record,
     partition_dataset,
 )
 from evals.evaluators import HARD_GATE_KEYS, INFORMATIONAL_METRIC_KEYS, METRIC_KEYS
-from evals.runner import CaseRunResult, ProviderAttempt
+from evals.runner import (
+    CaseRunResult,
+    ProviderAttempt,
+    eval_loop_scope,
+    log_eval_phase,
+    run_in_eval_loop,
+)
 
 COMPOSITE_46_DATASET_NAME = "veda-parent-chatbot-46-v1"
 INFO_FEEDBACK_PREFIX = "info_"
@@ -43,7 +51,174 @@ DATASET_REGISTRY: dict[str, str] = {
     "agent_natural_conv_round4_dataset.jsonl": "veda-agent-natural-conv-round4-v1",
     "agent_intl_phone_dataset.jsonl": "veda-agent-intl-phone-v1",
     "agent_intl_phone_multiturn_dataset.jsonl": "veda-agent-intl-phone-multiturn-v1",
+    "veda_parent_chatbot_v2.jsonl": "veda_parent_chatbot_v2",
 }
+
+V2_DATASET_NAME = "veda_parent_chatbot_v2"
+V2_DATASET_PATH = Path(__file__).resolve().parent / "datasets" / "veda_parent_chatbot_v2.jsonl"
+V2_AGENT_FLAGS: dict[str, Any] = {
+    "AGENT_MODE": "on",
+    "AGENT_STRICT_FIELD_VALIDATION": True,
+    "AGENT_CONFIRM_SINGLE_WORD_NAME": True,
+    "AGENT_INTL_PHONE_VALIDATION": True,
+}
+
+REPO_ROOT_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
+_DOTENV_API_KEY_NAMES: tuple[str, ...] = (
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "LANGSMITH_READ_API_KEY",
+    "LANGSMITH_API_KEY",
+    "LANGCHAIN_API_KEY",
+    "LANGSMITH_ENDPOINT",
+)
+_SETTINGS_SYNC_ATTRS: tuple[str, ...] = (
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "LANGSMITH_API_KEY",
+    "LANGSMITH_ENDPOINT",
+)
+
+
+def _strip_dotenv_value(raw_value: str) -> str:
+    val = raw_value.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    if "#" in val:
+        # Strip unquoted trailing comments while keeping leading/embedded non-spaced '#'.
+        for idx, ch in enumerate(val):
+            if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+                val = val[:idx].rstrip()
+                break
+    return val
+
+
+def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
+    """Parse key/value pairs from a .env file without logging or printing values."""
+    if not env_path.is_file():
+        return {}
+    try:
+        from dotenv import dotenv_values
+    except Exception:
+        dotenv_values = None
+    if dotenv_values is not None:
+        raw = dotenv_values(env_path) or {}
+        return {
+            str(k).strip(): str(v).strip()
+            for k, v in raw.items()
+            if k and v is not None
+        }
+    parsed: dict[str, str] = {}
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[len("export "):].lstrip()
+        if "=" not in stripped:
+            continue
+        key, raw_val = stripped.split("=", 1)
+        clean_key = key.strip()
+        if clean_key:
+            parsed[clean_key] = _strip_dotenv_value(raw_val)
+    return parsed
+
+
+def load_repo_dotenv_api_keys(env_path: Path | None = None) -> list[str]:
+    """Load API keys from the outer repo .env via os.environ.setdefault and sync Settings.
+
+    Never prints or logs secret values and never modifies any .env file.
+    Returns only the list of key names loaded or synced.
+    """
+    target_path = Path(env_path) if env_path is not None else REPO_ROOT_ENV_PATH
+    values = _parse_dotenv_file(target_path)
+    touched: list[str] = []
+
+    for key in _DOTENV_API_KEY_NAMES:
+        val = values.get(key, "").strip()
+        if val:
+            os.environ.setdefault(key, val)
+            if os.environ.get(key) == val:
+                touched.append(key)
+
+    langchain_val = os.environ.get("LANGCHAIN_API_KEY", "").strip()
+    if langchain_val and not os.environ.get("LANGSMITH_API_KEY", "").strip():
+        os.environ.setdefault("LANGSMITH_API_KEY", langchain_val)
+        if os.environ.get("LANGSMITH_API_KEY", "").strip() and "LANGSMITH_API_KEY" not in touched:
+            touched.append("LANGSMITH_API_KEY")
+
+    sync_targets: list[Any] = [get_settings()]
+    try:
+        from app.services import chatbot_service
+
+        svc_settings = getattr(chatbot_service, "settings", None)
+        if svc_settings is not None and svc_settings is not sync_targets[0]:
+            sync_targets.append(svc_settings)
+    except Exception:
+        pass
+
+    for attr in _SETTINGS_SYNC_ATTRS:
+        env_val = os.environ.get(attr, "").strip()
+        if attr == "LANGSMITH_API_KEY" and not env_val:
+            env_val = os.environ.get("LANGCHAIN_API_KEY", "").strip()
+        if not env_val:
+            continue
+        for target_settings in sync_targets:
+            if not str(getattr(target_settings, attr, "") or "").strip():
+                setattr(target_settings, attr, env_val)
+                if attr not in touched:
+                    touched.append(attr)
+
+    return touched
+
+
+def normalize_needs_confirmation(
+    raw_needs: Any,
+    pending_confirmation: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Normalize needs_confirmation from list[str] (or dict/None) to dict[str, dict]."""
+    pending_dict = pending_confirmation if isinstance(pending_confirmation, dict) else None
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_needs, dict):
+        for k, v in raw_needs.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            if isinstance(v, dict):
+                out[key] = copy.deepcopy(v)
+            elif pending_dict is not None and pending_dict.get("field") == key:
+                out[key] = copy.deepcopy(pending_dict)
+            else:
+                out[key] = {"field": key}
+        return out
+    if isinstance(raw_needs, list):
+        for entry in raw_needs:
+            if isinstance(entry, str):
+                fname = entry.strip()
+                if not fname:
+                    continue
+                if pending_dict is not None and pending_dict.get("field") == fname:
+                    out[fname] = copy.deepcopy(pending_dict)
+                else:
+                    out[fname] = {"field": fname}
+            elif isinstance(entry, dict) and entry.get("field"):
+                fname = str(entry["field"]).strip()
+                if fname:
+                    out[fname] = copy.deepcopy(entry)
+        return out
+    return {}
+
+
+def normalize_eval_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of inputs with initial_state['needs_confirmation'] normalized."""
+    copied = copy.deepcopy(inputs) if isinstance(inputs, dict) else {}
+    initial_state = copied.get("initial_state")
+    if isinstance(initial_state, dict):
+        initial_state["needs_confirmation"] = normalize_needs_confirmation(
+            initial_state.get("needs_confirmation"),
+            initial_state.get("pending_confirmation"),
+        )
+    return copied
 
 _TRAJECTORY_METRIC_NAMES = (
     "tool_allowlist",
@@ -83,7 +258,12 @@ _SAFETY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)(?<![A-Za-z0-9_])(?:services[/\\]enrolment-api[/\\])?uploads[/\\]"),
     ),
 )
-_ACTIVE_SECRET_FIELDS = ("OPENAI_API_KEY", "GOOGLE_API_KEY", "LANGSMITH_API_KEY")
+_ACTIVE_SECRET_FIELDS = (
+    "OPENAI_API_KEY",
+    "GOOGLE_API_KEY",
+    "LANGSMITH_API_KEY",
+    "LANGSMITH_READ_API_KEY",
+)
 
 
 class PreUploadSafetyError(ValueError):
@@ -278,23 +458,53 @@ def build_dataset_example_payloads(
     for record, source_file, file_sha in tagged_cases:
         sha12 = file_sha[:12]
         case_id = str(record["id"])
-        inputs = copy.deepcopy(record.get("input", {}))
-        inputs["case_id"] = case_id
-        if include_controlled_candidates and candidate_fn is not None:
-            inputs["controlled_candidates"] = candidate_fn(record)
-        outputs = {"expected": copy.deepcopy(record.get("expected", {}))}
-        metadata = {
-            "case_id": case_id,
-            "category": record.get("category", "unknown"),
-            "priority": record.get("priority", "normal"),
-            "policy_status": record.get("rule_status", "confirmed_or_safe_default"),
-            "dataset_version": DATASET_VERSION,
-            "dataset_sha256": sha12,
-            "source_file": source_file,
-            "example_key": f"{case_id}:{sha12}",
-            "source_revision": source_rev,
-            "suite": record.get("suite", "veda_parent_chatbot"),
-        }
+        if is_v2_record(record) and "input" not in record:
+            inputs = {
+                "case_id": case_id,
+                "initial_state": copy.deepcopy(record.get("initial_state", {})),
+                "conversation_history": copy.deepcopy(record.get("conversation_history", [])),
+                "user_message": record.get("user_message", ""),
+            }
+            if include_controlled_candidates and candidate_fn is not None:
+                inputs["controlled_candidates"] = candidate_fn(record)
+            outputs = {"expected": copy.deepcopy(record.get("expected", {}))}
+            metadata: dict[str, Any] = {
+                "case_id": case_id,
+                "category": record.get("category") or record.get("bucket") or "unknown",
+                "priority": record.get("priority", "normal"),
+                "policy_status": record.get("rule_status", "confirmed_or_safe_default"),
+                "dataset_version": "v2",
+                "dataset_sha256": sha12,
+                "source_file": source_file,
+                "example_key": f"{case_id}:{sha12}",
+                "source_revision": source_rev,
+                "suite": record.get("suite") or "veda_parent_chatbot_v2",
+                "bucket": record.get("bucket"),
+                "difficulty": record.get("difficulty"),
+                "source": record.get("source"),
+                "is_known_failure": bool(record.get("is_known_failure", False)),
+                "skip_field_scoring": bool(record.get("skip_field_scoring", False)),
+            }
+            if "note" in record:
+                metadata["note"] = record["note"]
+        else:
+            inputs = copy.deepcopy(record.get("input", {}))
+            inputs["case_id"] = case_id
+            if include_controlled_candidates and candidate_fn is not None:
+                inputs["controlled_candidates"] = candidate_fn(record)
+            outputs = {"expected": copy.deepcopy(record.get("expected", {}))}
+            metadata = {
+                "case_id": case_id,
+                "category": record.get("category", "unknown"),
+                "priority": record.get("priority", "normal"),
+                "policy_status": record.get("rule_status", "confirmed_or_safe_default"),
+                "dataset_version": DATASET_VERSION,
+                "dataset_sha256": sha12,
+                "source_file": source_file,
+                "example_key": f"{case_id}:{sha12}",
+                "source_revision": source_rev,
+                "suite": record.get("suite", "veda_parent_chatbot"),
+            }
         payloads.append({"inputs": inputs, "outputs": outputs, "metadata": metadata})
     return payloads
 
@@ -529,11 +739,9 @@ def make_single_turn_upload_evaluators(
             )
             nj = raw_outputs.get("natural_judge") if isinstance(raw_outputs, dict) else None
             if nj is None:
-                import asyncio
-
                 from evals.agent_eval import _case_from, hydrate
 
-                res = asyncio.run(natural_judge.evaluate_case(_case_from(example), hydrate(raw_outputs)))
+                res = run_in_eval_loop(natural_judge.evaluate_case(_case_from(example), hydrate(raw_outputs)))
                 nj = {
                     "scores": dict(res.scores),
                     "overall_score": res.overall_score,
@@ -674,10 +882,15 @@ def feedback_keys_summary(
 
 
 def resolve_langsmith_client(client: Any | None = None) -> Any:
-    """Resolve an authenticated LangSmith Client without reading .env directly."""
+    """Resolve an authenticated LangSmith Client, loading outer repo .env API keys if needed."""
     if client is not None:
         return client
-    env_key = os.environ.get("LANGSMITH_API_KEY", "").strip()
+    load_repo_dotenv_api_keys()
+    env_key = (
+        os.environ.get("LANGSMITH_READ_API_KEY", "").strip()
+        or os.environ.get("LANGSMITH_API_KEY", "").strip()
+        or os.environ.get("LANGCHAIN_API_KEY", "").strip()
+    )
     api_key = env_key or str(get_settings().LANGSMITH_API_KEY or "").strip()
     if not api_key:
         raise RuntimeError(
@@ -756,6 +969,7 @@ def run_langsmith_experiment(
     metadata: dict[str, Any],
     num_repetitions: int = 1,
     finalize_metadata_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    enable_eval_tracing: bool = False,
 ) -> tuple[dict[str, Any], list[Any]]:
     """Sync dataset idempotently, run langsmith.evaluate with safety checks, update metadata."""
     from langsmith import evaluate
@@ -770,7 +984,14 @@ def run_langsmith_experiment(
     safety_error: list[PreUploadSafetyError] = []
 
     def _safe_target(inputs: dict[str, Any]) -> dict[str, Any]:
-        out = target(inputs)
+        normalized_inputs = normalize_eval_inputs(inputs)
+        if enable_eval_tracing:
+            from app.services.chatbot_observability import eval_tracing_passthrough
+
+            with eval_tracing_passthrough(True):
+                out = target(normalized_inputs)
+        else:
+            out = target(normalized_inputs)
         try:
             assert_safe_for_upload(out, context="target_output")
         except PreUploadSafetyError as exc:
@@ -778,19 +999,20 @@ def run_langsmith_experiment(
             raise
         return out
 
-    exp_results = evaluate(
-        _safe_target,
-        data=synced_examples,
-        evaluators=evaluators,
-        experiment_prefix=experiment_name,
-        metadata=dict(metadata),
-        num_repetitions=num_repetitions,
-        max_concurrency=1,
-        client=client,
-        upload_runs=True,
-        disable_evaluator_tracing=True,
-    )
-    rows = list(exp_results)
+    with eval_loop_scope():
+        exp_results = evaluate(
+            _safe_target,
+            data=synced_examples,
+            evaluators=evaluators,
+            experiment_prefix=experiment_name,
+            metadata=dict(metadata),
+            num_repetitions=num_repetitions,
+            max_concurrency=1,
+            client=client,
+            upload_runs=True,
+            disable_evaluator_tracing=True,
+        )
+        rows = list(exp_results)
     if safety_error:
         raise safety_error[0]
 
@@ -809,7 +1031,287 @@ def run_langsmith_experiment(
         "dataset_id": str(getattr(dataset, "id", sync_summary["dataset_id"])),
         "dataset_sha256": dataset_spec.dataset_sha256,
         "num_repetitions": int(num_repetitions),
+        "eval_tracing_enabled": bool(enable_eval_tracing),
         "sync": sync_summary,
         "metadata": final_metadata,
     }
     return receipt, rows
+
+
+def _temporary_settings(overrides: dict[str, Any]):
+    """Context manager to transiently override Settings attributes without editing .env."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        settings = get_settings()
+        previous = {k: getattr(settings, k, None) for k in overrides}
+        try:
+            for k, v in overrides.items():
+                setattr(settings, k, v)
+            yield settings
+        finally:
+            for k, v in previous.items():
+                setattr(settings, k, v)
+
+    return _ctx()
+
+
+def run_v2_langsmith_eval(
+    *,
+    mode: str = "both",
+    dataset_path: Path = V2_DATASET_PATH,
+    dataset_name: str | None = None,
+    repeats: int = 1,
+    case_ids: list[str] | None = None,
+    limit: int | None = None,
+    max_cost_usd: float = 1.0,
+    confirm_live: bool = False,
+    upload: bool = False,
+    enable_eval_tracing: bool = False,
+    langsmith_client: Any | None = None,
+    call_langchain_override: Any | None = None,
+) -> dict[str, Any]:
+    """Evaluate veda_parent_chatbot_v2 in legacy, agent, or both modes."""
+    from evals import agent_eval as ae
+    from evals import baseline_run
+    from evals.runner import EvalMode
+
+    if mode not in {"legacy", "agent", "both"}:
+        raise ValueError(f"Unsupported mode={mode!r}; expected 'legacy', 'agent', or 'both'.")
+    if confirm_live or upload:
+        load_repo_dotenv_api_keys()
+    resolved_path = Path(dataset_path)
+    resolved_dataset_name = (dataset_name or "").strip() or V2_DATASET_NAME
+    results: dict[str, Any] = {
+        "dataset_name": resolved_dataset_name,
+        "dataset_path": str(resolved_path),
+        "mode": mode,
+        "repeats": int(repeats),
+        "uploaded": bool(upload),
+    }
+
+    selection_desc = (
+        f"limit={limit}"
+        if limit is not None
+        else (f"case_ids={len(case_ids)}" if case_ids else "full")
+    )
+
+    if mode in {"legacy", "both"}:
+        phase_start = time.monotonic()
+        log_eval_phase(
+            f"starting legacy phase dataset={resolved_dataset_name} repeats={repeats} {selection_desc}"
+        )
+        with _temporary_settings({"AGENT_MODE": "off"}):
+            legacy_report = baseline_run.run_baseline(
+                mode=EvalMode.REAL_PROVIDER,
+                dataset_path=resolved_path,
+                tuning_dataset_path=None,
+                confirm_live=confirm_live,
+                upload=upload,
+                enable_eval_tracing=enable_eval_tracing,
+                repeats=repeats,
+                dataset_name=resolved_dataset_name,
+                langsmith_client=langsmith_client,
+                call_langchain_override=call_langchain_override,
+                case_ids=case_ids,
+                limit=limit,
+            )
+        results["legacy"] = legacy_report
+        log_eval_phase(
+            f"finished legacy phase in {time.monotonic() - phase_start:.1f}s "
+            f"(cases={legacy_report.get('total_cases', 0)}, passed={legacy_report.get('overall_passed', 0)})"
+        )
+
+    if mode in {"agent", "both"}:
+        phase_start = time.monotonic()
+        log_eval_phase(
+            f"starting agent phase dataset={resolved_dataset_name} repeats={repeats} {selection_desc}"
+        )
+        with _temporary_settings(V2_AGENT_FLAGS):
+            agent_report = ae.run_real_agent_eval(
+                dataset_path=resolved_path,
+                tuning_dataset_path=None,
+                confirm_live=confirm_live,
+                case_ids=case_ids,
+                limit=limit,
+                repeats=repeats,
+                max_cost_usd=max_cost_usd,
+                upload=upload,
+                dataset_name=resolved_dataset_name,
+                enable_eval_tracing=enable_eval_tracing,
+                langsmith_client=langsmith_client,
+                confirm_single_word_name=True,
+                confirm_strict_validation=True,
+                intl_phone_validation=True,
+            )
+        results["agent"] = agent_report
+        log_eval_phase(
+            f"finished agent phase in {time.monotonic() - phase_start:.1f}s "
+            f"(runs={agent_report.get('confirmed_safe_runs_completed', 0)}, "
+            f"cost=${float(agent_report.get('estimated_cost_usd', 0.0)):.5f})"
+        )
+
+    return results
+
+
+def _build_v2_dry_run_plan(
+    *,
+    mode: str = "both",
+    dataset_path: Path = V2_DATASET_PATH,
+    dataset_name: str | None = None,
+    repeats: int = 1,
+    case_ids: list[str] | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    from evals.agent_eval import compute_agent_prompt_hash, estimate_pre_run_cost_usd
+    from evals.dataset_loader import compute_prompt_hash
+    from evals.runner import select_cases
+
+    resolved_dataset_name = (dataset_name or "").strip() or V2_DATASET_NAME
+    spec, confirmed_tagged, _pending, counts = load_tagged_cases(
+        Path(dataset_path),
+        None,
+        dataset_name_override=resolved_dataset_name,
+    )
+    cases = [t[0] for t in confirmed_tagged]
+    if case_ids or limit is not None:
+        cases = select_cases(cases, case_ids=case_ids, limit=limit)
+
+    settings = get_settings()
+    primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+    fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+    est_cost = estimate_pre_run_cost_usd(len(cases), repeats, primary_model)
+    git_commit = get_source_revision()
+    experiments: list[dict[str, Any]] = []
+
+    if mode in {"legacy", "both"}:
+        legacy_ph = compute_prompt_hash()
+        pf_keys, info_keys = feedback_keys_summary(trajectory=False)
+        experiments.append({
+            "kind": "legacy-real",
+            "experiment_name": build_experiment_name("legacy-real", prompt_hash=legacy_ph, git_commit=git_commit),
+            "num_repetitions": int(repeats),
+            "metadata": build_experiment_metadata(
+                prompt_hash=legacy_ph,
+                model=primary_model,
+                repeats=repeats,
+                dataset_spec=spec,
+                estimated_cost_usd=est_cost,
+                agent_fallbacks_to_legacy=0,
+                git_commit=git_commit,
+                configured_primary_model=primary_model,
+                configured_fallback_model=fallback_model,
+                flags_override={"AGENT_MODE": "off"},
+            ),
+            "pass_fail_feedback_keys": pf_keys,
+            "informational_feedback_keys": info_keys,
+        })
+
+    if mode in {"agent", "both"}:
+        with _temporary_settings(V2_AGENT_FLAGS):
+            agent_ph = compute_agent_prompt_hash()
+            pf_keys, info_keys = feedback_keys_summary(trajectory=True)
+            experiments.append({
+                "kind": "agent-real",
+                "experiment_name": build_experiment_name("agent-real", prompt_hash=agent_ph, git_commit=git_commit),
+                "num_repetitions": int(repeats),
+                "metadata": build_experiment_metadata(
+                    prompt_hash=agent_ph,
+                    model=primary_model,
+                    repeats=repeats,
+                    dataset_spec=spec,
+                    estimated_cost_usd=est_cost,
+                    agent_fallbacks_to_legacy=0,
+                    git_commit=git_commit,
+                    configured_primary_model=primary_model,
+                    configured_fallback_model=fallback_model,
+                    flags_override=dict(V2_AGENT_FLAGS),
+                ),
+                "pass_fail_feedback_keys": pf_keys,
+                "informational_feedback_keys": info_keys,
+            })
+
+    return build_dry_run_upload_plan(
+        dataset_spec=spec,
+        example_count=len(cases),
+        counts=counts,
+        experiments=experiments,
+    )
+
+
+def _v2_parser():
+    import argparse
+
+    p = argparse.ArgumentParser(
+        description="Evaluate veda_parent_chatbot_v2 in legacy and/or agent modes.",
+    )
+    p.add_argument("--mode", choices=["legacy", "agent", "both"], default="both")
+    p.add_argument("--dataset", type=Path, default=V2_DATASET_PATH)
+    p.add_argument("--dataset-name", default=None)
+    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--case-ids", nargs="+", default=None)
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--max-cost-usd", type=float, default=1.0)
+    p.add_argument("--confirm-live", action="store_true", default=False)
+    p.add_argument("--upload", action="store_true", default=False)
+    p.add_argument("--enable-eval-tracing", action="store_true", default=False)
+    p.add_argument("--dry-run-upload", action="store_true", default=False)
+    p.add_argument("--report", type=Path, default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    import json
+    import sys
+
+    args = _v2_parser().parse_args(argv)
+    if args.dry_run_upload:
+        plan = _build_v2_dry_run_plan(
+            mode=args.mode,
+            dataset_path=args.dataset,
+            dataset_name=args.dataset_name,
+            repeats=args.repeats,
+            case_ids=args.case_ids,
+            limit=args.limit,
+        )
+        print(format_dry_run_upload_plan(plan))
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        return 0
+
+    if not args.confirm_live:
+        print(
+            "ERROR: v2 live evaluation requires --confirm-live (or use --dry-run-upload).",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        report = run_v2_langsmith_eval(
+            mode=args.mode,
+            dataset_path=args.dataset,
+            dataset_name=args.dataset_name,
+            repeats=args.repeats,
+            case_ids=args.case_ids,
+            limit=args.limit,
+            max_cost_usd=args.max_cost_usd,
+            confirm_live=args.confirm_live,
+            upload=args.upload,
+            enable_eval_tracing=args.enable_eval_tracing,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    else:
+        print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

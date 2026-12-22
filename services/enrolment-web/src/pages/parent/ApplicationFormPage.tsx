@@ -23,7 +23,7 @@ export function ApplicationFormPage() {
     <AnimatedPage className="page-container max-w-3xl space-y-6">
       <Link
         to={school ? `/enrolment/schools/${schoolId}` : '/enrolment'}
-        className="inline-flex items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
+        className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
       >
         <ArrowLeft className="h-4 w-4" />
         Back

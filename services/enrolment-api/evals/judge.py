@@ -22,7 +22,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from evals.runner import CaseRunResult
+from evals.runner import CaseRunResult, aclose_llm_client, run_in_eval_loop
 
 JUDGE_RUBRIC_VERSION = "1.0.0"
 
@@ -204,11 +204,14 @@ class LLMResponseJudge:
             api_key=settings.OPENAI_API_KEY,
             temperature=0,
         )
-        response = await llm.ainvoke([
-            SystemMessage(content=JUDGE_SYSTEM_PROMPT),
-            HumanMessage(content=json.dumps(payload, ensure_ascii=True)),
-        ])
-        return str(getattr(response, "content", response))
+        try:
+            response = await llm.ainvoke([
+                SystemMessage(content=JUDGE_SYSTEM_PROMPT),
+                HumanMessage(content=json.dumps(payload, ensure_ascii=True)),
+            ])
+            return str(getattr(response, "content", response))
+        finally:
+            await aclose_llm_client(llm)
 
     async def evaluate_case(
         self,
@@ -259,7 +262,7 @@ class LLMResponseJudge:
         actual: CaseRunResult,
     ) -> JudgeResult:
         """Synchronous convenience wrapper for evaluate_case."""
-        return asyncio.run(self.evaluate_case(case, actual))
+        return run_in_eval_loop(self.evaluate_case(case, actual))
 
     def calibrate(
         self,
@@ -581,11 +584,14 @@ class NaturalConvJudge:
             api_key=settings.OPENAI_API_KEY,
             temperature=0,
         )
-        response = await llm.ainvoke([
-            SystemMessage(content=NATURAL_JUDGE_SYSTEM_PROMPT),
-            HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
-        ])
-        return str(getattr(response, "content", response))
+        try:
+            response = await llm.ainvoke([
+                SystemMessage(content=NATURAL_JUDGE_SYSTEM_PROMPT),
+                HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+            ])
+            return str(getattr(response, "content", response))
+        finally:
+            await aclose_llm_client(llm)
 
     async def evaluate_case(
         self,

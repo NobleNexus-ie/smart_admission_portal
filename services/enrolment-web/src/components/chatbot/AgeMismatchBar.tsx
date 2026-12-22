@@ -48,14 +48,14 @@ export function AgeMismatchBar({
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex w-full shrink-0 flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
           <Button
             type="button"
             variant="outline"
             size="sm"
             onClick={onChangeDob}
             disabled={disabled}
-            className="border-amber-300 bg-white text-amber-900 hover:border-amber-400 hover:bg-amber-100/60"
+            className="w-full border-amber-300 bg-white text-amber-900 hover:border-amber-400 hover:bg-amber-100/60 sm:w-auto"
           >
             <Calendar className="h-3.5 w-3.5" />
             Change date of birth
@@ -68,6 +68,7 @@ export function AgeMismatchBar({
                 size="sm"
                 onClick={onCancelGradeEdit}
                 disabled={disabled}
+                className="w-full sm:w-auto"
               >
                 Cancel
               </Button>
@@ -78,6 +79,7 @@ export function AgeMismatchBar({
               size="sm"
               onClick={onChangeGrade}
               disabled={disabled}
+              className="w-full sm:w-auto"
             >
               <GraduationCap className="h-3.5 w-3.5" />
               Change grade

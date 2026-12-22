@@ -20,9 +20,13 @@ from app.agent.retriever import PolicyRetriever
 from app.config import get_settings
 from app.services.chatbot_validation import (
     APPLICATION_REQUIRED_FIELDS,
+    BOARD_ALIASES,
     CHATBOT_FIELDS,
     _extract_date_candidate_from_message,
+    _fuzzy_nationality_candidates,
+    _message_targets_field,
     _name_key,
+    _raw_input_mentions_country,
     _validate_strict_marks,
     check_grade_age_fit,
     check_phone_nationality_country_mismatch,
@@ -32,7 +36,10 @@ from app.services.chatbot_validation import (
     extract_grade_mentions,
     format_spelled_date,
     has_ambiguous_numeric_date,
+    has_decline_intent,
     is_decline_marker,
+    is_decline_relevant_to_field,
+    is_explicit_confirmation_cancel,
     is_greeting_or_chitchat_only,
     is_pending_confirmation_declined,
     is_phone_country_confirmation,
@@ -73,7 +80,9 @@ class AgentContext:
     edit_field: str | None = None
     prior_edit_field: str | None = None
     selected_school_ids: list[str] = field(default_factory=list)  # staged school IDs
+    searched_school_ids: set[str] = field(default_factory=set)  # IDs returned by search_schools
     already_submitted_school_ids: set[str] = field(default_factory=set)
+    verified_declined_optionals: set[str] = field(default_factory=set)
     query_schools: Callable[[dict[str, str]], Any] | None = None
     get_submitted_school_ids: Callable[[], Any] | None = None
     commit_gate: Callable[[str], Any] | None = None  # invoked once by after_agent middleware
@@ -96,6 +105,16 @@ class AgentContext:
     saved_children: list[str] = field(default_factory=list)
     saved_children_checked: bool = False
     age_grade_acknowledged: bool = False
+
+    def __post_init__(self) -> None:
+        opt_fields = {
+            "nationality", "previous_school_name", "previous_board",
+            "previous_marks", "medical_conditions", "special_needs",
+        }
+        self.verified_declined_optionals.update(
+            k for k, v in self.fields.items()
+            if k in opt_fields and is_decline_marker(v)
+        )
 
 
 def _enrich_typo_candidates(field_name: str, cands: list[str]) -> list[str]:
@@ -282,6 +301,50 @@ def _grounded(
         if canonical is None:
             return True
         return canonical in extract_grade_mentions(message)
+    if field_name == "date_of_birth":
+        return _message_targets_field("date_of_birth", value, message)
+    if field_name == "nationality":
+        if (is_decline_marker(value) or _norm(value) == "no") and has_decline_intent(message, message):
+            return True
+        if _raw_input_mentions_country(message, value):
+            return True
+        msg_n = _norm(message)
+        val_tokens = _norm(value).split()
+        if val_tokens and all(tok in msg_n for tok in val_tokens):
+            return True
+        words = [w for w in re.findall(r"[a-zA-Z'\-]+", msg_n) if len(w) >= 3]
+        probes = [" ".join(words[i:i + 2]) for i in range(max(0, len(words) - 1))] + words
+        return any(bool(_fuzzy_nationality_candidates(p, limit=1)) for p in probes)
+    if field_name == "previous_board":
+        if (is_decline_marker(value) or _norm(value) == "no") and has_decline_intent(message, message):
+            return True
+        msg_n = _norm(message)
+        val_n = _norm(value)
+        if val_n and val_n in msg_n:
+            return True
+        canonical_board = BOARD_ALIASES.get(val_n.removesuffix(" board").strip(), value)
+        for alias, target in BOARD_ALIASES.items():
+            if target.casefold() == canonical_board.casefold():
+                if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", msg_n):
+                    return True
+        return False
+    if field_name == "previous_marks":
+        if (is_decline_marker(value) or _norm(value) == "no") and has_decline_intent(message, message):
+            return True
+        msg_n = _norm(message)
+        val_n = _norm(value)
+        if val_n and val_n in msg_n:
+            return True
+        val_nums = re.findall(r"\d+(?:\.\d+)?", value)
+        if val_nums:
+            return all(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", message) for n in val_nums)
+        return False
+    if field_name in {"medical_conditions", "special_needs"}:
+        if (is_decline_marker(value) or _norm(value) == "no") and has_decline_intent(message, message):
+            return True
+        msg_n = _norm(message)
+        val_tokens = [tok for tok in _norm(value).split() if len(tok) >= 2]
+        return bool(val_tokens) and all(tok in msg_n for tok in val_tokens)
     return True
 
 
@@ -457,7 +520,7 @@ MAX_SCHOOL_RESULTS = 10
 
 
 class ProposeFieldsArgs(BaseModel):
-    fields: dict[FieldName, str] = Field(
+    fields: dict[str, str] = Field(
         default_factory=dict,
         description=(
             "Field -> value stated by the parent. Use canonical format for grade_applying_for: "
@@ -498,6 +561,12 @@ class ProposeFieldsArgs(BaseModel):
 
 class DeclineOptionalArgs(BaseModel):
     field: OptionalFieldName = Field(description="The ONE optional field the parent declined.")
+    evidence: str = Field(
+        description=(
+            "Exact verbatim quote from the parent's CURRENT message expressing "
+            "that they want to skip or decline this optional field (e.g. 'skip', 'none', 'no')."
+        ),
+    )
 
 
 class SearchSchoolsArgs(BaseModel):
@@ -542,6 +611,16 @@ def _check_select_schools_ready(ctx: AgentContext, school_ids: list[UUID]) -> tu
 def _apply_school_selection(
     ctx: AgentContext, ordered: list[str], rows: list[dict[str, Any]], submitted: set[str]
 ) -> dict[str, Any]:
+    if not ctx.searched_school_ids:
+        return {
+            "ok": False,
+            "accepted": [],
+            "rejected": {sid: "not_in_search_results" for sid in ordered},
+            "error": {
+                "code": "no_prior_school_search",
+                "message": "Search for schools with search_schools before selecting.",
+            },
+        }
     active_ids = {str(s["id"]) for s in rows if s.get("status", "active") == "active"}
     accepted: list[str] = []
     rejected: dict[str, str] = {}
@@ -550,6 +629,8 @@ def _apply_school_selection(
             rejected[sid] = "already_submitted"
         elif sid not in active_ids:
             rejected[sid] = "inactive_or_unknown"
+        elif sid not in ctx.searched_school_ids:
+            rejected[sid] = "not_in_search_results"
         else:
             accepted.append(sid)
     ok = bool(accepted) and not rejected
@@ -607,9 +688,9 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
         When the parent chooses to add a new child instead of selecting a saved child, call propose_fields(fields={}, new_child=True, evidence="<quote>").
         Never substitute nearby countries; handle possible_typo and phone_country_differs_from_nationality via needs_confirmation."""
         try:
-            ctx.propose_fields_called = True
             proposed_fields = dict(fields or {})
             if is_greeting_or_chitchat_only(ctx.user_message):
+                ctx.propose_fields_called = True
                 for name, val in proposed_fields.items():
                     ctx.rejections[name] = "greeting_only"
                     ctx.rejected_attempts[name] = str(val)
@@ -628,6 +709,21 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 pending_conf_only = (
                     _confirming_pending_value(ctx, str(only_name), str(only_val)) is not None
                 )
+            elif (
+                not proposed_fields
+                and edit_field is None
+                and new_child
+                and isinstance(ctx.pending_confirmation, dict)
+                and ctx.pending_confirmation.get("field") == "student_full_name"
+                and ctx.pending_confirmation.get("reason") == "single_word_name"
+                and ctx.pending_confirmation.get("value")
+            ):
+                confirmed_pending_name = _confirming_pending_value(
+                    ctx, "student_full_name", str(ctx.pending_confirmation["value"])
+                )
+                if confirmed_pending_name is not None:
+                    proposed_fields = {"student_full_name": confirmed_pending_name}
+                    pending_conf_only = True
             ev_norm = _norm(evidence)
             msg_norm = _norm(ctx.user_message)
             evidence_ok = bool(ev_norm) and (
@@ -665,8 +761,12 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             if new_child:
                 msg_cleaned_new = ctx.user_message.strip().rstrip(".!?").strip()
                 if (
-                    msg_cleaned_new.casefold() in _svc()._NON_NAME_SINGLE_WORDS
-                    or _svc()._is_skip_or_ack_phrase(msg_cleaned_new)
+                    not pending_conf_only
+                    and (
+                        msg_cleaned_new.casefold() in _svc()._NON_NAME_SINGLE_WORDS
+                        or _svc()._is_skip_or_ack_phrase(msg_cleaned_new)
+                        or is_explicit_confirmation_cancel(ctx.user_message)
+                    )
                 ):
                     return {
                         "ok": False,
@@ -701,6 +801,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     ctx.pending_confirmation = None
                     ctx.needs_confirmation.pop("student_full_name", None)
                 if not proposed_fields and edit_field is None:
+                    ctx.propose_fields_called = True
                     return {
                         "ok": True,
                         "new_child": True,
@@ -792,6 +893,7 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         else validate_field("previous_marks", ctx.user_message, raw_input=ctx.user_message)
                     )
                     if not vr_marks.valid and vr_marks.reason:
+                        ctx.propose_fields_called = True
                         ctx.rejections["previous_marks"] = vr_marks.reason
                         ctx.rejected_attempts["previous_marks"] = ctx.user_message.strip()
                         return {
@@ -802,7 +904,16 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                             "rejected": {"previous_marks": vr_marks.reason},
                             **_state_snapshot(ctx),
                         }
+                if not proposed_fields and edit_field == "date_of_birth":
+                    unproposed_dob = _svc()._detect_unproposed_invalid_date(
+                        ctx.user_message,
+                        awaiting_field="date_of_birth",
+                        strict_validation=ctx.strict_field_validation,
+                    )
+                    if unproposed_dob is not None:
+                        proposed_fields = {"date_of_birth": unproposed_dob[0]}
                 if not proposed_fields:
+                    ctx.propose_fields_called = True
                     ctx.edit_field = edit_field
                     return {
                         "ok": True,
@@ -812,6 +923,8 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         "rejected": {},
                         **_state_snapshot(ctx),
                     }
+            if proposed_fields:
+                ctx.propose_fields_called = True
             before_call = dict(ctx.fields)
             accepted: dict[str, str] = {}
             rejected: dict[str, str] = {}
@@ -819,6 +932,10 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             grounded_regular: dict[str, str] = {}
             grounded_confirming: dict[str, str] = {}
             for name, value in proposed_fields.items():
+                if name not in CHATBOT_FIELDS:
+                    rejected[name] = "unknown_field"
+                    ctx.rejected_attempts[name] = str(value)
+                    continue
                 if (
                     ctx.strict_field_validation
                     and name == "student_full_name"
@@ -884,10 +1001,23 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         rejected[name] = "value_not_stated_by_parent"
                         ctx.rejected_attempts[name] = str(value)
                         continue
-                if name not in CHATBOT_FIELDS:
-                    rejected[name] = "unknown_field"
-                    ctx.rejected_attempts[name] = str(value)
-                elif confirmed_val is not None:
+                if (
+                    name in _svc().OPTIONAL_FIELDS
+                    and (is_decline_marker(value) or str(value).strip().casefold() == "no")
+                    and confirmed_val is None
+                ):
+                    snap_cur = _state_snapshot(ctx)
+                    if not has_decline_intent(evidence, ctx.user_message) or not is_decline_relevant_to_field(
+                        name,
+                        evidence,
+                        ctx.user_message,
+                        awaiting_field=ctx.awaiting_field,
+                        next_field=snap_cur.get("next_field"),
+                    ):
+                        rejected[name] = "missing_decline_evidence"
+                        ctx.rejected_attempts[name] = str(value)
+                        continue
+                if confirmed_val is not None:
                     grounded_confirming[name] = confirmed_val
                 elif not _grounded(
                     name,
@@ -941,6 +1071,10 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     if vr.valid and merged_val == vr.value:
                         ctx.fields[name] = str(merged_val)
                         accepted[name] = str(merged_val)
+                        if name in _svc().OPTIONAL_FIELDS and (
+                            is_decline_marker(merged_val) or str(merged_val).strip().casefold() == "no"
+                        ):
+                            ctx.verified_declined_optionals.add(name)
                     else:
                         rejected[name] = vr.reason or "contextual_validation_failed"
                         ctx.rejected_attempts[name] = raw_val
@@ -1210,10 +1344,38 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
             return _err("internal_error", "Could not record the fields; nothing was saved.")
 
     @tool("decline_optional", args_schema=DeclineOptionalArgs)
-    def decline_optional(field: str) -> dict:
+    def decline_optional(field: str, evidence: str = "") -> dict:
         """Mark exactly ONE optional field as declined (parent said skip/none for it).
+        Requires a verbatim quote in `evidence` from the parent's current message.
         Never use for required fields or to skip a whole topic."""
         try:
+            if field not in _svc().OPTIONAL_FIELDS:
+                return {
+                    "ok": False,
+                    "rejected": {field: "not_optional"},
+                    "reason": "not_optional",
+                    "error": {"code": "not_optional", "message": f"'{field}' is not an optional field."},
+                }
+            ev_norm = _norm(evidence)
+            msg_norm = _norm(ctx.user_message)
+            evidence_in_msg = bool(ev_norm) and bool(msg_norm) and (
+                ev_norm == msg_norm if len(ev_norm) < 2 else ev_norm in msg_norm
+            )
+            if not evidence_in_msg:
+                return {
+                    "ok": False,
+                    "rejected": {field: "missing_decline_evidence"},
+                    "reason": "missing_decline_evidence",
+                    "error": {
+                        "code": "missing_decline_evidence",
+                        "field": field,
+                        "message": (
+                            f"Cannot decline '{field}': evidence must be a non-empty verbatim "
+                            f"quote from the parent's current message."
+                        ),
+                    },
+                    **_state_snapshot(ctx),
+                }
             if (
                 isinstance(ctx.pending_confirmation, dict)
                 and ctx.pending_confirmation.get("reason") in _TYPO_OR_PHONE_CONFIRM_REASONS
@@ -1267,8 +1429,6 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                         },
                         **_state_snapshot(ctx),
                     }
-            if field not in _svc().OPTIONAL_FIELDS:
-                return _err("not_optional", f"'{field}' is not an optional field.")
             if ctx.strict_field_validation and ctx.fields.get(field):
                 snap = _state_snapshot(ctx)
                 return {
@@ -1284,8 +1444,31 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     },
                     **snap,
                 }
+            snap_before = _state_snapshot(ctx)
+            if not has_decline_intent(evidence, ctx.user_message) or not is_decline_relevant_to_field(
+                field,
+                evidence,
+                ctx.user_message,
+                awaiting_field=ctx.awaiting_field,
+                next_field=snap_before.get("next_field"),
+            ):
+                return {
+                    "ok": False,
+                    "rejected": {field: "missing_decline_evidence"},
+                    "reason": "missing_decline_evidence",
+                    "error": {
+                        "code": "missing_decline_evidence",
+                        "field": field,
+                        "message": (
+                            f"Cannot decline '{field}': parent's current message does not express "
+                            f"skip/none/decline intent for '{field}'."
+                        ),
+                    },
+                    **snap_before,
+                }
             if not ctx.fields.get(field):
                 ctx.fields[field] = _DECLINED
+                ctx.verified_declined_optionals.add(field)
                 ctx.fields_updated_this_turn = True
             return {"ok": True, "declined": field, **{k: v for k, v in _state_snapshot(ctx).items()
                                                        if k in ("missing_optional", "missing_in_topic")}}
@@ -1315,6 +1498,15 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     "pending_confirmation": dict(ctx.pending_confirmation),
                     "missing": [pending_field] if pending_field else [],
                 }
+            if ctx.needs_confirmation:
+                first_nc = next(iter(ctx.needs_confirmation))
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "reason": "pending_confirmation",
+                    "pending_confirmation": dict(ctx.needs_confirmation[first_nc]),
+                    "missing": sorted(ctx.needs_confirmation.keys()),
+                }
             if ctx.rejections:
                 return {
                     "ok": False,
@@ -1323,12 +1515,39 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                     "rejected": dict(ctx.rejections),
                     "missing": [],
                 }
-            missing = [f for f in svc.TOPIC_FIELDS.get(ctx.topic, []) if not ctx.fields.get(f)]
+
+            def _field_genuinely_accepted(fname: str) -> bool:
+                val = ctx.fields.get(fname)
+                if not val or not str(val).strip():
+                    return False
+                if fname in svc.REQUIRED_FIELDS:
+                    if is_decline_marker(val):
+                        return False
+                    vr = (
+                        validate_field(fname, val, nationality=ctx.fields.get("nationality"))
+                        if fname == "emergency_contact_phone"
+                        else validate_field(fname, val)
+                    )
+                    return vr.valid
+                if is_decline_marker(val):
+                    return fname in ctx.verified_declined_optionals
+                return validate_field(fname, val).valid
+
+            if ctx.topic == "welcome":
+                if not (_field_genuinely_accepted("student_full_name") or ctx.skip_child_match):
+                    return {"ok": False, "blocked": True, "missing": ["student_full_name"]}
+            missing = [
+                f for f in svc.TOPIC_FIELDS.get(ctx.topic, [])
+                if not _field_genuinely_accepted(f)
+            ]
             if missing:
                 return {"ok": False, "blocked": True, "missing": missing}
             nxt = AGENT_TOPIC_ORDER[idx + 1]
             if nxt == "review":
-                missing_req = [f for f in sorted(svc.REQUIRED_FIELDS) if not ctx.fields.get(f)]
+                missing_req = [
+                    f for f in sorted(svc.REQUIRED_FIELDS)
+                    if not _field_genuinely_accepted(f)
+                ]
                 if missing_req:
                     return {"ok": False, "blocked": True, "missing": missing_req}
             ctx.topic = nxt
@@ -1352,7 +1571,9 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 if inspect.iscoroutine(res):
                     res.close()
                 return _err("async_only", "School query requires async execution.")
-            return {"ok": True, "schools": _format_school_rows(list(res))}
+            formatted = _format_school_rows(list(res))
+            ctx.searched_school_ids.update(row["id"] for row in formatted)
+            return {"ok": True, "schools": formatted}
         except Exception:  # noqa: BLE001
             logger.exception("search_schools failed")
             return _err("internal_error", "Could not search schools.")
@@ -1363,7 +1584,9 @@ def build_agent_tools(ctx: AgentContext, retriever: PolicyRetriever | None = Non
                 return {"ok": True, "schools": []}
             res = ctx.query_schools(_norm_filters(board, city, name))
             rows = await res if inspect.isawaitable(res) else res
-            return {"ok": True, "schools": _format_school_rows(list(rows))}
+            formatted = _format_school_rows(list(rows))
+            ctx.searched_school_ids.update(row["id"] for row in formatted)
+            return {"ok": True, "schools": formatted}
         except Exception:  # noqa: BLE001
             logger.exception("search_schools failed")
             return _err("internal_error", "Could not search schools.")

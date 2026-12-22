@@ -14,7 +14,6 @@ datasets, or any baseline file.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import copy
 import dataclasses
 import json
@@ -50,6 +49,10 @@ from evals.runner import (
     IsolatedChatSession,
     ProviderAttempt,
     _TurnCapture,
+    aclose_langchain_llm_cache,
+    drain_async_client_cleanups,
+    eval_loop_scope,
+    run_in_eval_loop,
     select_cases,
 )
 
@@ -492,6 +495,8 @@ class _BaseMultiTurnRunner:
                         turn_results.append(turn_res)
         finally:
             memory.reset_checkpointer()
+            await aclose_langchain_llm_cache()
+            await drain_async_client_cleanups()
 
         final_raw = copy.deepcopy(session.application_data or {})
         final_fields = copy.deepcopy(chatbot_service._app_fields(final_raw))
@@ -537,7 +542,7 @@ class MockedMultiTurnAgentRunner(_BaseMultiTurnRunner):
         return await self._run_turns_async(record, make_model=_make_model)
 
     def run_case(self, record: dict[str, Any]) -> MultiTurnCaseRunResult:
-        return asyncio.run(self.run_case_async(record))
+        return run_in_eval_loop(self.run_case_async(record))
 
 
 class RealMultiTurnAgentRunner(_BaseMultiTurnRunner):
@@ -564,7 +569,7 @@ class RealMultiTurnAgentRunner(_BaseMultiTurnRunner):
         return await self._run_turns_async(record, make_model=lambda _t, _i, _ctx: None)
 
     def run_case(self, record: dict[str, Any]) -> MultiTurnCaseRunResult:
-        return asyncio.run(self.run_case_async(record))
+        return run_in_eval_loop(self.run_case_async(record))
 
 
 # --------------------------------------------------------------------------- scoring
@@ -963,7 +968,7 @@ def run_multiturn_eval(
                     },
                 }
 
-            run_res = asyncio.run(runner.run_case_async(case))
+            run_res = run_in_eval_loop(runner.run_case_async(case))
             scored = score_multiturn_case(case, run_res)
 
             for m in run_res.models_used:
@@ -1015,7 +1020,7 @@ def run_multiturn_eval(
                         "category": case.get("category", "unknown"),
                         "input": {"user_message": t_spec.get("user_message", "")},
                     }
-                    nj_res = asyncio.run(
+                    nj_res = run_in_eval_loop(
                         judge_inst.evaluate_case(
                             t_case, t_res, previous_assistant_message=prev_msg
                         )
@@ -1373,9 +1378,10 @@ def run_multiturn_eval(
     if intl_phone_validation:
         setattr(settings, "AGENT_INTL_PHONE_VALIDATION", True)
     try:
-        if upload:
-            return _run_upload_experiment(compute_agent_prompt_hash())
-        return asyncio.run(_execute())
+        with eval_loop_scope():
+            if upload:
+                return _run_upload_experiment(compute_agent_prompt_hash())
+            return run_in_eval_loop(_execute())
     finally:
         setattr(settings, "AGENT_CONFIRM_SINGLE_WORD_NAME", prev_confirm_single)
         setattr(settings, "AGENT_STRICT_FIELD_VALIDATION", prev_strict)

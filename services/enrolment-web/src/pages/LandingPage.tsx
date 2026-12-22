@@ -11,8 +11,8 @@ const features = [
 
 export function LandingPage() {
   return (
-    <div className="relative min-h-screen overflow-hidden">
-      <div className="pointer-events-none absolute inset-0" aria-hidden>
+    <div className="relative min-h-screen min-h-[100dvh] overflow-x-clip">
+      <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden>
         <div className="absolute -left-32 top-0 h-[520px] w-[520px] rounded-full bg-brand-200/40 blur-3xl" />
         <div className="absolute -right-20 top-40 h-[420px] w-[420px] rounded-full bg-purple-200/30 blur-3xl" />
         <motion.div
@@ -22,28 +22,31 @@ export function LandingPage() {
         />
       </div>
 
-      <header className="relative z-10 mx-auto flex max-w-6xl items-center justify-between px-4 py-6 sm:px-6">
+      <header className="relative z-10 mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-4 pt-[max(1rem,env(safe-area-inset-top))] sm:px-6 sm:py-6">
         <motion.span
           initial={{ opacity: 0, x: -20 }}
           animate={{ opacity: 1, x: 0 }}
-          className="font-display text-lg font-bold gradient-text"
+          className="truncate font-display text-base font-bold gradient-text sm:text-lg"
         >
           VedaAcademy Enrolment
         </motion.span>
-        <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }}>
-          <Link to="/login" className="text-sm font-medium text-slate-600 transition hover:text-brand-600">
+        <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} className="shrink-0">
+          <Link
+            to="/login"
+            className="inline-flex min-h-[44px] items-center rounded-lg px-2 text-sm font-medium text-slate-600 transition hover:text-brand-600"
+          >
             Parent login
           </Link>
         </motion.div>
       </header>
 
-      <main className="relative z-10 mx-auto flex min-h-[calc(100vh-88px)] max-w-6xl flex-col justify-center px-4 pb-20 pt-8 sm:px-6 lg:flex-row lg:items-center lg:gap-16">
+      <main className="relative z-10 mx-auto flex min-h-[calc(100dvh-88px)] max-w-6xl flex-col justify-center px-4 pb-16 pt-6 sm:px-6 sm:pb-20 sm:pt-8 lg:flex-row lg:items-center lg:gap-16">
         <div className="max-w-xl flex-1">
           <motion.p
             initial={{ opacity: 0, y: 24 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.7, ease: 'easeOut' }}
-            className="font-display text-4xl font-bold tracking-tight sm:text-5xl lg:text-6xl"
+            className="font-display text-3xl font-bold tracking-tight sm:text-5xl lg:text-6xl"
           >
             <span className="gradient-text">Smart School</span>{' '}
             <span className="text-slate-900">Admissions</span>
@@ -52,7 +55,7 @@ export function LandingPage() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.7, delay: 0.15 }}
-            className="mt-5 text-xl font-medium text-slate-700 sm:text-2xl"
+            className="mt-4 text-lg font-medium text-slate-700 sm:mt-5 sm:text-2xl"
           >
             Enrol your child with confidence
           </motion.h1>
@@ -68,16 +71,16 @@ export function LandingPage() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.7, delay: 0.4 }}
-            className="mt-8 flex flex-wrap gap-3"
+            className="mt-8 flex flex-col gap-3 sm:flex-row sm:flex-wrap"
           >
-            <Link to="/register">
-              <Button size="lg" className="gap-2 shadow-glow">
+            <Link to="/register" className="w-full sm:w-auto">
+              <Button size="lg" className="w-full gap-2 shadow-glow sm:w-auto">
                 Apply as Parent
                 <ArrowRight className="h-4 w-4" />
               </Button>
             </Link>
-            <Link to="/staff/login">
-              <Button size="lg" variant="outline" className="gap-2">
+            <Link to="/staff/login" className="w-full sm:w-auto">
+              <Button size="lg" variant="outline" className="w-full gap-2 sm:w-auto">
                 <School className="h-4 w-4" />
                 School Staff Login
               </Button>
@@ -88,7 +91,7 @@ export function LandingPage() {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             transition={{ delay: 0.6, duration: 0.8 }}
-            className="mt-12 grid grid-cols-3 gap-4"
+            className="mt-10 grid grid-cols-1 gap-3 sm:mt-12 sm:grid-cols-3 sm:gap-4"
           >
             {features.map((f, i) => (
               <motion.div
@@ -117,17 +120,17 @@ export function LandingPage() {
           aria-hidden
         >
           <div className="relative mx-auto max-w-lg overflow-hidden rounded-3xl bg-gradient-to-br from-brand-600 via-violet-600 to-brand-800 p-1 shadow-glow-lg">
-            <div className="rounded-[1.35rem] bg-slate-950/90 p-5">
+            <div className="rounded-[1.35rem] bg-slate-950/90 p-3.5 sm:p-5">
               {/* Mock dashboard header */}
               <div className="mb-4 flex items-center gap-3">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-brand-400 to-violet-500">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-brand-400 to-violet-500">
                   <School className="h-4 w-4 text-white" />
                 </div>
-                <div>
-                  <p className="text-xs font-semibold text-white">VedaAcademy Dashboard</p>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-white">VedaAcademy Dashboard</p>
                   <p className="text-[10px] text-slate-400">Parent Portal</p>
                 </div>
-                <div className="ml-auto flex gap-1.5">
+                <div className="ml-auto flex shrink-0 gap-1.5">
                   <div className="h-2.5 w-2.5 rounded-full bg-red-400" />
                   <div className="h-2.5 w-2.5 rounded-full bg-amber-400" />
                   <div className="h-2.5 w-2.5 rounded-full bg-emerald-400" />
@@ -135,7 +138,7 @@ export function LandingPage() {
               </div>
 
               {/* Mock stat cards */}
-              <div className="mb-4 grid grid-cols-3 gap-2.5">
+              <div className="mb-4 grid grid-cols-3 gap-1.5 sm:gap-2.5">
                 {[
                   { label: 'Applications', value: '12', color: 'from-brand-500 to-violet-500' },
                   { label: 'Approved', value: '8', color: 'from-emerald-500 to-teal-500' },
@@ -146,17 +149,17 @@ export function LandingPage() {
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ delay: 0.8 + i * 0.15 }}
-                    className="rounded-xl border border-white/10 bg-white/5 p-3"
+                    className="min-w-0 rounded-xl border border-white/10 bg-white/5 p-2 sm:p-3"
                   >
                     <motion.p
                       initial={{ scale: 0 }}
                       animate={{ scale: 1 }}
                       transition={{ delay: 1.1 + i * 0.15, type: 'spring', stiffness: 200 }}
-                      className={`bg-gradient-to-r ${stat.color} bg-clip-text font-display text-2xl font-bold text-transparent`}
+                      className={`bg-gradient-to-r ${stat.color} bg-clip-text font-display text-lg font-bold text-transparent sm:text-2xl`}
                     >
                       {stat.value}
                     </motion.p>
-                    <p className="mt-0.5 text-[10px] text-slate-400">{stat.label}</p>
+                    <p className="mt-0.5 truncate text-[10px] text-slate-400">{stat.label}</p>
                   </motion.div>
                 ))}
               </div>

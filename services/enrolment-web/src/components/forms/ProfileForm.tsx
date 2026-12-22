@@ -350,6 +350,7 @@ export function ProfileForm({ profile }: ProfileFormProps) {
       <Button
         type="submit"
         loading={updateProfile.isPending || uploadIdProof.isPending}
+        className="w-full sm:w-auto"
       >
         Save profile
       </Button>

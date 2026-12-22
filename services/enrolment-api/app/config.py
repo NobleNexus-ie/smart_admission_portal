@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     AGENT_MAX_TOKENS: int = 400
     AGENT_CONFIRM_SINGLE_WORD_NAME: bool = False
     AGENT_STRICT_FIELD_VALIDATION: bool = False
+    AGENT_INTL_PHONE_VALIDATION: bool = False
+    DEFAULT_PHONE_REGION: str = "IN"
     AGENT_PERSISTENT_CHECKPOINTER: bool = False
     AGENT_CHECKPOINT_POOL_MIN: int = 1
     AGENT_CHECKPOINT_POOL_MAX: int = 5
@@ -57,6 +59,7 @@ class Settings(BaseSettings):
     LANGSMITH_API_KEY: str = ""
     LANGSMITH_PROJECT: str = "VedaAcademy-Parent-Chatbot"
     LANGSMITH_ENDPOINT: str = ""
+    LANGSMITH_REDACT_TRACES: bool = True
     CHATBOT_MAX_MESSAGES_PER_SESSION: int = 50
     CHATBOT_MAX_SESSIONS_PER_DAY: int = 20
 
@@ -95,6 +98,12 @@ class Settings(BaseSettings):
         "image/jpeg",
         "image/png",
     )
+
+    @model_validator(mode="after")
+    def _enforce_prod_trace_redaction(self) -> "Settings":
+        if (self.APP_ENV or "").strip().lower() in {"prod", "production"}:
+            self.LANGSMITH_REDACT_TRACES = True
+        return self
 
 
 @lru_cache

@@ -338,10 +338,18 @@ def _state_prompt(ctx: AgentContext):
                     )
                 )
                 saved_names = [str(n).strip() for n in (ctx.saved_children or []) if str(n).strip()]
+                is_confirming_prior_swn = (
+                    p_reason == "single_word_name"
+                    and "student_full_name" not in ctx.needs_confirmation
+                    and classify_single_word_name_reply(
+                        ctx.user_message, str(ctx.pending_confirmation.get("value", ""))
+                    ) == "affirmative"
+                )
                 if (
                     p_reason == "single_word_name"
                     and saved_names
                     and not ctx.skip_child_match
+                    and not is_confirming_prior_swn
                 ):
                     parts.append(
                         STATE_PROMPT_TEMPLATES["pending_confirmation_child_selection"].format(
@@ -722,6 +730,8 @@ async def run_agent_turn(
         ctx.skip_child_match,
         ctx.edit_field,
         ctx.prior_edit_field,
+        set(ctx.searched_school_ids),
+        set(ctx.verified_declined_optionals),
     )
     setattr(ctx, "_turn_snapshot", snapshot)
     setattr(ctx, "_limit_hit", False)
@@ -768,6 +778,8 @@ async def run_agent_turn(
         ctx.skip_child_match = bool(snapshot[8])
         ctx.edit_field = snapshot[9]
         ctx.prior_edit_field = snapshot[10]
+        ctx.searched_school_ids = set(snapshot[11])
+        ctx.verified_declined_optionals = set(snapshot[12])
         ctx.rejections.clear()
         ctx.rejected_attempts.clear()
         ctx.needs_confirmation.clear()

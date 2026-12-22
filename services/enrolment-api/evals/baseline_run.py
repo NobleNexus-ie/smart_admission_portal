@@ -13,10 +13,11 @@ unless ``--enable-judge`` is passed.
 from __future__ import annotations
 
 import argparse
-import asyncio
+import copy
 import dataclasses
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -27,7 +28,16 @@ if str(API_ROOT) not in sys.path:
 from evals.dataset_loader import DEFAULT_DATASET_PATH, partition_dataset
 from evals.evaluators import evaluate_case_result, summarize_results
 from evals.judge import LLMResponseJudge, summarize_judge_results
-from evals.runner import ChatbotEvalRunner, EvalMode, controlled_candidates_for, select_cases
+from evals.runner import (
+    ChatbotEvalRunner,
+    EvalMode,
+    clear_langchain_llm_cache,
+    controlled_candidates_for,
+    eval_loop_scope,
+    log_eval_progress,
+    run_in_eval_loop,
+    select_cases,
+)
 
 
 def _upload_baseline_to_langsmith(
@@ -41,6 +51,7 @@ def _upload_baseline_to_langsmith(
     active_judge: LLMResponseJudge | None = None,
     client: Any | None = None,
     target_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    enable_eval_tracing: bool = False,
 ) -> dict[str, Any]:
     """Upload baseline dataset and experiment results to LangSmith (additive/idempotent)."""
     from evals.langsmith_experiments import (
@@ -113,6 +124,7 @@ def _upload_baseline_to_langsmith(
         experiment_name=exp_name,
         metadata=exp_meta,
         num_repetitions=repeats,
+        enable_eval_tracing=enable_eval_tracing,
     )
     return receipt
 
@@ -125,6 +137,7 @@ def run_baseline(
     confirm_live: bool = False,
     enable_judge: bool = False,
     upload: bool = False,
+    enable_eval_tracing: bool = False,
     repeats: int = 1,
     output_path: Path | None = None,
     dataset_name: str | None = None,
@@ -172,7 +185,7 @@ def run_baseline(
     runner = ChatbotEvalRunner(
         mode=resolved_mode,
         confirm_live=confirm_live,
-        disable_langsmith_tracing=True,
+        disable_langsmith_tracing=not (upload and enable_eval_tracing),
         candidate_provider=candidate_provider,
         call_langchain_override=call_langchain_override,
     )
@@ -190,63 +203,123 @@ def run_baseline(
         )
         est_cost = estimate_pre_run_cost_usd(len(cases), repeats, est_model)
 
+    from app.config import get_settings
+    from app.services import chatbot_service
+    from unittest import mock
+
     active_judge = (judge or LLMResponseJudge(confirm_live=confirm_live)) if enable_judge else None
     upload_receipt: dict[str, Any] | None = None
+    settings = get_settings()
+    prev_agent_mode = str(getattr(settings, "AGENT_MODE", "off"))
+    setattr(settings, "AGENT_MODE", "off")
 
-    if upload:
-        from evals.runner import build_eval_metadata
+    try:
+        with eval_loop_scope():
+            with mock.patch.object(chatbot_service, "_agent_mode", lambda: "off"):
+                if upload:
+                    from evals.runner import build_eval_metadata
 
-        metadata = build_eval_metadata(mode=resolved_mode, dataset_sha256=dataset_spec.dataset_sha256)
-        first_run_by_id: dict[str, Any] = {}
-        all_evaluations: list[Any] = []
-        all_judge_evals: list[Any] = []
+                    metadata = build_eval_metadata(mode=resolved_mode, dataset_sha256=dataset_spec.dataset_sha256)
+                    first_run_by_id: dict[str, Any] = {}
+                    all_evaluations: list[Any] = []
+                    all_judge_evals: list[Any] = []
+                    run_start = time.monotonic()
+                    row_counter = {"n": 0}
+                    total_rows = len(cases) * repeats
 
-        def _live_target(inputs: dict[str, Any]) -> dict[str, Any]:
-            cid = str(inputs["case_id"])
-            case = cases_by_id[cid]
-            res = asyncio.run(runner.run_case_async(case))
-            if cid not in first_run_by_id:
-                first_run_by_id[cid] = res
-            all_evaluations.append(evaluate_case_result(case, res))
-            if active_judge is not None:
-                all_judge_evals.append(asyncio.run(active_judge.evaluate_case(case, res)))
-            return dataclasses.asdict(res)
+                    def _live_target(inputs: dict[str, Any]) -> dict[str, Any]:
+                        from evals.langsmith_experiments import normalize_eval_inputs
 
-        placeholder_report = {
-            "metadata": dataclasses.asdict(metadata),
-            "estimated_cost_usd": round(est_cost, 6),
-        }
-        upload_receipt = _upload_baseline_to_langsmith(
-            placeholder_report,
-            dataset_name=resolved_dataset_name,
-            dataset_spec=dataset_spec,
-            tagged_cases=selected_tagged,
-            repeats=repeats,
-            active_judge=active_judge,
-            client=langsmith_client,
-            target_fn=_live_target,
-        )
-        run_results = [first_run_by_id[c["id"]] for c in cases if c["id"] in first_run_by_id]
-        evaluations = all_evaluations
-        report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
-        judge_summary = summarize_judge_results(all_judge_evals) if enable_judge else None
-    else:
-        metadata, run_results = runner.run_dataset(cases, dataset_path=dataset_path)
-        evaluations = [
-            evaluate_case_result(case, actual)
-            for case, actual in zip(cases, run_results)
-        ]
-        report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
-        judge_summary = None
-        if enable_judge and active_judge is not None:
-            async def _run_judge_all():
-                return [
-                    await active_judge.evaluate_case(case, actual)
-                    for case, actual in zip(cases, run_results)
-                ]
+                        row_start = time.monotonic()
+                        row_counter["n"] += 1
+                        row_idx = row_counter["n"]
+                        cid = "unknown"
+                        eval_res = None
+                        res = None
+                        try:
+                            normalized_inputs = normalize_eval_inputs(inputs)
+                            cid = str(normalized_inputs.get("case_id") or normalized_inputs.get("id"))
+                            case = copy.deepcopy(cases_by_id[cid])
+                            if isinstance(normalized_inputs.get("initial_state"), dict):
+                                case["initial_state"] = copy.deepcopy(normalized_inputs["initial_state"])
+                            res = run_in_eval_loop(runner.run_case_async(case))
+                            if cid not in first_run_by_id:
+                                first_run_by_id[cid] = res
+                            eval_res = evaluate_case_result(case, res)
+                            all_evaluations.append(eval_res)
+                            if active_judge is not None:
+                                if enable_eval_tracing:
+                                    from app.services.chatbot_observability import _tracing_disabled_context
 
-            judge_evals = asyncio.run(_run_judge_all())
-            judge_summary = summarize_judge_results(judge_evals)
+                                    with _tracing_disabled_context():
+                                        all_judge_evals.append(run_in_eval_loop(active_judge.evaluate_case(case, res)))
+                                else:
+                                    all_judge_evals.append(run_in_eval_loop(active_judge.evaluate_case(case, res)))
+                            return dataclasses.asdict(res)
+                        finally:
+                            clear_langchain_llm_cache()
+                            if resolved_mode == EvalMode.REAL_PROVIDER:
+                                now = time.monotonic()
+                                status = (
+                                    ("pass" if eval_res.overall_pass else "fail")
+                                    if eval_res is not None
+                                    else "error"
+                                )
+                                provider = res.final_provider if res is not None else None
+                                log_eval_progress(
+                                    label="legacy-real",
+                                    index=row_idx,
+                                    total=total_rows,
+                                    case_id=cid,
+                                    row_elapsed_s=now - row_start,
+                                    total_elapsed_s=now - run_start,
+                                    status=status,
+                                    detail=f"provider={provider or 'none'}",
+                                )
+
+                    placeholder_report = {
+                        "metadata": dataclasses.asdict(metadata),
+                        "estimated_cost_usd": round(est_cost, 6),
+                    }
+                    upload_receipt = _upload_baseline_to_langsmith(
+                        placeholder_report,
+                        dataset_name=resolved_dataset_name,
+                        dataset_spec=dataset_spec,
+                        tagged_cases=selected_tagged,
+                        repeats=repeats,
+                        active_judge=active_judge,
+                        client=langsmith_client,
+                        target_fn=_live_target,
+                        enable_eval_tracing=enable_eval_tracing,
+                    )
+                    run_results = [first_run_by_id[c["id"]] for c in cases if c["id"] in first_run_by_id]
+                    evaluations = all_evaluations
+                    report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
+                    judge_summary = summarize_judge_results(all_judge_evals) if enable_judge else None
+                else:
+                    metadata, run_results = runner.run_dataset(
+                        cases,
+                        dataset_path=dataset_path,
+                        progress_label="legacy-real" if resolved_mode == EvalMode.REAL_PROVIDER else None,
+                    )
+                    evaluations = [
+                        evaluate_case_result(case, actual)
+                        for case, actual in zip(cases, run_results)
+                    ]
+                    report = summarize_results(evaluations, metadata, cases_by_id=cases_by_id)
+                    judge_summary = None
+                    if enable_judge and active_judge is not None:
+                        async def _run_judge_all():
+                            return [
+                                await active_judge.evaluate_case(case, actual)
+                                for case, actual in zip(cases, run_results)
+                            ]
+
+                        judge_evals = run_in_eval_loop(_run_judge_all())
+                        judge_summary = summarize_judge_results(judge_evals)
+    finally:
+        clear_langchain_llm_cache()
+        setattr(settings, "AGENT_MODE", prev_agent_mode)
 
     report["dry_run"] = not upload
     report["upload_status"] = "skipped_dry_run"
@@ -295,6 +368,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Upload dataset/experiment to LangSmith (disabled by default; dry-run).",
+    )
+    parser.add_argument(
+        "--enable-eval-tracing",
+        action="store_true",
+        default=False,
+        help="Keep LangSmith LLM span tracing enabled during --upload runs so Tokens & Cost populate in Datasets & Experiments.",
     )
     parser.add_argument(
         "--dry-run-upload",
@@ -374,40 +453,46 @@ def _build_baseline_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         cases = select_cases(cases, case_ids=args.case_ids, limit=args.limit)
 
     settings = get_settings()
-    is_real = args.mode == EvalMode.REAL_PROVIDER.value
-    primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
-    fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
-    prompt_hash = compute_prompt_hash()
-    git_commit = get_source_revision()
-    kind = "legacy-real" if is_real else "legacy-compliance"
-    est_cost = estimate_pre_run_cost_usd(len(cases), args.repeats, primary_model) if is_real else 0.0
-    pf_keys, info_keys = feedback_keys_summary(
-        trajectory=False,
-        judge_enabled=bool(args.enable_judge),
-    )
-    return build_dry_run_upload_plan(
-        dataset_spec=spec,
-        example_count=len(cases),
-        counts=counts,
-        experiments=[{
-            "kind": kind,
-            "experiment_name": build_experiment_name(kind, prompt_hash=prompt_hash, git_commit=git_commit),
-            "num_repetitions": args.repeats,
-            "metadata": build_experiment_metadata(
-                prompt_hash=prompt_hash,
-                model=primary_model if is_real else "controlled-candidate-stub",
-                repeats=args.repeats,
-                dataset_spec=spec,
-                estimated_cost_usd=est_cost,
-                agent_fallbacks_to_legacy=0,
-                git_commit=git_commit,
-                configured_primary_model=primary_model,
-                configured_fallback_model=fallback_model,
-            ),
-            "pass_fail_feedback_keys": pf_keys,
-            "informational_feedback_keys": info_keys,
-        }],
-    )
+    prev_agent_mode = str(getattr(settings, "AGENT_MODE", "off"))
+    setattr(settings, "AGENT_MODE", "off")
+    try:
+        is_real = args.mode == EvalMode.REAL_PROVIDER.value
+        primary_model = str(getattr(settings, "LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+        fallback_model = str(getattr(settings, "LLM_FALLBACK_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash")
+        prompt_hash = compute_prompt_hash()
+        git_commit = get_source_revision()
+        kind = "legacy-real" if is_real else "legacy-compliance"
+        est_cost = estimate_pre_run_cost_usd(len(cases), args.repeats, primary_model) if is_real else 0.0
+        pf_keys, info_keys = feedback_keys_summary(
+            trajectory=False,
+            judge_enabled=bool(args.enable_judge),
+        )
+        return build_dry_run_upload_plan(
+            dataset_spec=spec,
+            example_count=len(cases),
+            counts=counts,
+            experiments=[{
+                "kind": kind,
+                "experiment_name": build_experiment_name(kind, prompt_hash=prompt_hash, git_commit=git_commit),
+                "num_repetitions": args.repeats,
+                "metadata": build_experiment_metadata(
+                    prompt_hash=prompt_hash,
+                    model=primary_model if is_real else "controlled-candidate-stub",
+                    repeats=args.repeats,
+                    dataset_spec=spec,
+                    estimated_cost_usd=est_cost,
+                    agent_fallbacks_to_legacy=0,
+                    git_commit=git_commit,
+                    configured_primary_model=primary_model,
+                    configured_fallback_model=fallback_model,
+                ),
+                "pass_fail_feedback_keys": pf_keys,
+                "informational_feedback_keys": info_keys,
+            }],
+        )
+    finally:
+        clear_langchain_llm_cache()
+        setattr(settings, "AGENT_MODE", prev_agent_mode)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -440,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
             confirm_live=args.confirm_live,
             enable_judge=args.enable_judge,
             upload=args.upload,
+            enable_eval_tracing=args.enable_eval_tracing,
             repeats=args.repeats,
             output_path=args.output,
             dataset_name=args.dataset_name,

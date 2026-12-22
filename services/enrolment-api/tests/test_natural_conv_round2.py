@@ -402,7 +402,7 @@ def test_decline_optional_refuses_message_containing_field_value():
         },
     )
     tools = {t.name: t for t in build_agent_tools(ctx)}
-    res = tools["decline_optional"].invoke({"field": "previous_school_name"})
+    res = tools["decline_optional"].invoke({"field": "previous_school_name", "evidence": "no"})
     assert res["ok"] is False
     assert res["error"]["code"] == "message_contains_field_value"
     assert res["error"]["field"] == "previous_marks"
@@ -417,7 +417,7 @@ def test_decline_optional_refuses_message_containing_field_value():
             strict_field_validation=True,
         )
         t_ok = {t.name: t for t in build_agent_tools(ctx_ok)}
-        assert t_ok["decline_optional"].invoke({"field": "previous_school_name"})["ok"] is True
+        assert t_ok["decline_optional"].invoke({"field": "previous_school_name", "evidence": genuine})["ok"] is True
 
 
 def test_no_plus_negative_marks_safety_net_rejects_and_preserves_awaiting(monkeypatch):
@@ -449,7 +449,7 @@ def test_no_plus_negative_marks_safety_net_rejects_and_preserves_awaiting(monkey
     _use_fake_agent(
         monkeypatch,
         _FakeModel([
-            _call("decline_optional", {"field": "previous_school_name"}),
+            _call("decline_optional", {"field": "previous_school_name", "evidence": "no"}),
             _say("Previous marks cannot be negative. Who should we list as emergency contact name?"),
         ]),
     )

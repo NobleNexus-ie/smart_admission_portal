@@ -91,25 +91,25 @@ export function SchoolSearchPage() {
     <AnimatedPage className="page-container">
       <FadeIn>
         <div className="mb-8">
-          <div className="flex items-start justify-between">
-            <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl gradient-bg shadow-glow">
+          <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl gradient-bg shadow-glow">
                 <GraduationCap className="h-5 w-5 text-white" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h1 className="section-title">{t('schools.title')}</h1>
                 <p className="mt-0.5 text-sm text-slate-500">{t('schools.filtersInstant')}</p>
                 <Link
                   to="/enrolment/applications"
-                  className="mt-1 inline-block text-sm font-medium text-brand-600 hover:text-brand-700 transition"
+                  className="inline-flex min-h-[44px] items-center text-sm font-medium text-brand-600 transition hover:text-brand-700"
                 >
                   {t('schools.viewMyApps')} →
                 </Link>
               </div>
             </div>
             {!compareMode && (
-              <motion.div initial={{ opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }}>
-                <Button variant="outline" size="sm" onClick={() => setCompareMode(true)}>
+              <motion.div initial={{ opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} className="shrink-0">
+                <Button variant="outline" size="sm" onClick={() => setCompareMode(true)} className="w-full sm:w-auto">
                   <GitCompareArrows className="h-4 w-4" />
                   {t('schools.compare')}
                 </Button>
@@ -139,19 +139,21 @@ export function SchoolSearchPage() {
             className="mb-6 overflow-hidden"
           >
             <div className="rounded-2xl border border-brand-200/60 bg-brand-50/50 p-5 backdrop-blur-sm">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <p className="text-sm font-semibold text-brand-900">{t('schools.selectToCompare')}</p>
                   <p className="mt-0.5 text-xs text-brand-600">{t('schools.clickPlus')}</p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button size="sm" disabled={selected.length < 2} onClick={goCompare} className="shadow-glow">
+                  <Button size="sm" disabled={selected.length < 2} onClick={goCompare} className="flex-1 shadow-glow sm:flex-none">
                     <GitCompareArrows className="h-4 w-4" />
                     {t('schools.compare')} {selected.length > 0 ? `(${selected.length})` : ''}
                   </Button>
                   <button
+                    type="button"
+                    aria-label="Close compare mode"
                     onClick={() => { setCompareMode(false); setSelected([]); }}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-slate-600 transition"
+                    className="inline-flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-white hover:text-slate-600"
                   >
                     <X className="h-4 w-4" />
                   </button>
@@ -186,10 +188,10 @@ export function SchoolSearchPage() {
         )}
       </AnimatePresence>
 
-      <div className="flex flex-col gap-8 lg:flex-row">
-        <FadeIn delay={0.15} className="w-full shrink-0 lg:w-64">
+      <div className="flex flex-col gap-6 lg:flex-row lg:gap-8">
+        <FadeIn delay={0.15} className="w-full shrink-0 lg:w-60 xl:w-64">
           <div className="glass-card space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="h-4 w-4 text-brand-500" />
                 <p className="font-semibold text-slate-800">{t('schools.filtersTitle')}</p>
@@ -199,9 +201,9 @@ export function SchoolSearchPage() {
                   initial={{ scale: 0.8, opacity: 0 }}
                   animate={{ scale: 1, opacity: 1 }}
                   onClick={clearFilters}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-xs font-medium text-slate-500 transition hover:bg-slate-200 hover:text-slate-700"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-500 transition hover:bg-slate-200 hover:text-slate-700"
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-3.5 w-3.5" />
                   {t('schools.clearAll')} ({activeFilterCount})
                 </motion.button>
               )}
@@ -221,7 +223,7 @@ export function SchoolSearchPage() {
                     key={opt.value}
                     type="button"
                     onClick={() => setSchoolType(opt.value)}
-                    className={`flex-1 rounded-lg px-2.5 py-2 text-xs font-semibold transition-all ${
+                    className={`min-h-[44px] flex-1 rounded-xl px-2.5 py-2 text-xs font-semibold transition-all ${
                       schoolType === opt.value
                         ? 'bg-brand-600 text-white shadow-sm'
                         : 'bg-slate-50 text-slate-500 ring-1 ring-slate-200 hover:bg-slate-100'
@@ -355,11 +357,12 @@ export function SchoolSearchPage() {
                             <div className="flex shrink-0 items-center gap-2">
                               {compareMode && (
                                 <motion.button
-                                  whileHover={{ scale: 1.1 }}
-                                  whileTap={{ scale: 0.9 }}
+                                  whileHover={{ scale: 1.05 }}
+                                  whileTap={{ scale: 0.95 }}
                                   onClick={() => toggleSelect(school.id, school.name)}
                                   disabled={!isSelected && selected.length >= 4}
-                                  className={`flex h-9 w-9 items-center justify-center rounded-xl border transition ${
+                                  aria-label={isSelected ? `Remove ${school.name} from compare` : `Add ${school.name} to compare`}
+                                  className={`flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border transition ${
                                     isSelected
                                       ? 'border-brand-500 bg-brand-600 text-white shadow-glow'
                                       : selected.length >= 4
@@ -371,11 +374,11 @@ export function SchoolSearchPage() {
                                 </motion.button>
                               )}
                               {accepting ? (
-                                <Link to={`/enrolment/apply/${school.id}`}>
-                                  <Button>{t('schools.applyNow')}</Button>
+                                <Link to={`/enrolment/apply/${school.id}`} className="flex-1 sm:flex-none">
+                                  <Button className="w-full sm:w-auto">{t('schools.applyNow')}</Button>
                                 </Link>
                               ) : (
-                                <Button disabled variant="secondary">{t('schools.notAccepting')}</Button>
+                                <Button disabled variant="secondary" className="flex-1 sm:flex-none">{t('schools.notAccepting')}</Button>
                               )}
                             </div>
                           </div>
@@ -388,7 +391,7 @@ export function SchoolSearchPage() {
 
               {data.pages > 1 && (
                 <FadeIn delay={0.2}>
-                  <div className="mt-6 flex items-center justify-center gap-3">
+                  <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                     <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
                       {t('common.previous')}
                     </Button>

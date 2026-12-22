@@ -170,6 +170,16 @@ export const PHONE_COUNTRIES: PhoneCountry[] = [
     placeholder: '6 12 34 56 78',
   },
   {
+    iso: 'RU',
+    name: 'Russia',
+    dialCode: '7',
+    demonyms: ['Russian', 'Russia', 'Russian Federation'],
+    minLength: 10,
+    maxLength: 10,
+    groups: [3, 3, 2, 2],
+    placeholder: '912 345 67 89',
+  },
+  {
     iso: 'NL',
     name: 'Netherlands',
     dialCode: '31',
