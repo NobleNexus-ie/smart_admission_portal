@@ -12,7 +12,7 @@ router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 
 class RespondRequest(BaseModel):
     session_id: UUID
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(max_length=2000)
 
 
 class SwitchToFormRequest(BaseModel):
@@ -111,8 +111,9 @@ async def search_schools(
     board: str | None = Query(None),
     city: str | None = Query(None),
     area: str | None = Query(None),
+    name: str | None = Query(None),
 ):
     return await ChatbotService(db).search_schools(
         session_id, parent_id_from(current),
-        grade=grade, board=board, city=city, area=area,
+        grade=grade, board=board, city=city, area=area, name=name,
     )

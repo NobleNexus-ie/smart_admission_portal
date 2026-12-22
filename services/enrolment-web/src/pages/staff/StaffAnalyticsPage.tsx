@@ -87,8 +87,8 @@ export function StaffAnalyticsPage() {
 
       <FadeIn delay={0.3}>
         <div className="grid gap-4 sm:grid-cols-2">
-          <section className="glass-card flex items-center gap-6">
-            <ProgressRing value={data.approval_rate * 100} label="Approval" />
+          <section className="glass-card flex flex-col items-center gap-4 text-center sm:flex-row sm:gap-6 sm:text-left">
+            <ProgressRing value={data.approval_rate * 100} label="Approval" className="shrink-0" />
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900">Approval rate</h2>
               <p className="mt-1 text-sm text-slate-500">
@@ -152,7 +152,7 @@ export function StaffAnalyticsPage() {
         <FadeIn delay={0.4}>
           <section className="glass-card">
             <h2 className="font-display text-lg font-semibold text-slate-900">Recent applications (30 days)</h2>
-            <div className="mt-4 grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               {data.applications_over_time.slice(-10).map((d, i) => (
                 <motion.div
                   key={d.date}

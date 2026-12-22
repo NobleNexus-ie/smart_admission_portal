@@ -60,7 +60,7 @@ export function DashboardPage() {
         </div>
       </FadeIn>
 
-      <StaggerContainer className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <StaggerContainer className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
         {STATS.map(({ key, i18n, icon: Icon, gradient }) => {
           const filterParam = key === 'total' ? '' : `?status=${key}`;
           return (
@@ -157,11 +157,11 @@ export function DashboardPage() {
                     >
                       <Link
                         to={linkTo}
-                        className="interactive-card flex items-center justify-between !p-3"
+                        className="interactive-card flex flex-wrap items-center justify-between gap-2 !p-3"
                       >
-                        <div>
-                          <p className="font-medium text-slate-900">{app.student_full_name}</p>
-                          <p className="text-xs text-slate-500">{app.school_name}</p>
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-slate-900">{app.student_full_name}</p>
+                          <p className="truncate text-xs text-slate-500">{app.school_name}</p>
                         </div>
                         <StatusBadge status={app.status} />
                       </Link>
@@ -175,7 +175,10 @@ export function DashboardPage() {
             <section className="glass-card">
               <div className="mb-4 flex items-center justify-between">
                 <h2 className="font-display text-lg font-semibold text-slate-900">{t('dashboard.recentActivity')}</h2>
-                <Link to="/enrolment/applications" className="text-sm font-medium text-brand-600 hover:text-brand-700 transition">
+                <Link
+                  to="/enrolment/applications"
+                  className="inline-flex min-h-[44px] items-center px-1 text-sm font-medium text-brand-600 transition hover:text-brand-700"
+                >
                   {t('dashboard.viewAll')}
                 </Link>
               </div>

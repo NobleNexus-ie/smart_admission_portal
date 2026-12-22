@@ -18,6 +18,47 @@ export interface ChildOption {
   special_needs: string | null;
 }
 
+export interface SchoolFilters {
+  board: string;
+  city: string;
+  name: string;
+}
+
+export interface SchoolSearchResponse {
+  school_filters: SchoolFilters;
+  schools: SchoolResult[];
+}
+
+export interface RejectedCorrection {
+  kept_value: string;
+  attempted_value: string;
+  reason?: string;
+}
+
+export interface PendingConfirmation {
+  field: string;
+  value: string;
+  reason: string;
+  e164?: string;
+  phone_region?: string;
+  phone_country_code?: string;
+  nationality?: string;
+  nationality_region?: string;
+  nationality_country_code?: string;
+}
+
+export interface AgeGradeWarning {
+  dob: string;
+  grade: string;
+  cutoff_date: string;
+  age_years: number;
+  age_months: number;
+  min_age_years: number;
+  min_age?: number;
+  age_label?: string;
+  status: 'pending' | 'acknowledged';
+}
+
 export interface ChatbotResponse {
   session_id: string;
   message: string;
@@ -28,10 +69,20 @@ export interface ChatbotResponse {
   status: 'active' | 'completed' | 'switched_to_form' | 'abandoned' | 'submitted';
   missing_mandatory: string[];
   missing_optional: string[];
+  awaiting_field?: string | null;
+  awaiting_child_selection?: boolean;
+  no_saved_children?: boolean;
+  saved_children_count?: number;
+  edit_field?: string | null;
+  age_grade_warning?: AgeGradeWarning | null;
+  pending_confirmation?: PendingConfirmation | null;
+  skip_child_match?: boolean;
   children: ChildOption[];
   selected_school_ids: string[];
   already_submitted_school_ids: string[];
-  school_filters?: { board?: string; city?: string; area?: string };
+  school_filters?: SchoolFilters;
+  schools?: SchoolResult[];
+  rejected_corrections?: Record<string, RejectedCorrection>;
 }
 
 export interface ChatSummary {
@@ -42,6 +93,7 @@ export interface ChatSummary {
   missing_mandatory: string[];
   missing_optional: string[];
   status: string;
+  rejected_corrections?: Record<string, RejectedCorrection>;
 }
 
 export interface SwitchToFormResponse {
@@ -128,8 +180,9 @@ export const chatbotApi = {
     board?: string;
     city?: string;
     area?: string;
+    name?: string;
   }) => {
-    const { data } = await apiClient.get<SchoolResult[]>(
+    const { data } = await apiClient.get<SchoolSearchResponse>(
       '/chatbot/search-schools',
       { params: { session_id, ...filters } },
     );

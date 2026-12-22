@@ -86,7 +86,7 @@ export function ApplicationListPage() {
                     setParams({});
                   }
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all ${
+                className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-4 py-2 text-xs font-medium transition-all ${
                   isActive
                     ? 'bg-brand-600 text-white shadow-glow'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
@@ -123,7 +123,7 @@ export function ApplicationListPage() {
               </p>
               <button
                 onClick={() => setParams({})}
-                className="mt-2 text-sm font-medium text-brand-600 hover:text-brand-700"
+                className="mt-2 inline-flex min-h-[44px] items-center px-3 text-sm font-medium text-brand-600 hover:text-brand-700"
               >
                 View all applications
               </button>
@@ -145,11 +145,11 @@ export function ApplicationListPage() {
                     to={`/enrolment/applications/${app.id}`}
                     className="interactive-card flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
                   >
-                    <div>
-                      <p className="font-medium text-slate-900">
+                    <div className="min-w-0">
+                      <p className="break-words font-medium text-slate-900">
                         {app.form_data?.student_full_name || 'Application'}
                       </p>
-                      <p className="text-sm text-slate-500">
+                      <p className="break-words text-sm text-slate-500">
                         {app.school_name || app.schools?.[0]?.school_name || 'School'}{' '}
                         · {t('applications.submittedAt')} {formatDate(app.submitted_at || app.created_at)}
                       </p>

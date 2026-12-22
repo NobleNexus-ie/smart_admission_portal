@@ -10,6 +10,7 @@ import { childrenApi, type Child, type ChildPayload } from '@/api/children';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
+import { Modal } from '@/components/ui/Modal';
 import { PageLoader } from '@/components/ui/Spinner';
 import { AnimatedPage, FadeIn } from '@/components/ui/AnimatedPage';
 import { getErrorMessage } from '@/lib/utils';
@@ -185,17 +186,17 @@ export function ChildrenPage() {
   return (
     <AnimatedPage className="page-container max-w-4xl space-y-6">
       <FadeIn>
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-violet-500 shadow-glow">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-violet-500 shadow-glow">
               <Baby className="h-6 w-6 text-white" />
             </div>
-            <div>
-              <h1 className="font-display text-2xl font-bold text-slate-900">{t('children.title')}</h1>
+            <div className="min-w-0">
+              <h1 className="font-display text-xl font-bold text-slate-900 sm:text-2xl">{t('children.title')}</h1>
               <p className="text-sm text-slate-500">{t('children.twins')}</p>
             </div>
           </div>
-          <Button onClick={openAdd} className="gap-1.5 shadow-glow">
+          <Button onClick={openAdd} className="w-full gap-1.5 shadow-glow sm:w-auto">
             <Plus className="h-4 w-4" />
             {t('children.addChild')}
           </Button>
@@ -251,24 +252,26 @@ export function ChildrenPage() {
                   <div className="absolute -bottom-6 -right-4 h-20 w-20 rounded-full bg-white/10 blur-lg" />
 
                   {/* Action buttons */}
-                  <div className="absolute right-3 top-3 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                  <div className="absolute right-2.5 top-2.5 flex gap-1.5 opacity-100 transition-opacity lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100">
                     <motion.button
-                      whileHover={{ scale: 1.1 }}
-                      whileTap={{ scale: 0.9 }}
+                      whileHover={{ scale: 1.05 }}
+                      whileTap={{ scale: 0.95 }}
                       type="button"
                       onClick={() => openEdit(child)}
-                      className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/20 text-white backdrop-blur-sm transition hover:bg-white/30"
+                      aria-label={`Edit ${child.full_name}`}
+                      className="flex h-11 w-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-xl bg-white/25 text-white backdrop-blur-sm transition hover:bg-white/35"
                     >
-                      <Pencil className="h-3.5 w-3.5" />
+                      <Pencil className="h-4 w-4" />
                     </motion.button>
                     <motion.button
-                      whileHover={{ scale: 1.1 }}
-                      whileTap={{ scale: 0.9 }}
+                      whileHover={{ scale: 1.05 }}
+                      whileTap={{ scale: 0.95 }}
                       type="button"
                       onClick={() => setDeleteId(child.id)}
-                      className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/20 text-white backdrop-blur-sm transition hover:bg-red-400/40"
+                      aria-label={`Delete ${child.full_name}`}
+                      className="flex h-11 w-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-xl bg-white/25 text-white backdrop-blur-sm transition hover:bg-red-400/50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="h-4 w-4" />
                     </motion.button>
                   </div>
 
@@ -327,7 +330,7 @@ export function ChildrenPage() {
                             <span className="font-medium">{child.previous_school_name}</span>
                           </div>
                         )}
-                        <div className="flex gap-3">
+                        <div className="flex flex-wrap gap-x-3 gap-y-1">
                           {child.previous_grade && (
                             <span className="text-slate-500">{t('children.grade')}: <span className="font-semibold text-slate-700">{child.previous_grade}</span></span>
                           )}
@@ -364,50 +367,40 @@ export function ChildrenPage() {
       </div>
 
       {/* Delete confirmation */}
-      <AnimatePresence>
-        {deleteId && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
-          >
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 300 }}
-              className="mx-4 w-full max-w-sm rounded-2xl border border-red-100 bg-white p-6 shadow-xl"
+      <Modal
+        open={Boolean(deleteId)}
+        onClose={() => setDeleteId(null)}
+        title={t('children.deleteConfirm')}
+        className="md:max-w-sm"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              className="w-full sm:w-auto"
+              onClick={() => setDeleteId(null)}
             >
-              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-red-100">
-                <Trash2 className="h-5 w-5 text-red-600" />
-              </div>
-              <h3 className="text-center font-display text-lg font-bold text-slate-800">
-                {t('children.deleteConfirm')}
-              </h3>
-              <p className="mt-2 text-center text-sm text-slate-500">
-                {t('children.cannotUndo')}
-              </p>
-              <div className="mt-5 flex gap-2">
-                <Button
-                  variant="outline"
-                  className="flex-1"
-                  onClick={() => setDeleteId(null)}
-                >
-                  {t('common.cancel')}
-                </Button>
-                <Button
-                  className="flex-1 bg-red-600 hover:bg-red-700"
-                  loading={deleteMutation.isPending}
-                  onClick={() => deleteId && deleteMutation.mutate(deleteId)}
-                >
-                  {t('children.deleteChild')}
-                </Button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="danger"
+              className="w-full sm:w-auto"
+              loading={deleteMutation.isPending}
+              onClick={() => deleteId && deleteMutation.mutate(deleteId)}
+            >
+              {t('children.deleteChild')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col items-center py-4 text-center">
+          <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-red-100">
+            <Trash2 className="h-5 w-5 text-red-600" />
+          </div>
+          <p className="text-sm text-slate-500">
+            {t('children.cannotUndo')}
+          </p>
+        </div>
+      </Modal>
 
       {/* Add/Edit Form */}
       <AnimatePresence>
@@ -419,25 +412,26 @@ export function ChildrenPage() {
             transition={{ type: 'spring', stiffness: 300, damping: 25 }}
             className="overflow-hidden rounded-2xl border border-slate-200/60 bg-white shadow-elevated"
           >
-            <div className="flex items-center justify-between border-b border-slate-100 bg-gradient-to-r from-brand-50 to-violet-50 px-6 py-4">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-violet-500 shadow-sm">
+            <div className="flex items-center justify-between border-b border-slate-100 bg-gradient-to-r from-brand-50 to-violet-50 px-4 py-4 sm:px-6">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-violet-500 shadow-sm">
                   <Baby className="h-5 w-5 text-white" />
                 </div>
-                <h2 className="font-display text-lg font-bold text-slate-900">
+                <h2 className="truncate font-display text-lg font-bold text-slate-900">
                   {editingChild ? t('children.editChild') : t('children.addChild')}
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={closeForm}
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+                aria-label="Close form"
+                className="flex h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmit(onSubmit)} className="space-y-6 p-6">
+            <form onSubmit={handleSubmit(onSubmit)} className="space-y-6 p-4 sm:p-6">
               <div>
                 <h3 className="mb-3 flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-slate-400">
                   <User className="h-3.5 w-3.5" /> {t('children.basicInfo')}
@@ -481,7 +475,7 @@ export function ChildrenPage() {
                 </p>
               )}
 
-              <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+              <div className="flex flex-col-reverse gap-2 border-t border-slate-100 pt-4 sm:flex-row sm:justify-end">
                 <Button variant="outline" type="button" onClick={closeForm}>
                   {t('common.cancel')}
                 </Button>

@@ -1,0 +1,950 @@
+/* Isolated kids-friendly ambient nature theme (GPU-friendly transform/opacity only). */
+
+:root {
+  /* Morning (default) meadow palette */
+  --nature-body-bg: #f6fbf8;
+  --nature-body-grad-1: rgba(186, 230, 253, 0.36);
+  --nature-body-grad-2: rgba(254, 243, 199, 0.32);
+  --nature-body-grad-3: rgba(167, 243, 208, 0.28);
+
+  --nature-sky-from: rgba(224, 242, 254, 0.92);
+  --nature-sky-via: rgba(236, 253, 245, 0.38);
+  --nature-sky-to: rgba(255, 251, 235, 0.48);
+
+  --nature-hill-far: #dcfce7;
+  --nature-hill-mid: #bbf7d0;
+  --nature-hill-near: #a7f3d0;
+
+  --nature-cloud-fill: #ffffff;
+  --nature-cloud-shade: #e0f2fe;
+
+  --nature-veil-core: rgba(255, 255, 255, 0.74);
+  --nature-veil-mid: rgba(255, 255, 255, 0.24);
+
+  --nature-ripple-color: rgba(52, 211, 153, 0.48);
+  --nature-critter-glow: rgba(251, 191, 36, 0.42);
+}
+
+html[data-nature-vibe='golden'] {
+  --nature-body-bg: #fff8f0;
+  --nature-body-grad-1: rgba(254, 215, 170, 0.42);
+  --nature-body-grad-2: rgba(253, 230, 138, 0.36);
+  --nature-body-grad-3: rgba(254, 205, 211, 0.28);
+
+  --nature-sky-from: rgba(254, 215, 170, 0.82);
+  --nature-sky-via: rgba(254, 243, 199, 0.45);
+  --nature-sky-to: rgba(255, 228, 230, 0.46);
+
+  --nature-hill-far: #e7efc8;
+  --nature-hill-mid: #d9eab3;
+  --nature-hill-near: #c4dfa0;
+
+  --nature-cloud-fill: #fff7ed;
+  --nature-cloud-shade: #fed7aa;
+
+  --nature-veil-core: rgba(255, 253, 249, 0.78);
+  --nature-veil-mid: rgba(255, 250, 240, 0.3);
+
+  --nature-ripple-color: rgba(251, 146, 60, 0.48);
+  --nature-critter-glow: rgba(249, 115, 22, 0.4);
+}
+
+html[data-nature-vibe='night'] {
+  /* Dreamy pastel twilight edges while keeping the central veil bright & legible */
+  --nature-body-bg: #edf1fb;
+  --nature-body-grad-1: rgba(165, 180, 252, 0.4);
+  --nature-body-grad-2: rgba(196, 181, 253, 0.3);
+  --nature-body-grad-3: rgba(153, 246, 228, 0.28);
+
+  --nature-sky-from: rgba(199, 210, 254, 0.92);
+  --nature-sky-via: rgba(224, 231, 255, 0.62);
+  --nature-sky-to: rgba(204, 251, 241, 0.52);
+
+  --nature-hill-far: #a5b4fc;
+  --nature-hill-mid: #99d5c9;
+  --nature-hill-near: #7bc4b5;
+
+  --nature-cloud-fill: #eef2ff;
+  --nature-cloud-shade: #c7d2fe;
+
+  --nature-veil-core: rgba(255, 255, 255, 0.88);
+  --nature-veil-mid: rgba(248, 250, 255, 0.48);
+
+  --nature-ripple-color: rgba(250, 204, 21, 0.56);
+  --nature-critter-glow: rgba(253, 224, 71, 0.52);
+}
+
+body {
+  background-color: var(--nature-body-bg);
+  background-image:
+    radial-gradient(ellipse 85% 45% at 15% -10%, var(--nature-body-grad-1), transparent 65%),
+    radial-gradient(ellipse 70% 45% at 92% 0%, var(--nature-body-grad-2), transparent 62%),
+    radial-gradient(ellipse 75% 40% at 50% 105%, var(--nature-body-grad-3), transparent 65%);
+  background-attachment: fixed;
+  transition: background-color 0.45s ease;
+}
+
+.nature-layer-far {
+  transform: translate3d(
+    calc(var(--nature-px, 0px) * 0.35),
+    calc(var(--nature-py, 0px) * 0.35),
+    0
+  );
+  will-change: transform;
+}
+
+.nature-layer-mid {
+  transform: translate3d(
+    calc(var(--nature-px, 0px) * 0.65),
+    calc(var(--nature-py, 0px) * 0.65),
+    0
+  );
+  will-change: transform;
+}
+
+.nature-layer-near {
+  transform: translate3d(
+    var(--nature-px, 0px),
+    var(--nature-py, 0px),
+    0
+  );
+  will-change: transform;
+}
+
+/* Keyframes (transform & opacity only) */
+
+@keyframes nature-sun-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nature-cloud-drift {
+  0% {
+    transform: translate3d(-18vw, 0, 0);
+    opacity: 0;
+  }
+  8% {
+    opacity: 0.72;
+  }
+  92% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(118vw, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-bird-glide {
+  0% {
+    transform: translate3d(-12vw, 0px, 0) scale(0.95);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.78;
+  }
+  35% {
+    transform: translate3d(28vw, -10px, 0) scale(1);
+  }
+  65% {
+    transform: translate3d(68vw, 6px, 0) scale(0.97);
+  }
+  90% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(112vw, -8px, 0) scale(0.92);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-bird-wing {
+  0%, 100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(-0.55);
+  }
+}
+
+@keyframes nature-bird-bob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  30% {
+    transform: translate3d(0, -2.5px, 0) rotate(-2deg);
+  }
+  60% {
+    transform: translate3d(0, 0, 0) rotate(1.5deg);
+  }
+  80% {
+    transform: translate3d(0, -1px, 0) rotate(-1deg);
+  }
+}
+
+@keyframes nature-tree-sway {
+  0%, 100% {
+    transform: rotate(-1.2deg);
+  }
+  50% {
+    transform: rotate(1.2deg);
+  }
+}
+
+@keyframes nature-leaf-drift {
+  0% {
+    transform: translate3d(0px, -24px, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.78;
+  }
+  35% {
+    transform: translate3d(28px, 28vh, 0) rotate(85deg);
+  }
+  65% {
+    transform: translate3d(-18px, 60vh, 0) rotate(190deg);
+  }
+  88% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(22px, 96vh, 0) rotate(290deg);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-bunny-ear {
+  0%, 72%, 100% {
+    transform: rotate(0deg);
+  }
+  78% {
+    transform: rotate(-8deg);
+  }
+  84% {
+    transform: rotate(4deg);
+  }
+  90% {
+    transform: rotate(-4deg);
+  }
+}
+
+@keyframes nature-fox-tail {
+  0%, 100% {
+    transform: rotate(-4deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+
+@keyframes nature-star-twinkle {
+  0%, 100% {
+    transform: scale(0.8);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+@keyframes nature-butterfly-wing {
+  0%, 100% {
+    transform: scaleX(1);
+  }
+  50% {
+    transform: scaleX(0.32);
+  }
+}
+
+@keyframes nature-firefly-pulse {
+  0%, 100% {
+    transform: scale(0.82);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.28);
+    opacity: 0.95;
+  }
+}
+
+/* Interactive edge critter reactions */
+
+@keyframes nature-bird-flutter-up {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  22% {
+    transform: translate3d(8px, -24px, 0) rotate(-10deg);
+  }
+  45% {
+    transform: translate3d(16px, -32px, 0) rotate(6deg);
+  }
+  70% {
+    transform: translate3d(6px, -16px, 0) rotate(-4deg);
+  }
+  88% {
+    transform: translate3d(0, -3px, 0) rotate(2deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+}
+
+@keyframes nature-perched-wing-flap {
+  0%, 100% {
+    transform: rotate(-14deg) scaleY(1);
+  }
+  50% {
+    transform: rotate(-48deg) scaleY(0.7);
+  }
+}
+
+@keyframes nature-foliage-shake {
+  0%, 100% {
+    transform: rotate(0deg) translate3d(0, 0, 0);
+  }
+  15% {
+    transform: rotate(-3.2deg) translate3d(-2px, 0, 0);
+  }
+  32% {
+    transform: rotate(3.4deg) translate3d(2px, -1px, 0);
+  }
+  50% {
+    transform: rotate(-2.4deg) translate3d(-1.5px, 0, 0);
+  }
+  68% {
+    transform: rotate(2deg) translate3d(1px, 0, 0);
+  }
+  84% {
+    transform: rotate(-0.8deg) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes nature-bunny-hop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1, 1);
+  }
+  14% {
+    transform: translate3d(0, 2px, 0) scale(1.08, 0.92);
+  }
+  34% {
+    transform: translate3d(0, -18px, 0) scale(0.95, 1.08);
+  }
+  52% {
+    transform: translate3d(0, 1px, 0) scale(1.06, 0.94);
+  }
+  72% {
+    transform: translate3d(0, -10px, 0) scale(0.98, 1.04);
+  }
+  88% {
+    transform: translate3d(0, 0, 0) scale(1.02, 0.98);
+  }
+}
+
+@keyframes nature-fox-happy {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1, 1);
+  }
+  20% {
+    transform: translate3d(0, -10px, 0) scale(1.03, 1.05);
+  }
+  42% {
+    transform: translate3d(0, 1px, 0) scale(1.04, 0.96);
+  }
+  65% {
+    transform: translate3d(0, -6px, 0) scale(1.01, 1.02);
+  }
+}
+
+@keyframes nature-fox-tail-excited {
+  0%, 100% {
+    transform: rotate(-14deg);
+  }
+  50% {
+    transform: rotate(18deg);
+  }
+}
+
+@keyframes nature-squirrel-tail {
+  0%, 100% {
+    transform: rotate(-3deg);
+  }
+  50% {
+    transform: rotate(5deg);
+  }
+}
+
+@keyframes nature-squirrel-scurry {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  18% {
+    transform: translate3d(-6px, -11px, 0) rotate(-6deg);
+  }
+  38% {
+    transform: translate3d(-2px, 0, 0) rotate(4deg);
+  }
+  58% {
+    transform: translate3d(-8px, -7px, 0) rotate(-4deg);
+  }
+  80% {
+    transform: translate3d(-1px, 0, 0) rotate(2deg);
+  }
+}
+
+@keyframes nature-cluster-scatter {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+  }
+  28% {
+    transform: translate3d(-12px, -18px, 0) scale(1.12) rotate(-8deg);
+  }
+  55% {
+    transform: translate3d(8px, -26px, 0) scale(1.08) rotate(10deg);
+  }
+  82% {
+    transform: translate3d(-4px, -6px, 0) scale(1.02) rotate(-3deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+  }
+}
+
+/* Click burst animations */
+
+@keyframes nature-chirp-note {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.45) rotate(-8deg);
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+    transform: translate3d(calc(var(--burst-x, 0px) * 0.25), -10px, 0) scale(1.08) rotate(6deg);
+  }
+  100% {
+    transform: translate3d(var(--burst-x, 12px), var(--burst-y, -42px), 0) scale(0.95) rotate(-6deg);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-leaf-shower {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.55) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.95;
+  }
+  45% {
+    transform: translate3d(calc(var(--drop-x, 0px) * 0.65 + 8px), calc(var(--drop-y, 90px) * 0.45), 0) scale(1) rotate(calc(var(--drop-rot, 160deg) * 0.5));
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(var(--drop-x, 0px), var(--drop-y, 98px), 0) scale(0.85) rotate(var(--drop-rot, 180deg));
+    opacity: 0;
+  }
+}
+
+@keyframes nature-heart-pop {
+  0% {
+    transform: translate3d(0, 4px, 0) scale(0.35);
+    opacity: 0;
+  }
+  25% {
+    transform: translate3d(calc(var(--burst-x, 0px) * 0.4), -12px, 0) scale(1.2);
+    opacity: 1;
+  }
+  70% {
+    opacity: 0.92;
+  }
+  100% {
+    transform: translate3d(var(--burst-x, 0px), var(--burst-y, -32px), 0) scale(0.9);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-margin-ripple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.25);
+    opacity: 0.8;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.4);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-margin-petal {
+  0% {
+    transform: translate(-50%, -50%) translate3d(0, 0, 0) scale(0.45) rotate(0deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) translate3d(var(--burst-x, 18px), var(--burst-y, -18px), 0) scale(0.9) rotate(var(--drop-rot, 120deg));
+    opacity: 0;
+  }
+}
+
+/* Mascot micro-reactions */
+
+@keyframes nature-mascot-curious {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  25% {
+    transform: translate3d(0, -1.5px, 0) rotate(-3deg);
+  }
+  50% {
+    transform: translate3d(0, -0.5px, 0) rotate(0deg);
+  }
+  72% {
+    transform: translate3d(0, -1.8px, 0) rotate(4.5deg);
+  }
+  86% {
+    transform: translate3d(0, -0.6px, 0) rotate(-2deg);
+  }
+}
+
+@keyframes nature-mascot-blink {
+  0%, 92%, 96%, 100% {
+    transform: scaleY(1);
+  }
+  94% {
+    transform: scaleY(0.1);
+  }
+}
+
+@keyframes nature-mascot-sending {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-2deg);
+  }
+  50% {
+    transform: translate3d(0, -3px, 0) rotate(2deg);
+  }
+}
+
+@keyframes nature-wing-left-flutter {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-26deg);
+  }
+  50% {
+    transform: rotate(8deg);
+  }
+  75% {
+    transform: rotate(-20deg);
+  }
+}
+
+@keyframes nature-wing-right-flutter {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(26deg);
+  }
+  50% {
+    transform: rotate(-8deg);
+  }
+  75% {
+    transform: rotate(20deg);
+  }
+}
+
+@keyframes nature-mascot-hop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  26% {
+    transform: translate3d(0, -6px, 0) scale(1.08);
+  }
+  54% {
+    transform: translate3d(0, 0.5px, 0) scale(0.96);
+  }
+  78% {
+    transform: translate3d(0, -2.5px, 0) scale(1.03);
+  }
+}
+
+@keyframes nature-mascot-spin-hop {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  25% {
+    transform: translate3d(0, -6px, 0) rotate(110deg) scale(1.1);
+  }
+  55% {
+    transform: translate3d(0, -4px, 0) rotate(260deg) scale(1.06);
+  }
+  80% {
+    transform: translate3d(0, 0.5px, 0) rotate(360deg) scale(0.98);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotate(360deg) scale(1);
+  }
+}
+
+@keyframes nature-sparkle-burst {
+  0% {
+    transform: translate3d(0, 2px, 0) scale(0.35);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--sp-x, 0px), var(--sp-y, -14px), 0) scale(1.12);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-sending-sparkle {
+  0% {
+    transform: translate3d(0, 2px, 0) scale(0.35) rotate(0deg);
+    opacity: 0;
+  }
+  28% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(var(--sp-x, 0px), var(--sp-y, -16px), 0) scale(1) rotate(90deg);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-confetti-fall {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.45) rotate(0deg);
+    opacity: 0;
+  }
+  18% {
+    transform: translate3d(calc(var(--cf-x, 0px) * 0.65), var(--cf-up, -18px), 0) scale(1.1) rotate(90deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--cf-x, 12px), var(--cf-end, 16px), 0) scale(0.85) rotate(260deg);
+    opacity: 0;
+  }
+}
+
+@keyframes nature-crown-bob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-3deg);
+  }
+  50% {
+    transform: translate3d(0, -1.8px, 0) rotate(3deg);
+  }
+}
+
+/* Helper classes */
+
+.nature-sun-rays {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-sun-spin 45s linear infinite;
+}
+
+.nature-star-twinkle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-star-twinkle var(--twinkle-duration, 3.2s) ease-in-out var(--twinkle-delay, 0s) infinite;
+}
+
+.nature-cloud {
+  animation: nature-cloud-drift var(--cloud-duration, 56s) linear var(--cloud-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-bird-glide {
+  animation: nature-bird-glide var(--bird-duration, 24s) linear var(--bird-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-bird-wing {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-bird-wing 0.55s ease-in-out infinite;
+}
+
+.nature-bird-bob {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-bird-bob 3.8s ease-in-out infinite;
+}
+
+.nature-bird-flutter-up {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-bird-flutter-up 1.05s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-perched-wing-active {
+  transform-box: fill-box;
+  transform-origin: right center;
+  animation: nature-perched-wing-flap 0.16s ease-in-out infinite;
+}
+
+.nature-tree-sway {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: nature-tree-sway var(--sway-duration, 6.5s) ease-in-out var(--sway-delay, 0s) infinite;
+}
+
+.nature-foliage-shake {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: nature-foliage-shake 0.72s ease-in-out 1;
+}
+
+.nature-leaf {
+  animation: nature-leaf-drift var(--leaf-duration, 16s) ease-in-out var(--leaf-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-bunny-ear {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: nature-bunny-ear 4.6s ease-in-out infinite;
+}
+
+.nature-bunny-hop {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-bunny-hop 0.82s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-fox-tail {
+  transform-box: fill-box;
+  transform-origin: left bottom;
+  animation: nature-fox-tail 3.6s ease-in-out infinite;
+}
+
+.nature-fox-tail-excited {
+  transform-box: fill-box;
+  transform-origin: left bottom;
+  animation: nature-fox-tail-excited 0.2s ease-in-out infinite;
+}
+
+.nature-fox-happy {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-fox-happy 0.9s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-squirrel-tail {
+  transform-box: fill-box;
+  transform-origin: right bottom;
+  animation: nature-squirrel-tail 3.2s ease-in-out infinite;
+}
+
+.nature-squirrel-scurry {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-squirrel-scurry 0.86s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-butterfly-wing {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-butterfly-wing var(--flap-duration, 0.26s) ease-in-out var(--flap-delay, 0s) infinite;
+}
+
+.nature-cluster-scatter {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-cluster-scatter 1.05s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-firefly-glow {
+  animation: nature-firefly-pulse var(--glow-duration, 2.8s) ease-in-out var(--glow-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nature-critter-wrap {
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), filter 0.24s ease;
+  will-change: transform;
+}
+
+.nature-critter-hovered {
+  transform: scale(1.07);
+  filter: drop-shadow(0 4px 10px var(--nature-critter-glow));
+}
+
+.nature-chirp-note {
+  animation: nature-chirp-note 1.15s ease-out forwards;
+  will-change: transform, opacity;
+}
+
+.nature-leaf-shower {
+  animation: nature-leaf-shower var(--drop-duration, 1.35s) ease-in forwards;
+  will-change: transform, opacity;
+}
+
+.nature-heart-pop {
+  animation: nature-heart-pop 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.nature-margin-ripple {
+  animation: nature-margin-ripple 0.72s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.nature-margin-petal {
+  animation: nature-margin-petal 0.88s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.nature-mascot-idle {
+  animation: nature-mascot-curious 5.2s ease-in-out infinite;
+}
+
+.nature-mascot-sending {
+  animation: nature-mascot-sending 0.42s ease-in-out infinite;
+}
+
+.nature-mascot-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: nature-mascot-blink 4.2s ease-in-out infinite;
+}
+
+.nature-mascot-hop {
+  animation: nature-mascot-hop 0.78s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-mascot-spin-hop {
+  animation: nature-mascot-spin-hop 0.86s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.nature-wing-left {
+  transform-box: fill-box;
+  transform-origin: right center;
+}
+
+.nature-wing-right {
+  transform-box: fill-box;
+  transform-origin: left center;
+}
+
+.nature-wing-left-active {
+  animation: nature-wing-left-flutter 0.65s ease-in-out 1;
+}
+
+.nature-wing-right-active {
+  animation: nature-wing-right-flutter 0.65s ease-in-out 1;
+}
+
+.nature-wing-left-sending {
+  animation: nature-wing-left-flutter 0.3s ease-in-out infinite;
+}
+
+.nature-wing-right-sending {
+  animation: nature-wing-right-flutter 0.3s ease-in-out infinite;
+}
+
+.nature-sparkle {
+  animation: nature-sparkle-burst 0.9s ease-out forwards;
+}
+
+.nature-sending-sparkle {
+  animation: nature-sending-sparkle 0.85s ease-out infinite;
+}
+
+.nature-confetti {
+  animation: nature-confetti-fall var(--cf-duration, 1.15s) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.nature-crown-bob {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: nature-crown-bob 2.2s ease-in-out infinite;
+}
+
+/* Dropdown & native date input polish */
+
+@keyframes nature-dropdown-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes nature-dropdown-in-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.nature-dropdown-menu[data-placement='bottom'] {
+  animation: nature-dropdown-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: top center;
+}
+
+.nature-dropdown-menu[data-placement='top'] {
+  animation: nature-dropdown-in-up 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: bottom center;
+}
+
+.nature-date-input {
+  color-scheme: light;
+}
+
+.nature-date-input::-webkit-calendar-picker-indicator {
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 2px;
+  opacity: 0.72;
+  transition: opacity 150ms ease, background-color 150ms ease;
+}
+
+.nature-date-input::-webkit-calendar-picker-indicator:hover {
+  opacity: 1;
+  background-color: rgba(16, 185, 129, 0.12);
+}
+
+/* Pause & OS reduced motion support */
+
+.nature-paused,
+.nature-paused * {
+  animation-play-state: paused !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body {
+    transition: none !important;
+  }
+
+  .nature-dropdown-menu,
+  .nature-date-input::-webkit-calendar-picker-indicator {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .nature-animated,
+  .nature-animated * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

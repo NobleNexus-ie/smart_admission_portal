@@ -40,10 +40,10 @@ export function StaffSetupPage() {
 
   if (!token) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-card text-center">
+      <div className="flex min-h-screen min-h-[100dvh] items-center justify-center bg-slate-50 px-4 py-8">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-card sm:p-8">
           <p className="text-red-600">Invalid setup link. No token provided.</p>
-          <Link to="/staff/login" className="mt-4 inline-block text-sm text-brand-600 hover:text-brand-700">
+          <Link to="/staff/login" className="mt-4 inline-flex min-h-[44px] items-center px-2 text-sm text-brand-600 hover:text-brand-700">
             Go to login
           </Link>
         </div>
@@ -53,8 +53,8 @@ export function StaffSetupPage() {
 
   if (done) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-card text-center">
+      <div className="flex min-h-screen min-h-[100dvh] items-center justify-center bg-slate-50 px-4 py-8">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-card sm:p-8">
           <CheckCircle2 className="mx-auto h-12 w-12 text-emerald-500" />
           <h1 className="mt-4 text-xl font-bold text-slate-900">Account ready!</h1>
           <p className="mt-2 text-sm text-slate-600">
@@ -69,8 +69,8 @@ export function StaffSetupPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-card">
+    <div className="flex min-h-screen min-h-[100dvh] items-center justify-center bg-slate-50 px-4 py-8">
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-card sm:p-8">
         <div className="mb-6 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-purple-500 shadow-glow">
             <ShieldCheck className="h-6 w-6 text-white" />

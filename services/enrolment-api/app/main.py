@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -48,6 +49,28 @@ settings = get_settings()
 security = HTTPBearer(auto_error=False)
 
 
+_LANGSMITH_FLUSH_TIMEOUT_SECONDS = 5.0
+
+
+def _check_agent_imports() -> bool:
+    """Verify agent dependencies can be imported at startup when AGENT_MODE != off."""
+    from app.services.chatbot_observability import normalized_agent_mode
+
+    if normalized_agent_mode() == "off":
+        return True
+    try:
+        import app.agent.agent  # noqa: F401
+        import app.agent.model  # noqa: F401
+        import app.agent.tools  # noqa: F401
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Agent imports unavailable (%s); falling back to legacy pipeline",
+            type(exc).__name__,
+        )
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Create tables if they do not exist
@@ -60,7 +83,44 @@ async def lifespan(_app: FastAPI):
     except Exception as exc:
         logger.warning("MinIO bucket ensure failed (will retry on upload): %s", exc)
 
+    try:
+        from app.services.chatbot_service import warmup_llm_providers
+
+        warmed = warmup_llm_providers()
+        logger.info("LLM providers warmed up: %s", ", ".join(warmed) if warmed else "none")
+    except Exception as exc:
+        logger.warning("LLM warmup skipped: %s", exc)
+
+    _check_agent_imports()
+
+    try:
+        from app.agent.memory import init_checkpointer
+
+        await init_checkpointer()
+    except Exception as exc:
+        logger.warning(
+            "Persistent checkpointer init skipped (%s); using InMemorySaver",
+            type(exc).__name__,
+        )
+
     yield
+    try:
+        from app.agent.memory import close_checkpointer
+
+        await close_checkpointer()
+    except Exception as exc:
+        logger.warning("Persistent checkpointer close failed (%s)", type(exc).__name__)
+    try:
+        from app.services.chatbot_observability import _langsmith_client
+
+        client = _langsmith_client()
+        if client is not None:
+            await asyncio.wait_for(
+                asyncio.to_thread(client.flush),
+                timeout=_LANGSMITH_FLUSH_TIMEOUT_SECONDS,
+            )
+    except Exception as exc:
+        logger.warning("LangSmith flush failed on shutdown: %s", exc)
     await engine.dispose()
 
 

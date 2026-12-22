@@ -75,7 +75,7 @@ export function NotificationPreferencesPage() {
   return (
     <AnimatedPage className="page-container max-w-2xl space-y-6">
       <FadeIn>
-        <Link to="/profile" className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-brand-600 transition">
+        <Link to="/profile" className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600">
           <ArrowLeft className="h-4 w-4" />
           Back to profile
         </Link>
@@ -164,7 +164,7 @@ export function NotificationPreferencesPage() {
       </FadeIn>
 
       <FadeIn delay={0.35}>
-        <Button onClick={save} loading={saving} className="shadow-glow">
+        <Button onClick={save} loading={saving} className="w-full shadow-glow sm:w-auto">
           Save preferences
         </Button>
       </FadeIn>
@@ -184,27 +184,30 @@ function ToggleRow({
   onChange: (v: boolean) => void;
 }) {
   return (
-    <div className="flex items-center justify-between py-4">
-      <div>
+    <div className="flex items-center justify-between gap-4 py-4">
+      <div className="min-w-0">
         <p className="text-sm font-semibold text-slate-900">{label}</p>
         <p className="text-xs text-slate-500">{description}</p>
       </div>
-      <motion.button
-        whileTap={{ scale: 0.9 }}
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 ${
-          checked ? 'bg-brand-600' : 'bg-slate-200'
-        }`}
-      >
-        <motion.span
-          layout
-          className="pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow ring-0"
-          style={{ x: checked ? 20 : 0 }}
-        />
-      </motion.button>
+      <div className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end">
+        <motion.button
+          whileTap={{ scale: 0.9 }}
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          aria-label={label}
+          onClick={() => onChange(!checked)}
+          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 ${
+            checked ? 'bg-brand-600' : 'bg-slate-200'
+          }`}
+        >
+          <motion.span
+            layout
+            className="pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow ring-0"
+            style={{ x: checked ? 20 : 0 }}
+          />
+        </motion.button>
+      </div>
     </div>
   );
 }

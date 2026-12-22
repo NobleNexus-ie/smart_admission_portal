@@ -50,7 +50,17 @@ jobs:
       - name: Install deps
         run: pip install -r services/enrolment-api/requirements.txt pytest pytest-asyncio httpx
       - name: Run tests
-        run: cd services/enrolment-api && python -m pytest tests/ -v --tb=short || echo "No tests yet"
+        env:
+          LANGSMITH_TRACING: "false"
+          OPENAI_API_KEY: dummy
+          GOOGLE_API_KEY: dummy
+        run: cd services/enrolment-api && python -m pytest tests/ -v --tb=short
+      - name: Agent eval regression gate (mocked, no live LLM)
+        env:
+          LANGSMITH_TRACING: "false"
+          OPENAI_API_KEY: dummy
+          GOOGLE_API_KEY: dummy
+        run: cd services/enrolment-api && python -m evals.agent_eval --report evals/out/shadow_report.json --check-baseline evals/baselines/agent_mocked_baseline.json
 
   build:
     runs-on: ubuntu-latest

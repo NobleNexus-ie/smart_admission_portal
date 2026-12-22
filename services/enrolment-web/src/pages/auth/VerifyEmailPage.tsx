@@ -17,7 +17,7 @@ export function VerifyEmailPage() {
 
   if (!token) {
     return (
-      <div className="flex min-h-screen items-center justify-center px-4">
+      <div className="flex min-h-screen min-h-[100dvh] items-center justify-center overflow-x-clip px-4 py-8">
         <motion.div
           initial={{ opacity: 0, scale: 0.95 }}
           animate={{ opacity: 1, scale: 1 }}
@@ -51,7 +51,7 @@ export function VerifyEmailPage() {
   const success = verify.isSuccess;
 
   return (
-    <div className="flex min-h-screen items-center justify-center px-4">
+    <div className="flex min-h-screen min-h-[100dvh] items-center justify-center overflow-x-clip px-4 py-8">
       <motion.div
         initial={{ opacity: 0, scale: 0.95 }}
         animate={{ opacity: 1, scale: 1 }}

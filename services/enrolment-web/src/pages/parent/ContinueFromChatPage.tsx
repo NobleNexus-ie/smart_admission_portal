@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
+import { Dropdown } from '@/components/ui/Dropdown';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { DocumentUpload } from '@/components/forms/DocumentUpload';
@@ -289,7 +290,7 @@ export function ContinueFromChatPage() {
     <AnimatedPage className="page-container max-w-3xl space-y-6">
       <Link
         to="/enrolment/chatbot"
-        className="inline-flex items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
+        className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
       >
         <ArrowLeft className="h-4 w-4" />
         Back to chat
@@ -304,36 +305,41 @@ export function ContinueFromChatPage() {
       </FadeIn>
 
       <FadeIn delay={0.1}>
-        <div className="flex items-center justify-between gap-2">
-          {STEPS.map((s, i) => (
-            <div key={s.id} className="flex flex-1 items-center gap-2">
-              <div
-                className={cn(
-                  'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold',
-                  step > s.id
-                    ? 'bg-brand-700 text-white'
-                    : step === s.id
-                      ? 'bg-brand-100 text-brand-800 ring-2 ring-brand-600'
-                      : 'bg-slate-100 text-slate-500',
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            {STEPS.map((s, i) => (
+              <div key={s.id} className="flex flex-1 items-center gap-2 last:flex-none sm:last:flex-1">
+                <div
+                  className={cn(
+                    'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm font-semibold',
+                    step > s.id
+                      ? 'bg-brand-700 text-white'
+                      : step === s.id
+                        ? 'bg-brand-100 text-brand-800 ring-2 ring-brand-600'
+                        : 'bg-slate-100 text-slate-500',
+                  )}
+                >
+                  {step > s.id ? <Check className="h-4 w-4" /> : s.id}
+                </div>
+                <span
+                  className={cn(
+                    'hidden text-sm sm:inline',
+                    step === s.id
+                      ? 'font-medium text-slate-900'
+                      : 'text-slate-500',
+                  )}
+                >
+                  {s.title}
+                </span>
+                {i < STEPS.length - 1 && (
+                  <div className="mx-1 h-px flex-1 bg-slate-200 sm:mx-2" />
                 )}
-              >
-                {step > s.id ? <Check className="h-4 w-4" /> : s.id}
               </div>
-              <span
-                className={cn(
-                  'hidden text-sm sm:inline',
-                  step === s.id
-                    ? 'font-medium text-slate-900'
-                    : 'text-slate-500',
-                )}
-              >
-                {s.title}
-              </span>
-              {i < STEPS.length - 1 && (
-                <div className="mx-2 hidden h-px flex-1 bg-slate-200 sm:block" />
-              )}
-            </div>
-          ))}
+            ))}
+          </div>
+          <p className="text-xs font-medium text-slate-600 sm:hidden">
+            Step {step} of {STEPS.length}: {STEPS[step - 1]?.title}
+          </p>
         </div>
       </FadeIn>
 
@@ -404,7 +410,7 @@ export function ContinueFromChatPage() {
                 step={0.01}
                 {...register('previous_marks')}
               />
-              <div />
+              <div className="hidden sm:block" />
               <Input
                 label="Emergency contact name"
                 required
@@ -420,14 +426,14 @@ export function ContinueFromChatPage() {
               <div className="sm:col-span-2">
                 <label className="field-label">Special needs</label>
                 <textarea
-                  className="min-h-[80px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  className="min-h-[88px] w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
                   {...register('special_needs')}
                 />
               </div>
               <div className="sm:col-span-2">
                 <label className="field-label">Medical conditions</label>
                 <textarea
-                  className="min-h-[80px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  className="min-h-[88px] w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
                   {...register('medical_conditions')}
                 />
               </div>
@@ -454,27 +460,25 @@ export function ContinueFromChatPage() {
 
               <div className="grid gap-2 sm:grid-cols-2">
                 <div className="relative">
-                  <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Search by name..."
                     value={schoolSearch}
                     onChange={(e) => setSchoolSearch(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-8 pr-3 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-base shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20 sm:text-sm"
                   />
                 </div>
-                <select
+                <Dropdown
+                  size="sm"
+                  ariaLabel="Filter by board"
                   value={schoolFilterBoard}
-                  onChange={(e) => setSchoolFilterBoard(e.target.value)}
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs shadow-sm transition focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
-                >
-                  <option value="">All boards</option>
-                  {SCHOOL_BOARDS.map((b) => (
-                    <option key={b} value={b}>
-                      {b}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setSchoolFilterBoard}
+                  options={[
+                    { value: '', label: 'All boards' },
+                    ...SCHOOL_BOARDS.map((b) => ({ value: b, label: b })),
+                  ]}
+                />
               </div>
 
               {schoolsLoading ? (
@@ -491,7 +495,7 @@ export function ContinueFromChatPage() {
                     return (
                       <label
                         key={school.id}
-                        className={`flex items-center gap-3 rounded-lg border p-3 transition ${
+                        className={`flex min-h-[44px] flex-wrap items-center gap-3 rounded-xl border p-3 transition sm:flex-nowrap ${
                           isAlreadyApplied
                             ? 'cursor-not-allowed border-slate-200 bg-slate-50 opacity-60'
                             : isSelected
@@ -504,13 +508,13 @@ export function ContinueFromChatPage() {
                           checked={isSelected}
                           disabled={isAlreadyApplied}
                           onChange={() => toggleSchool(school.id)}
-                          className="h-4 w-4 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
+                          className="h-5 w-5 shrink-0 rounded text-brand-600 focus:ring-brand-500 disabled:opacity-50"
                         />
-                        <div className="flex-1">
-                          <p className="text-xs font-medium text-slate-900">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words text-xs font-medium text-slate-900">
                             {school.name}
                           </p>
-                          <p className="text-[10px] text-slate-500">
+                          <p className="text-[11px] text-slate-500">
                             {school.board} &middot; {school.area}, {school.city}
                           </p>
                         </div>

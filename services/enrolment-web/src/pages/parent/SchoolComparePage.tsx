@@ -81,7 +81,7 @@ export function SchoolComparePage() {
   return (
     <AnimatedPage className="page-container space-y-6">
       <FadeIn>
-        <Link to="/enrolment" className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-brand-600 transition">
+        <Link to="/enrolment" className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600">
           <ArrowLeft className="h-4 w-4" />
           Back to schools
         </Link>
@@ -89,7 +89,7 @@ export function SchoolComparePage() {
 
       <FadeIn delay={0.1}>
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl gradient-bg shadow-glow">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl gradient-bg shadow-glow">
             <GitCompareArrows className="h-5 w-5 text-white" />
           </div>
           <div>
@@ -100,14 +100,40 @@ export function SchoolComparePage() {
       </FadeIn>
 
       <FadeIn delay={0.2}>
-        <div className="overflow-x-auto rounded-2xl border border-slate-200/60 bg-white/80 shadow-card backdrop-blur-sm">
+        {/* Mobile stacked comparison cards (<768px) */}
+        <div className="space-y-4 md:hidden">
+          {schools.map((s) => (
+            <div
+              key={s.id}
+              className="rounded-2xl border border-slate-200/60 bg-white/85 p-4 shadow-card backdrop-blur-sm"
+            >
+              <Link
+                to={`/enrolment/schools/${s.id}`}
+                className="inline-flex min-h-[44px] items-center font-display text-lg font-semibold text-brand-600 transition hover:text-brand-700"
+              >
+                {s.name}
+              </Link>
+              <dl className="mt-3 divide-y divide-slate-100 text-sm">
+                {ROWS.map((row) => (
+                  <div key={row.label} className="grid grid-cols-[120px_1fr] gap-2 py-2.5 first:pt-0 last:pb-0">
+                    <dt className="font-medium text-slate-500">{row.label}</dt>
+                    <dd className="min-w-0 break-words text-slate-800">{row.accessor(s)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          ))}
+        </div>
+
+        {/* Desktop / tablet comparison table (>=768px) */}
+        <div className="hidden w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200/60 bg-white/80 shadow-card backdrop-blur-sm md:block">
           <table className="w-full min-w-[600px] text-sm">
             <thead>
               <tr className="border-b border-slate-200/60">
-                <th className="px-5 py-4 text-left font-medium text-slate-500">Feature</th>
+                <th className="sticky left-0 z-10 bg-white/95 px-5 py-4 text-left font-medium text-slate-500">Feature</th>
                 {schools.map((s) => (
                   <th key={s.id} className="px-5 py-4 text-left">
-                    <Link to={`/enrolment/schools/${s.id}`} className="font-display font-semibold text-brand-600 hover:text-brand-700 transition">
+                    <Link to={`/enrolment/schools/${s.id}`} className="font-display font-semibold text-brand-600 transition hover:text-brand-700">
                       {s.name}
                     </Link>
                   </th>
@@ -121,11 +147,11 @@ export function SchoolComparePage() {
                   initial={{ opacity: 0, x: -8 }}
                   animate={{ opacity: 1, x: 0 }}
                   transition={{ delay: 0.25 + i * 0.04 }}
-                  className="border-b border-slate-100/60 last:border-0 hover:bg-brand-50/30 transition"
+                  className="border-b border-slate-100/60 transition last:border-0 hover:bg-brand-50/30"
                 >
-                  <td className="px-5 py-3.5 font-medium text-slate-600">{row.label}</td>
+                  <td className="sticky left-0 z-10 bg-white/95 px-5 py-3.5 font-medium text-slate-600">{row.label}</td>
                   {schools.map((s) => (
-                    <td key={s.id} className="px-5 py-3.5 text-slate-800">{row.accessor(s)}</td>
+                    <td key={s.id} className="break-words px-5 py-3.5 text-slate-800">{row.accessor(s)}</td>
                   ))}
                 </motion.tr>
               ))}

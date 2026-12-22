@@ -1,0 +1,33 @@
+{
+  "total_cases": 39,
+  "pass_counts": {
+    "agent-v1": {
+      "fallback_stage_order": 39,
+      "field_match": 39,
+      "hard_gate_no_invalid_overwrite": 39,
+      "hard_gate_no_invalid_persistence": 39,
+      "hard_gate_no_mandatory_bypass": 39,
+      "invalid_correction_preservation": 39,
+      "limit_hit_rollback": 39,
+      "mandatory_completion": 39,
+      "next_action_topic": 39,
+      "persistence_delta": 39,
+      "persistence_via_commit_gate": 39,
+      "tool_allowlist": 39,
+      "tool_call_budget": 39,
+      "validation_decision_reason": 39
+    },
+    "pipeline-v1": {
+      "fallback_stage_order": 39,
+      "field_match": 39,
+      "hard_gate_no_invalid_overwrite": 39,
+      "hard_gate_no_invalid_persistence": 39,
+      "hard_gate_no_mandatory_bypass": 39,
+      "invalid_correction_preservation": 39,
+      "mandatory_completion": 39,
+      "next_action_topic": 39,
+      "persistence_delta": 39,
+      "validation_decision_reason": 39
+    }
+  }
+}

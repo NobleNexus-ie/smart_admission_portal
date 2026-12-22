@@ -94,19 +94,19 @@ export function StaffMembersPage() {
   return (
     <AnimatedPage className="page-container max-w-3xl">
       <FadeIn>
-        <div className="mb-8 flex items-start justify-between">
+        <div className="mb-8 flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl gradient-bg shadow-glow">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl gradient-bg shadow-glow">
               <Users className="h-5 w-5 text-white" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h1 className="section-title">Staff Members</h1>
               <p className="mt-0.5 text-sm text-slate-500">
                 Manage who has access to your school's applications
               </p>
             </div>
           </div>
-          <Button onClick={() => setShowInvite(true)} className="shadow-glow">
+          <Button onClick={() => setShowInvite(true)} className="w-full shadow-glow sm:w-auto">
             <Plus className="h-4 w-4" />
             Invite staff
           </Button>
@@ -133,19 +133,19 @@ export function StaffMembersPage() {
             const RoleIcon = roleInfo.icon;
             return (
               <StaggerItem key={member.id}>
-                <div className="flex items-center justify-between rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft transition hover:shadow-card">
-                  <div className="flex items-center gap-4">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-full bg-brand-50 text-brand-600">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft transition hover:shadow-card sm:flex-nowrap">
+                  <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-brand-50 text-brand-600">
                       <RoleIcon className="h-5 w-5" />
                     </div>
-                    <div>
-                      <p className="text-sm font-semibold text-slate-900">
+                    <div className="min-w-0">
+                      <p className="break-words text-sm font-semibold text-slate-900">
                         {member.name}
                       </p>
-                      <p className="text-xs text-slate-500">{member.email}</p>
+                      <p className="break-all text-xs text-slate-500">{member.email}</p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-3">
+                  <div className="flex shrink-0 items-center gap-2 sm:gap-3">
                     <span
                       className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${roleInfo.color}`}
                     >
@@ -153,9 +153,11 @@ export function StaffMembersPage() {
                     </span>
                     {member.role !== 'school_admin' && (
                       <button
+                        type="button"
                         onClick={() => setRemoveTarget(member)}
-                        className="rounded-lg p-1.5 text-slate-400 transition hover:bg-red-50 hover:text-red-500"
+                        className="inline-flex h-11 w-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-400 transition hover:bg-red-50 hover:text-red-500"
                         title="Remove staff member"
+                        aria-label={`Remove ${member.name}`}
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>

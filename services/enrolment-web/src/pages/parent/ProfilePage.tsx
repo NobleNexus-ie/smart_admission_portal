@@ -23,15 +23,15 @@ export function ProfilePage() {
   return (
     <AnimatedPage className="page-container max-w-3xl space-y-6">
       <FadeIn>
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h1 className="section-title">{t('profile.title')}</h1>
             <p className="mt-1 text-sm text-slate-500">
               {t('profile.completeMessage')}
             </p>
           </div>
-          <Link to="/profile/notifications">
-            <Button variant="outline" size="sm">
+          <Link to="/profile/notifications" className="w-full sm:w-auto">
+            <Button variant="outline" size="sm" className="w-full sm:w-auto">
               <Bell className="h-4 w-4" />
               {t('profile.notifications')}
             </Button>

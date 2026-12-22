@@ -26,10 +26,12 @@ class Base(DeclarativeBase):
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    from app.services.chatbot_observability import trace_commit
+
     async with AsyncSessionLocal() as session:
         try:
             yield session
-            await session.commit()
+            await trace_commit(session)
         except Exception:
             await session.rollback()
             raise

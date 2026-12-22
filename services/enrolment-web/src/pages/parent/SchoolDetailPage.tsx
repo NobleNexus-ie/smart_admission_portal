@@ -29,7 +29,7 @@ export function SchoolDetailPage() {
     <AnimatedPage className="page-container max-w-3xl space-y-6">
       <Link
         to="/enrolment"
-        className="inline-flex items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
+        className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
       >
         <ArrowLeft className="h-4 w-4" />
         Back to search
@@ -38,8 +38,8 @@ export function SchoolDetailPage() {
       <FadeIn delay={0.1}>
         <div className="glass-card sm:!p-8">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-            <div>
-              <h1 className="font-display text-3xl font-bold text-slate-900">
+            <div className="min-w-0">
+              <h1 className="break-words font-display text-2xl font-bold text-slate-900 sm:text-3xl">
                 {school.name}
               </h1>
               <p className="mt-1 text-slate-500">{school.board}</p>
@@ -51,11 +51,11 @@ export function SchoolDetailPage() {
               </div>
             </div>
             {accepting ? (
-              <Link to={`/enrolment/apply/${school.id}`}>
-                <Button size="lg" className="shadow-glow">Apply now</Button>
+              <Link to={`/enrolment/apply/${school.id}`} className="w-full shrink-0 sm:w-auto">
+                <Button size="lg" className="w-full shadow-glow sm:w-auto">Apply now</Button>
               </Link>
             ) : (
-              <Button size="lg" disabled variant="secondary">
+              <Button size="lg" disabled variant="secondary" className="w-full shrink-0 sm:w-auto">
                 Not Accepting
               </Button>
             )}
@@ -68,35 +68,35 @@ export function SchoolDetailPage() {
           )}
 
           <dl className="mt-8 grid gap-4 sm:grid-cols-2">
-            <div className="flex gap-3 text-sm">
+            <div className="flex min-w-0 gap-3 text-sm">
               <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-50">
                 <MapPin className="h-4 w-4 text-brand-500" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <dt className="text-slate-400">Address</dt>
-                <dd className="font-medium text-slate-800">
+                <dd className="break-words font-medium text-slate-800">
                   {[school.address, school.area, school.city, school.state]
                     .filter(Boolean)
                     .join(', ')}
                 </dd>
               </div>
             </div>
-            <div className="flex gap-3 text-sm">
+            <div className="flex min-w-0 gap-3 text-sm">
               <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-50">
                 <Phone className="h-4 w-4 text-brand-500" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <dt className="text-slate-400">Phone</dt>
-                <dd className="font-medium text-slate-800">{school.phone || '—'}</dd>
+                <dd className="break-words font-medium text-slate-800">{school.phone || '—'}</dd>
               </div>
             </div>
-            <div className="flex gap-3 text-sm">
+            <div className="flex min-w-0 gap-3 text-sm">
               <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-50">
                 <Mail className="h-4 w-4 text-brand-500" />
               </span>
-              <div>
+              <div className="min-w-0">
                 <dt className="text-slate-400">Email</dt>
-                <dd className="font-medium text-slate-800">{school.contact_email || '—'}</dd>
+                <dd className="break-all font-medium text-slate-800">{school.contact_email || '—'}</dd>
               </div>
             </div>
           </dl>

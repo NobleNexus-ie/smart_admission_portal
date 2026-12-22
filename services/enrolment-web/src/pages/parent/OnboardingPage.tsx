@@ -74,7 +74,7 @@ export function OnboardingPage() {
   const current = STEPS[step];
 
   return (
-    <div className="flex min-h-[calc(100vh-4rem)] items-center justify-center px-4">
+    <div className="flex min-h-full items-center justify-center px-4 py-8">
       <div className="w-full max-w-lg">
         {/* Step indicators */}
         <div className="mb-8 flex justify-center gap-2">
@@ -137,7 +137,7 @@ export function OnboardingPage() {
                     <button
                       type="button"
                       onClick={next}
-                      className="text-sm text-slate-400 transition hover:text-slate-600"
+                      className="inline-flex min-h-[44px] items-center px-4 text-sm text-slate-400 transition hover:text-slate-600"
                     >
                       Skip for now
                     </button>

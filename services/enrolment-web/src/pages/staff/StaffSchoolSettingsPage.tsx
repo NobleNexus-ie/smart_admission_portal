@@ -99,7 +99,7 @@ export function StaffSchoolSettingsPage() {
     <AnimatedPage className="page-container max-w-3xl">
       <FadeIn>
         <div className="mb-8">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl gradient-bg shadow-glow">
               <School className="h-5 w-5 text-white" />
             </div>
@@ -127,7 +127,7 @@ export function StaffSchoolSettingsPage() {
 
       <FadeIn delay={0.1}>
         <form onSubmit={handleSave} className="space-y-6">
-          <section className="rounded-xl border border-slate-200/80 bg-white/90 p-6 shadow-soft">
+          <section className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft sm:p-6">
             <h2 className="font-display text-lg font-semibold text-slate-900">
               Basic Information
             </h2>
@@ -167,7 +167,7 @@ export function StaffSchoolSettingsPage() {
             </div>
           </section>
 
-          <section className="rounded-xl border border-slate-200/80 bg-white/90 p-6 shadow-soft">
+          <section className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft sm:p-6">
             <h2 className="font-display text-lg font-semibold text-slate-900">
               Location
             </h2>
@@ -201,7 +201,7 @@ export function StaffSchoolSettingsPage() {
             </div>
           </section>
 
-          <section className="rounded-xl border border-slate-200/80 bg-white/90 p-6 shadow-soft">
+          <section className="rounded-xl border border-slate-200/80 bg-white/90 p-4 shadow-soft sm:p-6">
             <h2 className="font-display text-lg font-semibold text-slate-900">
               Details
             </h2>
@@ -209,7 +209,7 @@ export function StaffSchoolSettingsPage() {
               <div>
                 <label className="field-label">Description</label>
                 <textarea
-                  className="min-h-[100px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  className="min-h-[100px] w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base focus:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500/20"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                 />
@@ -229,7 +229,7 @@ export function StaffSchoolSettingsPage() {
             </div>
           </section>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <Button type="submit" loading={saving}>
               <Save className="h-4 w-4" />
               Save changes

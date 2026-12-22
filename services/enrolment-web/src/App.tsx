@@ -3,6 +3,9 @@ import { Routes, Route, Navigate } from 'react-router-dom';
 
 import { ParentAuthGuard, ParentLayout } from '@/components/layout/ParentLayout';
 import { StaffAuthGuard, StaffLayout } from '@/components/layout/StaffLayout';
+import { NatureThemeProvider } from '@/components/theme/NatureThemeContext';
+import { NatureBackdrop } from '@/components/theme/NatureBackdrop';
+import { NatureCursorTrail } from '@/components/theme/NatureCursorTrail';
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
   state = { hasError: false };
@@ -23,7 +26,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
             </p>
             <button
               onClick={() => { this.setState({ hasError: false }); window.location.href = '/'; }}
-              className="mt-5 rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700"
+              className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700"
             >
               Go to Home
             </button>
@@ -71,7 +74,10 @@ import { StaffSetupPage } from '@/pages/staff/StaffSetupPage';
 export function App() {
   return (
     <ErrorBoundary>
-    <Routes>
+      <NatureThemeProvider>
+        <NatureBackdrop />
+        <div className="relative z-10 min-h-screen min-h-[100dvh] max-w-full overflow-x-clip">
+          <Routes>
       {/* Public */}
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginPage />} />
@@ -125,7 +131,10 @@ export function App() {
 
       {/* Fallback */}
       <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+          </Routes>
+        </div>
+        <NatureCursorTrail />
+      </NatureThemeProvider>
     </ErrorBoundary>
   );
 }

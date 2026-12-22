@@ -86,7 +86,7 @@ export function RespondInfoPage() {
     <AnimatedPage className="page-container max-w-2xl space-y-6">
       <Link
         to={`/enrolment/applications/${app.id}`}
-        className="inline-flex items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
+        className="inline-flex min-h-[44px] items-center gap-1 text-sm text-slate-500 transition hover:text-brand-600"
       >
         <ArrowLeft className="h-4 w-4" />
         Back to application
@@ -145,7 +145,7 @@ export function RespondInfoPage() {
           <div>
             <label className="field-label">Message (optional)</label>
             <textarea
-              className="min-h-[80px] w-full rounded-xl border border-slate-200 bg-white/80 px-3.5 py-2.5 text-sm shadow-sm backdrop-blur-sm placeholder:text-slate-400 transition-all focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
+              className="min-h-[88px] w-full rounded-xl border border-slate-200 bg-white/80 px-3.5 py-2.5 text-base shadow-sm backdrop-blur-sm placeholder:text-slate-400 transition-all focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-400/20"
               value={message}
               onChange={(e) => setMessage(e.target.value)}
             />
@@ -161,7 +161,7 @@ export function RespondInfoPage() {
             </motion.p>
           )}
 
-          <Button type="submit" loading={respond.isPending} className="shadow-glow">
+          <Button type="submit" loading={respond.isPending} className="w-full shadow-glow sm:w-auto">
             Submit response
           </Button>
         </form>

@@ -42,7 +42,7 @@ export function ForgotPasswordPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center px-4 py-12">
+    <div className="flex min-h-screen min-h-[100dvh] items-center justify-center overflow-x-clip px-4 py-8 sm:py-12">
       <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden>
         <div className="absolute -left-40 -top-40 h-[500px] w-[500px] rounded-full bg-brand-100/50 blur-3xl" />
         <div className="absolute -right-40 bottom-0 h-[400px] w-[400px] rounded-full bg-purple-100/40 blur-3xl" />
@@ -58,7 +58,7 @@ export function ForgotPasswordPage() {
             <div className="flex h-10 w-10 items-center justify-center rounded-xl gradient-bg shadow-glow">
               <KeyRound className="h-5 w-5 text-white" />
             </div>
-            <h1 className="font-display text-3xl font-bold text-slate-900">Reset password</h1>
+            <h1 className="font-display text-2xl font-bold text-slate-900 sm:text-3xl">Reset password</h1>
           </div>
           <p className="mt-2 text-sm text-slate-500">
             Enter your email and we&apos;ll send a reset link.
@@ -101,9 +101,9 @@ export function ForgotPasswordPage() {
         )}
 
         <FadeIn delay={0.3}>
-          <p className="mt-6 text-center text-sm text-slate-500">
+          <p className="mt-4 text-center text-sm text-slate-500">
             Remember your password?{' '}
-            <Link to="/login" className="font-medium text-brand-600 hover:text-brand-700 transition">
+            <Link to="/login" className="inline-flex min-h-[44px] items-center px-1 font-medium text-brand-600 transition hover:text-brand-700">
               Sign in
             </Link>
           </p>
