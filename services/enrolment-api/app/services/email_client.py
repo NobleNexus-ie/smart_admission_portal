@@ -1,12 +1,13 @@
-"""SMTP email client (Mailpit locally; Resend-compatible interface)."""
+"""Resend HTTPS API email client."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
+import os
+from typing import Any
 
-import aiosmtplib
+import resend
 
 from app.config import get_settings
 
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class EmailClient:
-    """Resend-compatible send interface over SMTP."""
+    """Outbound email client backed by the Resend HTTPS API."""
 
     async def send(
         self,
@@ -24,29 +25,35 @@ class EmailClient:
         html: str,
         text: str | None = None,
     ) -> str | None:
-        """Send email via SMTP. Returns a message id-like string on success."""
+        """Send email via Resend HTTPS API. Returns a message id-like string on success."""
         settings = get_settings()
-        msg = MIMEMultipart("alternative")
-        msg["From"] = settings.EMAIL_FROM
-        msg["To"] = to
-        msg["Subject"] = subject
+        api_key = (settings.RESEND_API_KEY or os.getenv("RESEND_API_KEY", "")).strip()
+        from_email = (settings.EMAIL_FROM or "onboarding@resend.dev").strip()
+
+        if not api_key:
+            exc = RuntimeError("RESEND_API_KEY is not configured")
+            logger.error("Failed to send email to %s: %s", to, exc)
+            raise exc
+
+        resend.api_key = api_key
+        params: dict[str, Any] = {
+            "from": from_email,
+            "to": [to],
+            "subject": subject,
+            "html": html,
+        }
         if text:
-            msg.attach(MIMEText(text, "plain"))
-        msg.attach(MIMEText(html, "html"))
+            params["text"] = text
 
         try:
-            response = await aiosmtplib.send(
-                msg,
-                hostname=settings.SMTP_HOST,
-                port=settings.SMTP_PORT,
-                start_tls=False,
-            )
-            # aiosmtplib returns (response_dict, message_id) or similar
+            response = await asyncio.to_thread(resend.Emails.send, params)
             message_id = None
-            if isinstance(response, tuple) and len(response) >= 2:
-                message_id = str(response[1]) if response[1] else None
+            if isinstance(response, dict):
+                message_id = str(response["id"]) if response.get("id") else None
+            elif hasattr(response, "id") and response.id:
+                message_id = str(response.id)
             logger.info("Email sent to %s subject=%s", to, subject)
-            return message_id or f"smtp-{to}"
+            return message_id or f"resend-{to}"
         except Exception as exc:
             logger.error("Failed to send email to %s: %s", to, exc)
             raise
