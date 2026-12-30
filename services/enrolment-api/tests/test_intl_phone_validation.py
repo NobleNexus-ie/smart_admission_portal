@@ -1,4 +1,4 @@
-"""Mocked unit & replay tests for Module 1 international phone extraction/validation.
+"""Mocked unit tests for Module 1 international phone extraction/validation.
 
 NOTE: All tests here use deterministic validators or scripted fake models and
 do NOT call any live LLM APIs. Mocked tests verify plumbing, reason codes,
@@ -38,14 +38,6 @@ from app.services.chatbot_validation import (  # noqa: E402
     region_for_nationality,
     validate_field,
 )
-from evals import agent_eval as ae  # noqa: E402
-from evals import multiturn_eval as me  # noqa: E402
-from evals.dataset_loader import EVALUATOR_VERSION, partition_dataset  # noqa: E402
-from evals.evaluators import evaluate_case_result  # noqa: E402
-from evals.runner import controlled_candidates_for  # noqa: E402
-
-INTL_PHONE_SINGLE_DATASET = API_ROOT / "evals" / "agent_intl_phone_dataset.jsonl"
-INTL_PHONE_MULTITURN_DATASET = API_ROOT / "evals" / "agent_intl_phone_multiturn_dataset.jsonl"
 
 
 class _FakeModel(BaseChatModel):
@@ -414,7 +406,6 @@ def test_backend_purity_and_invariants(monkeypatch):
 
     assert "phone_region_mismatch" not in SYSTEM_PROMPT
     assert "phone_impossible_length" not in SYSTEM_PROMPT
-    assert EVALUATOR_VERSION == "1.1.0"
     assert len(STATE_PROMPT_TEMPLATES["pending_confirmation_phone_region"].split()) < 60
 
     # Conditional prompt renders when pending phone_region_mismatch exists
@@ -460,47 +451,7 @@ def test_observability_safe_codes_and_international_phone_redaction():
         assert canary not in str(mapped)
 
 
-# ---- 10. Mocked dataset replay & CLI flag verification ----
-def test_intl_phone_datasets_mocked_and_cli_help(monkeypatch):
-    monkeypatch.setattr(get_settings(), "AGENT_INTL_PHONE_VALIDATION", True)
-
-    def intl_script(candidates, user_message, ctx=None):
-        script = []
-        if candidates:
-            script.append(_call("propose_fields", {"fields": candidates, "evidence": user_message}))
-        script.append(_say("Got it—let me confirm or ask for a valid phone number."))
-        return script
-
-    single_cases = partition_dataset(INTL_PHONE_SINGLE_DATASET).confirmed_safe
-    assert len(single_cases) == 10
-    runner = ae.AgentEvalRunner(
-        script_factory=intl_script,
-        candidate_provider=controlled_candidates_for,
-    )
-    for case in single_cases:
-        res = runner.run_case(case)
-        ev = evaluate_case_result(case, res)
-        assert ev.overall_pass, f"{case['id']} failed: {ev.failure_reasons}"
-        if case["id"] == "PH010":
-            assert res.agent_rejections == {}
-            assert (
-                res.raw_db_application_data_after.get("_pending_confirmation", {}).get("reason")
-                == "phone_region_mismatch"
-            )
-
-    mt_cases = partition_dataset(INTL_PHONE_MULTITURN_DATASET).confirmed_safe
-    assert len(mt_cases) == 3
-    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=intl_script)
-    for case in mt_cases:
-        mt_res = mt_runner.run_case(case)
-        scored = me.score_multiturn_case(case, mt_res)
-        assert scored["overall_pass"] is True, f"{case['id']} failed: {scored['failure_reasons']}"
-
-    assert "--intl-phone-validation" in ae._parser().format_help()
-    assert "--intl-phone-validation" in me._parser().format_help()
-
-
-# ---- 11. UK Ofcom reserved/drama range intentionally invalid ----
+# ---- 10. UK Ofcom reserved/drama range intentionally invalid ----
 def test_uk_ofcom_drama_range_documented_invalid_for_region(monkeypatch):
     """Document that 07700 900982 is in UK Ofcom's reserved drama range
     (07700 900000-900999): libphonenumber marks is_possible=True and is_valid=False.

@@ -22,7 +22,7 @@ export const parentsApi = {
   uploadIdProof: async (file: File) => {
     const form = new FormData();
     form.append('file', file);
-    const { data } = await apiClient.post<{ id_proof_url: string }>(
+    const { data } = await apiClient.post<ParentProfile>(
       '/parents/profile/id-proof',
       form,
     );

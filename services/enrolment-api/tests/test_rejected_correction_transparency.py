@@ -12,7 +12,7 @@ API_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(API_ROOT))
 
 from app.services import chatbot_service, chatbot_validation
-from tests.test_parent_chatbot_dataset import ChatDB, ChatSession, make_api
+from tests.chatbot_test_helpers import ChatDB, ChatSession, make_api
 
 
 def _mock_clock(monkeypatch, dt_utc: datetime) -> None:

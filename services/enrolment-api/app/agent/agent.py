@@ -35,6 +35,7 @@ from app.services.chatbot_observability import (
     normalized_agent_mode,
     resolve_model_name,
 )
+from app.services.prompt_registry import get_prompt_text
 
 logger = logging.getLogger(__name__)
 
@@ -206,8 +207,9 @@ def _state_prompt(ctx: AgentContext):
     def _prompt(request) -> str:
         snap = _state_snapshot(ctx)
         next_field = snap["next_field"]
+        base_system_prompt = get_prompt_text("vedaacademy-agent-system", SYSTEM_PROMPT)
         parts = [
-            SYSTEM_PROMPT,
+            base_system_prompt,
             "",
             STATE_PROMPT_TEMPLATES["header_topic"].format(topic=snap["topic"]),
             STATE_PROMPT_TEMPLATES["header_missing_topic"].format(

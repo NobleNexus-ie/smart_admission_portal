@@ -22,7 +22,7 @@ export function ParentAuthGuard({ children }: { children: React.ReactNode }) {
 
 export function ParentLayout() {
   const { logout, parentUser } = useAuth();
-  const { profile, isLoading, isComplete } = useProfile();
+  const { profile, isLoading, isError, refetch, isComplete } = useProfile();
   const location = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const hamburgerRef = useRef<HTMLButtonElement>(null);
@@ -39,7 +39,25 @@ export function ParentLayout() {
 
   const allowedIncomplete = ['/profile', '/profile/children', '/profile/notifications', '/onboarding'];
   const isAllowedPage = allowedIncomplete.some((p) => location.pathname.startsWith(p));
-  if (profile && !isComplete && !isAllowedPage) {
+  if (isError && !isAllowedPage) {
+    return (
+      <div className="flex min-h-screen min-h-[100dvh] items-center justify-center px-4">
+        <div className="max-w-sm rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-sm">
+          <p className="text-sm font-medium text-slate-800">
+            Could not verify your profile.
+          </p>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="mt-4 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-brand-600 px-5 py-2 text-sm font-medium text-white transition hover:bg-brand-700"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (!isComplete && !isAllowedPage) {
     return <Navigate to="/onboarding" replace />;
   }
 

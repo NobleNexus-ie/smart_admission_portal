@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from app.deps import DbSession, get_current_staff
+from app.services.prompt_registry import get_prompt_text
 
 router = APIRouter(prefix="/ai", tags=["ai-assist"])
 
@@ -37,6 +38,13 @@ IMPROVE_PROMPTS = {
 }
 
 
+IMPROVE_PROMPT_NAMES: dict[str, str] = {
+    "info_request": "vedaacademy-staff-improve-info",
+    "rejection": "vedaacademy-staff-improve-rejection",
+    "general": "vedaacademy-staff-improve-general",
+}
+
+
 @router.post("/improve-text", response_model=ImproveTextResponse)
 async def improve_text(
     body: ImproveTextRequest,
@@ -46,7 +54,11 @@ async def improve_text(
     from app.config import get_settings
 
     settings = get_settings()
-    system_prompt = IMPROVE_PROMPTS.get(body.context, IMPROVE_PROMPTS["general"])
+    context_key = body.context if body.context in IMPROVE_PROMPTS else "general"
+    system_prompt = get_prompt_text(
+        IMPROVE_PROMPT_NAMES[context_key],
+        IMPROVE_PROMPTS[context_key],
+    )
 
     # Try OpenAI first (gpt-4o-mini)
     if settings.OPENAI_API_KEY:

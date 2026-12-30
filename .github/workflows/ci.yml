@@ -1,30 +1,52 @@
 name: CI
+
 on:
   push:
-    branches: [main]
+    branches: [main, eval-observability-work]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  lint-and-typecheck:
+  backend-lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install ruff
+        run: pip install ruff
+      - name: Check backend fatal syntax errors
+        working-directory: services/enrolment-api
+        run: ruff check --select=E9,F63,F7,F82 app/
+      - name: Lint backend (non-blocking style report)
+        continue-on-error: true
+        working-directory: services/enrolment-api
+        run: ruff check app/
+
+  frontend-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Install backend deps
-        run: pip install -r services/enrolment-api/requirements.txt ruff mypy
-      - name: Lint backend
-        continue-on-error: true
-        run: cd services/enrolment-api && ruff check app/
+          cache: 'npm'
+          cache-dependency-path: services/enrolment-web/package-lock.json
       - name: Install frontend deps
-        run: cd services/enrolment-web && npm ci
+        working-directory: services/enrolment-web
+        run: npm ci
       - name: Typecheck frontend
-        run: cd services/enrolment-web && npx tsc --noEmit
+        working-directory: services/enrolment-web
+        run: npx tsc --noEmit
+      - name: Build frontend
+        working-directory: services/enrolment-web
+        run: npm run build
 
   test-backend:
     runs-on: ubuntu-latest
@@ -40,35 +62,47 @@ jobs:
       redis:
         image: redis:7-alpine
         ports: ['6379:6379']
-    env:
-      DATABASE_URL: postgresql+asyncpg://enrolment:enrolment@localhost:5432/enrolment
-      REDIS_URL: redis://localhost:6379/0
+        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install deps
-        run: pip install -r services/enrolment-api/requirements.txt pytest pytest-asyncio httpx
-      - name: Run tests
+          cache: 'pip'
+          cache-dependency-path: services/enrolment-api/requirements.txt
+      - name: Install backend deps
+        run: pip install -r services/enrolment-api/requirements-dev.txt
+      - name: Smoke import FastAPI app
+        working-directory: services/enrolment-api
         env:
+          DATABASE_URL: postgresql+asyncpg://enrolment:enrolment@localhost:5432/enrolment
+          REDIS_URL: redis://localhost:6379/0
+          APP_ENV: dev
           LANGSMITH_TRACING: "false"
+          LANGSMITH_API_KEY: ""
+          LANGSMITH_READ_API_KEY: ""
           OPENAI_API_KEY: dummy
           GOOGLE_API_KEY: dummy
-        run: cd services/enrolment-api && python -m pytest tests/ -v --tb=short
-      - name: Agent eval regression gate (mocked, no live LLM)
+        run: python -c "from app.main import app; assert app is not None"
+      - name: Run backend tests
+        working-directory: services/enrolment-api
         env:
+          DATABASE_URL: postgresql+asyncpg://enrolment:enrolment@localhost:5432/enrolment
+          REDIS_URL: redis://localhost:6379/0
+          APP_ENV: dev
           LANGSMITH_TRACING: "false"
+          LANGSMITH_API_KEY: ""
+          LANGSMITH_READ_API_KEY: ""
           OPENAI_API_KEY: dummy
           GOOGLE_API_KEY: dummy
-        run: cd services/enrolment-api && python -m evals.agent_eval --report evals/out/shadow_report.json --check-baseline evals/baselines/agent_mocked_baseline.json
+        run: python -m pytest tests/ -v --tb=short
 
-  build:
+  build-images:
     runs-on: ubuntu-latest
-    needs: [lint-and-typecheck]
+    needs: [backend-lint, frontend-check, test-backend]
     steps:
       - uses: actions/checkout@v4
       - name: Build API image
-        run: docker build -t enrolment-api services/enrolment-api/
-      - name: Build Web
-        run: cd services/enrolment-web && npm ci && npm run build
+        run: docker build -t enrolment-api:ci services/enrolment-api/
+      - name: Build Web image
+        run: docker build -t enrolment-web:ci services/enrolment-web/

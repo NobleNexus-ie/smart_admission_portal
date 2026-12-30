@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { notificationsApi, type NotificationItem } from '@/api/notifications';
+import { getAccessToken, getUserRole } from '@/lib/auth';
 import { cn } from '@/lib/utils';
 
 function timeAgo(dateStr: string): string {
@@ -123,7 +124,10 @@ export function NotificationBell() {
   const { data: notifications = [] } = useQuery({
     queryKey: ['notifications'],
     queryFn: notificationsApi.getNotifications,
-    refetchInterval: 30_000,
+    enabled: getUserRole() === 'parent' && !!getAccessToken(),
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
   });
 
   const unreadCount = useMemo(

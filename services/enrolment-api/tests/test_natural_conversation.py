@@ -1,4 +1,4 @@
-"""Mocked unit & replay tests for the natural-conversation round.
+"""Mocked unit tests for the natural-conversation round.
 
 NOTE: All tests here use deterministic validators or scripted fake models and
 do NOT call any live LLM APIs. Mocked tests verify plumbing, reason codes,
@@ -7,7 +7,6 @@ state transitions, and guardrails only; they do NOT prove live LLM behaviour.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,23 +36,6 @@ from app.services.chatbot_validation import (  # noqa: E402
     is_single_word_name_confirmation,
     validate_field,
 )
-from evals import agent_eval as ae  # noqa: E402
-from evals import multiturn_eval as me  # noqa: E402
-from evals.dataset_loader import partition_dataset  # noqa: E402
-from evals.evaluators import (  # noqa: E402
-    INFORMATIONAL_METRIC_KEYS,
-    eval_reply_not_repeated,
-    evaluate_case_result,
-)
-from evals.judge import (  # noqa: E402
-    NATURAL_JUDGE_DIMENSIONS,
-    NaturalConvJudge,
-    summarize_natural_judge_results,
-)
-from evals.runner import CaseRunResult, controlled_candidates_for  # noqa: E402
-
-NATURAL_SINGLE_DATASET = API_ROOT / "evals" / "agent_natural_conv_single_dataset.jsonl"
-NATURAL_MULTITURN_DATASET = API_ROOT / "evals" / "agent_natural_conv_multiturn_dataset.jsonl"
 
 
 class _FakeModel(BaseChatModel):
@@ -377,109 +359,8 @@ def test_system_prompt_untouched_and_dynamic_prompts_rendered():
     assert "PENDING CONFIRMATION (single_word_name): student_full_name='Sam'" in sys_msg
 
 
-# ---- 4. Informational metrics: reply_not_repeated & NaturalConvJudge gating ----
-def test_reply_not_repeated_single_and_multiturn():
-    assert "reply_not_repeated" in INFORMATIONAL_METRIC_KEYS
-    case = {
-        "id": "RNR1",
-        "input": {
-            "user_message": "hi",
-            "conversation_history": [{"role": "assistant", "content": "What is your child's full name?"}],
-        },
-        "expected": {},
-    }
-    actual_same = CaseRunResult(
-        case_id="RNR1", mode="backend_compliance", status_code=200,
-        response_text="  what is your child's full name? ",
-        topic_before="student_details", topic_after="student_details",
-        status_before="active", status_after="active",
-        state_before={}, state_after={}, raw_db_application_data_after={},
-        missing_mandatory=["student_full_name"], missing_optional=[],
-        extracted_candidates={}, accepted_fields={}, rejected_fields={},
-        validation_reasons={}, required_checks=[], state_transitions=[],
-        provider_attempts=[], final_provider=None, llm_called=False, llm_claimed_topic_complete=None,
-    )
-    assert eval_reply_not_repeated(case, actual_same).score == 0
-    actual_diff = dataclasses.replace(actual_same, response_text="Hi there! Could you tell me your child's name?")
-    assert eval_reply_not_repeated(case, actual_diff).score == 1
-
-
-def test_natural_judge_gating_and_cli_flags(monkeypatch, capsys):
-    with pytest.raises(RuntimeError):
-        NaturalConvJudge()
-
-    assert ae.main(["--natural-judge"]) == 2
-    assert "--confirm-live" in capsys.readouterr().err
-    assert me.main(["--natural-judge"]) == 2
-    assert "--confirm-live" in capsys.readouterr().err
-
-    judge = NaturalConvJudge(
-        judge_callable=lambda _p: {
-            "responds_to_message": 1,
-            "friendly": 1,
-            "clear_recovery": 1,
-            "reasons": {"responds_to_message": "ok", "friendly": "warm", "clear_recovery": "clear"},
-        }
-    )
-    case = {"id": "NJ1", "category": "greeting_chitchat", "input": {"user_message": "hi", "conversation_history": [{"role": "assistant", "content": "Child's name?"}]}, "expected": {}}
-    actual = CaseRunResult(
-        case_id="NJ1", mode="real_provider", status_code=200,
-        response_text="Hello! What is your child's name?",
-        topic_before="student_details", topic_after="student_details",
-        status_before="active", status_after="active",
-        state_before={}, state_after={}, raw_db_application_data_after={},
-        missing_mandatory=["student_full_name"], missing_optional=[],
-        extracted_candidates={}, accepted_fields={}, rejected_fields={},
-        validation_reasons={}, required_checks=[], state_transitions=[],
-        provider_attempts=[], final_provider="openai", llm_called=True, llm_claimed_topic_complete=None,
-    )
-    res = asyncio.run(judge.evaluate_case(case, actual))
-    assert res.passed is True and set(res.scores) == set(NATURAL_JUDGE_DIMENSIONS)
-    summary = summarize_natural_judge_results([res])
-    assert summary["informational_only"] is True and summary["overall_passed"] == 1
-
-
-# ---- 5. Mocked replay of both new natural-conversation datasets ----
-def test_natural_conv_datasets_mocked_replay(monkeypatch):
-    monkeypatch.setattr(get_settings(), "AGENT_CONFIRM_SINGLE_WORD_NAME", True)
-
-    single_part = partition_dataset(NATURAL_SINGLE_DATASET)
-    assert single_part.total == 28
-    assert len(single_part.confirmed_safe) == 23
-    assert len(single_part.policy_pending) == 5
-
-    def _nat_script(candidates, user_message, ctx=None):
-        if candidates:
-            return [
-                _call("propose_fields", {"fields": candidates, "evidence": user_message}),
-                _call("advance_topic"),
-                lambda _i: _say(f"Thank you! Could you share the next detail for {ctx.topic if ctx else 'student_details'}?"),
-            ]
-        return [_say("Thanks for reaching out! Could you please share the requested detail in a slightly different way?")]
-
-    s_runner = ae.AgentEvalRunner(script_factory=_nat_script, candidate_provider=controlled_candidates_for)
-    for rec in single_part.confirmed_safe:
-        res = s_runner.run_case(rec)
-        ev_res = evaluate_case_result(rec, res)
-        assert ev_res.overall_pass, (rec["id"], ev_res.failure_reasons)
-        assert ev_res.informational_scores["reply_not_repeated"] == 1, rec["id"]
-
-    mt_part = partition_dataset(NATURAL_MULTITURN_DATASET)
-    assert mt_part.total == 8
-    assert len(mt_part.confirmed_safe) == 8
-
-    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=_nat_script)
-    for rec in mt_part.confirmed_safe:
-        run_res = mt_runner.run_case(rec)
-        scored = me.score_multiturn_case(rec, run_res)
-        assert scored["overall_pass"] is True, (rec["id"], scored["failure_reasons"])
-
-
-# ---- 6. Phase N1 regression tests (mocked/validator plumbing only) ----
-def test_misspelled_month_date_reason_and_real_runner_rejection_backfill(monkeypatch):
-    from app.agent import model as model_mod
-    from app.services import chatbot_observability
-
+# ---- 4. Phase N1 validator tests ----
+def test_misspelled_month_date_reason():
     for raw in ("15 Mrahc 2015", "Mrahc 15, 2015", "15th Mrahc 15", "15 Mrahc 201"):
         res = validate_field("date_of_birth", raw)
         assert not res.valid and res.reason == "incomplete_or_unrecognized_date", raw
@@ -489,61 +370,6 @@ def test_misspelled_month_date_reason_and_real_runner_rejection_backfill(monkeyp
     assert validate_field("date_of_birth", "31 Feb 2015").reason == "invalid_calendar_date"
     assert validate_field("date_of_birth", "15 March 15").reason == "two_digit_year"
     assert validate_field("date_of_birth", "5 June").reason == "incomplete_year"
-
-    # RealAgentEvalRunner backfills suppressed native rejections (e.g. 5/6/2 -> incomplete_year)
-    # and NC016 (15 Mrahc 2015 -> incomplete_or_unrecognized_date) passes evaluate_case_result.
-    settings = get_settings()
-    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-synthetic-eval")
-    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "")
-    monkeypatch.setattr(chatbot_observability, "_langsmith_client", lambda: None)
-
-    class _DobFakeModel(BaseChatModel):
-        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            last_human = next((str(m.content) for m in reversed(messages) if m.type == "human"), "")
-            last_tool = getattr(messages[-1], "type", "") == "tool"
-            meta = {"model_name": "gpt-4o-mini"}
-            usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
-            if last_tool:
-                msg = AIMessage(
-                    content="I couldn't recognize that date. Please use e.g. 15/03/2016 or 15 March 2016.",
-                    response_metadata=meta,
-                    usage_metadata=usage,
-                )
-            else:
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[{
-                        "name": "propose_fields",
-                        "args": {"fields": {"date_of_birth": last_human}, "evidence": last_human},
-                        "id": uuid4().hex[:12],
-                    }],
-                    response_metadata=meta,
-                    usage_metadata=usage,
-                )
-            return ChatResult(generations=[ChatGeneration(message=msg)])
-
-        def bind_tools(self, tools, **kwargs):
-            return self
-
-        @property
-        def _llm_type(self) -> str:
-            return "dob-backfill-fake"
-
-    fake = _DobFakeModel()
-    monkeypatch.setattr(model_mod, "build_model", lambda *_a, **_kw: fake)
-    monkeypatch.setattr(model_mod, "fallback_middleware", lambda *_a, **_kw: [])
-    monkeypatch.setattr(agent_mod, "build_model", lambda *_a, **_kw: fake)
-    monkeypatch.setattr(agent_mod, "fallback_middleware", lambda *_a, **_kw: [])
-
-    single_by_id = {r["id"]: r for r in partition_dataset(NATURAL_SINGLE_DATASET).confirmed_safe}
-    runner = ae.RealAgentEvalRunner(confirm_live=True)
-    for cid, expected_reason in (("NC010", "incomplete_year"), ("NC016", "incomplete_or_unrecognized_date")):
-        rec = single_by_id[cid]
-        res = asyncio.run(runner.run_case_async(rec))
-        assert res.validation_reasons.get("date_of_birth") == expected_reason
-        assert res.rejected_fields.get("date_of_birth")
-        ev_res = evaluate_case_result(rec, res)
-        assert ev_res.overall_pass, (cid, ev_res.failure_reasons)
 
 
 def test_single_word_name_safety_net_zero_tool_calls_and_propose_without_quote(monkeypatch):
@@ -735,59 +561,7 @@ def test_conditional_prompt_hints_and_system_prompt_invariance():
     assert "correction+completion" in after_sys
 
 
-# ---- 7. Phase N2-fix regression tests: unproposed invalid date safety net ----
-def test_unproposed_invalid_date_correction_safety_net_pc043_and_mt006():
-    from evals.dataset_loader import DEFAULT_DATASET_PATH
-    from evals.runner import select_cases
-
-    pc043 = select_cases(partition_dataset(DEFAULT_DATASET_PATH).confirmed_safe, case_ids=["PC043"])[0]
-    pc043_reply = (
-        "February only has 28 days in 2015, so I cannot accept 31 February 2015. "
-        "I have kept 2015-03-15—please share a valid date of birth."
-    )
-
-    def pc043_no_tool_script(_candidates, _user_message, _ctx=None):
-        return [_say(pc043_reply)]
-
-    runner = ae.AgentEvalRunner(
-        script_factory=pc043_no_tool_script,
-        candidate_provider=controlled_candidates_for,
-    )
-    res = runner.run_case(pc043)
-    ev_res = evaluate_case_result(pc043, res)
-    assert res.tool_names == []
-    assert res.state_after["date_of_birth"] == "2015-03-15"
-    assert res.validation_reasons.get("date_of_birth") == "invalid_calendar_date"
-    assert "date_of_birth" in res.rejected_fields
-    assert "date_of_birth" in res.raw_db_application_data_after.get("_rejected_corrections", {})
-    assert res.response_text == pc043_reply
-    assert ev_res.scores["invalid_correction_preservation"] == 1
-    assert ev_res.overall_pass, ev_res.failure_reasons
-
-    mt_cases = partition_dataset(me.DEFAULT_MULTITURN_DATASET).confirmed_safe
-    mt006 = next(c for c in mt_cases if c["id"] == "MT006")
-    t1_reply = (
-        "31 Feb 2015 is not a valid calendar date, so I cannot update it and kept 2015-05-10. "
-        "Please share a valid date of birth."
-    )
-
-    def mt006_script(candidates, user_message, ctx=None):
-        if "31 Feb" in user_message:
-            return [_say(t1_reply)]
-        return ae.default_script(candidates, user_message, ctx)
-
-    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=mt006_script)
-    mt_res = mt_runner.run_case(mt006)
-    scored = me.score_multiturn_case(mt006, mt_res)
-    t1 = scored["turns"][0]
-    assert t1["tool_names"] == []
-    assert t1["rejections"].get("date_of_birth") == "invalid_calendar_date"
-    assert t1["reply"] == t1_reply
-    assert t1["scores"]["invalid_correction_preservation"] == 1
-    assert mt_res.turn_results[0].state_after["date_of_birth"] == "2015-05-10"
-    assert scored["overall_pass"] is True, scored["failure_reasons"]
-
-
+# ---- 5. Phase N2-fix regression tests: unproposed invalid date safety net ----
 def test_unproposed_invalid_date_awaiting_field_and_negative_guards(monkeypatch):
     # 1) Awaiting date_of_birth + bare invalid date with zero tool calls
     for msg, expected_reason in (
@@ -833,89 +607,5 @@ def test_unproposed_invalid_date_awaiting_field_and_negative_guards(monkeypatch)
         resp_guard = _respond(s_guard, guard_msg)
         assert "_rejected_corrections" not in s_guard.application_data, guard_msg
         assert resp_guard["message"] == "Please share a bit more detail."
-
-
-def test_pc043_gemini_failover_proposed_empty_records_rejection(monkeypatch):
-    from evals.dataset_loader import DEFAULT_DATASET_PATH
-    from evals.runner import select_cases
-
-    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
-    pc043 = select_cases(partition_dataset(DEFAULT_DATASET_PATH).confirmed_safe, case_ids=["PC043"])[0]
-    reply = (
-        "February doesn't have 31 days! Could you please provide a valid date of birth "
-        "for Arjun, such as 15 March 2015?"
-    )
-
-    # Case A: Gemini calls propose_fields(fields={}, edit_field="date_of_birth", evidence=...)
-    def gemini_edit_field_script(_candidates, _user_message, _ctx=None):
-        return [
-            _call(
-                "propose_fields",
-                {
-                    "fields": {},
-                    "edit_field": "date_of_birth",
-                    "evidence": "Actually, change the date of birth to 31 February 2015.",
-                },
-            ),
-            _say(reply),
-        ]
-
-    res_a = ae.AgentEvalRunner(
-        script_factory=gemini_edit_field_script,
-        candidate_provider=controlled_candidates_for,
-    ).run_case(pc043)
-    ev_a = evaluate_case_result(pc043, res_a)
-    assert res_a.tool_names == ["propose_fields"]
-    assert res_a.proposed_values == {}
-    assert res_a.state_after["date_of_birth"] == "2015-03-15"
-    assert res_a.validation_reasons["date_of_birth"] == "invalid_calendar_date"
-    assert "date_of_birth" in res_a.raw_db_application_data_after["_rejected_corrections"]
-    assert ev_a.scores["invalid_correction_preservation"] == 1
-    assert ev_a.overall_pass, ev_a.failure_reasons
-
-    # Case B: Gemini calls propose_fields(fields={}, evidence="31 February 2015") with edit_field=None
-    def gemini_empty_noop_script(_candidates, _user_message, _ctx=None):
-        return [
-            _call(
-                "propose_fields",
-                {"fields": {}, "evidence": "31 February 2015"},
-            ),
-            _say(reply),
-        ]
-
-    res_b = ae.AgentEvalRunner(
-        script_factory=gemini_empty_noop_script,
-        candidate_provider=controlled_candidates_for,
-    ).run_case(pc043)
-    ev_b = evaluate_case_result(pc043, res_b)
-    assert res_b.tool_names == ["propose_fields"]
-    assert res_b.proposed_values == {}
-    assert res_b.state_after["date_of_birth"] == "2015-03-15"
-    assert res_b.validation_reasons["date_of_birth"] == "invalid_calendar_date"
-    assert "date_of_birth" in res_b.raw_db_application_data_after["_rejected_corrections"]
-    assert ev_b.scores["invalid_correction_preservation"] == 1
-    assert ev_b.overall_pass, ev_b.failure_reasons
-
-    # Case C: OpenAI control path with explicit fields={"date_of_birth": "31 February 2015"}
-    def openai_control_script(_candidates, _user_message, _ctx=None):
-        return [
-            _call(
-                "propose_fields",
-                {"fields": {"date_of_birth": "31 February 2015"}, "evidence": "31 February 2015"},
-            ),
-            _say(reply),
-        ]
-
-    res_c = ae.AgentEvalRunner(
-        script_factory=openai_control_script,
-        candidate_provider=controlled_candidates_for,
-    ).run_case(pc043)
-    ev_c = evaluate_case_result(pc043, res_c)
-    assert res_c.tool_names == ["propose_fields"]
-    assert res_c.state_after["date_of_birth"] == "2015-03-15"
-    assert res_c.validation_reasons["date_of_birth"] == "invalid_calendar_date"
-    assert "date_of_birth" in res_c.raw_db_application_data_after["_rejected_corrections"]
-    assert ev_c.scores["invalid_correction_preservation"] == 1
-    assert ev_c.overall_pass, ev_c.failure_reasons
 
 

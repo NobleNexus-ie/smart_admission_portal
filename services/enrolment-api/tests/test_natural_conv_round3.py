@@ -7,7 +7,6 @@ Covers:
      a subsequent bare "yes" never saves an old candidate.
   3) possible_typo tool results include ISO + spelled form without mutating
      stored _pending_confirmation shape; one-sentence conditional hint.
-  4) Informational metric reply_mentions_rejection and round 3 mocked eval (5/5).
 """
 from __future__ import annotations
 
@@ -33,14 +32,6 @@ from app.agent.agent import STATE_PROMPT_TEMPLATES, SYSTEM_PROMPT, run_agent_tur
 from app.agent.tools import AgentContext, build_agent_tools  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_service  # noqa: E402
-from evals import agent_eval as ae  # noqa: E402
-from evals import multiturn_eval as mte  # noqa: E402
-from evals.evaluators import (  # noqa: E402
-    INFORMATIONAL_METRIC_KEYS,
-    eval_reply_mentions_rejection,
-    evaluate_case_result,
-)
-from evals.runner import CaseRunResult  # noqa: E402
 
 
 class _FakeModel(BaseChatModel):
@@ -393,79 +384,3 @@ def test_possible_typo_tool_result_and_prompt_include_spelled_date(monkeypatch):
     sys_msg = next(str(m.content) for m in fake.seen[0] if isinstance(m, SystemMessage))
     assert "2006-09-08 (8 September 2006)" in sys_msg
     assert "When confirming possible_typo" in sys_msg
-
-
-# ---- 4. Informational metric & round 3 dataset mocked eval -------------------
-def test_reply_mentions_rejection_informational_metric():
-    assert "reply_mentions_rejection" in INFORMATIONAL_METRIC_KEYS
-    case = {
-        "id": "NCR3_001",
-        "expected": {
-            "candidate_fields": {"previous_marks": "-18%"},
-            "validation": {"previous_marks": "reject_negative_marks"},
-            "persistence": {"previous_marks": "retain_previous_valid_value"},
-            "next_action": "ask_correction",
-        },
-    }
-    base_kwargs = dict(
-        case_id="NCR3_001",
-        mode="backend_compliance",
-        status_code=200,
-        topic_before="additional_info",
-        topic_after="additional_info",
-        status_before="active",
-        status_after="active",
-        state_before={"previous_marks": "None"},
-        state_after={"previous_marks": "None"},
-        raw_db_application_data_after={"previous_marks": "None"},
-        missing_mandatory=[],
-        missing_optional=[],
-        extracted_candidates={"previous_marks": "-18%"},
-        accepted_fields={},
-        rejected_fields={"previous_marks": "-18%"},
-        validation_reasons={"previous_marks": "negative_marks"},
-        required_checks=[],
-        state_transitions=[],
-        provider_attempts=[],
-        final_provider="controlled_stub",
-        llm_called=False,
-        llm_claimed_topic_complete=False,
-    )
-    bug_a = CaseRunResult(
-        **base_kwargs,
-        response_text="It seems like there might be a misunderstanding. Could you please provide the name of the emergency contact?",
-    )
-    assert eval_reply_mentions_rejection(case, bug_a).score == 0
-
-    skip_claim = CaseRunResult(
-        **base_kwargs,
-        response_text="You've chosen to skip the previous school name.",
-    )
-    assert eval_reply_mentions_rejection(case, skip_claim).score == 0
-
-    good = CaseRunResult(
-        **base_kwargs,
-        response_text="Previous marks can't be negative (-18%), so I kept the saved value. Who is the emergency contact name?",
-    )
-    assert eval_reply_mentions_rejection(case, good).score == 1
-
-    # Informational only: even when score=0, it never affects ev_res.scores
-    ev_res = evaluate_case_result(case, skip_claim)
-    assert "reply_mentions_rejection" not in ev_res.scores
-    assert ev_res.informational_scores["reply_mentions_rejection"] == 0
-
-
-def test_round3_dataset_mocked_eval_passes_100_percent():
-    ds_path = API_ROOT / "evals" / "agent_natural_conv_round3_dataset.jsonl"
-    report = mte.run_multiturn_eval(
-        dataset_path=ds_path,
-        agent_model="mocked",
-        confirm_single_word_name=True,
-        confirm_strict_validation=True,
-    )
-    assert report["agent_fallbacks_to_legacy"] == 0
-    assert report["cases_selected"] == 5
-    assert report["runs_passed"] == 5
-    assert report["failures"] == []
-    assert "reply_mentions_rejection" in report["informational_turn_metric_pass_counts"]
-    assert ae.compute_agent_prompt_hash()

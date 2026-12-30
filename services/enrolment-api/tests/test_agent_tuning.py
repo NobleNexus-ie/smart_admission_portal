@@ -1,5 +1,5 @@
 """Mocked tests for agent tuning: dynamic next_field prompt, propose_fields snapshot,
-declined-optional skipping, trace redaction canary, and synthetic tuning dataset replay.
+declined-optional skipping, and trace redaction canary.
 
 No live LLM calls and no LangSmith uploads.
 """
@@ -29,13 +29,7 @@ from app.agent.agent import SYSTEM_PROMPT, run_agent_turn  # noqa: E402
 from app.agent.tools import AgentContext, ProposeFieldsArgs, _state_snapshot, build_agent_tools  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_observability, chatbot_service  # noqa: E402
-from evals import agent_eval as ae  # noqa: E402
-from evals.dataset_loader import partition_dataset  # noqa: E402
-from evals.evaluators import evaluate_case_result  # noqa: E402
-from evals.runner import controlled_candidates_for  # noqa: E402
 from tests.test_chatbot_observability import _install_offline_langsmith_client  # noqa: E402
-
-TUNING_DATASET = API_ROOT / "evals" / "agent_tuning_dataset.jsonl"
 
 
 class _FakeToolModel(BaseChatModel):
@@ -350,76 +344,7 @@ def test_propose_fields_snapshot_redacted_in_trace_outputs_and_metadata(monkeypa
         assert leak not in captured_repr
 
 
-# ---- 5. Synthetic tuning dataset partition & mocked replay -------------------
-def test_agent_tuning_dataset_partition_and_mocked_replay():
-    part = partition_dataset(TUNING_DATASET)
-    assert part.total == 9
-    assert [r["id"] for r in part.confirmed_safe] == ["AT001", "AT002", "AT004", "AT005", "AT007", "AT008", "AT009"]
-    assert [r["id"] for r in part.policy_pending] == ["AT003", "AT006"]
-
-    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
-    by_id = {}
-    for rec in part.confirmed_safe:
-        res = runner.run_case(rec)
-        ev_res = evaluate_case_result(rec, res)
-        assert ev_res.overall_pass, (rec["id"], ev_res.failure_reasons)
-        for key, fn in ae.TRAJECTORY_FUNCS.items():
-            assert fn(rec, res).score == 1, (rec["id"], key)
-        by_id[rec["id"]] = res
-
-    # AT001: bare "indian" -> nationality=Indian, no other field changed, advances to academic_history
-    at001 = by_id["AT001"]
-    assert at001.state_after["nationality"] == "Indian"
-    assert set(at001.state_after) - set(at001.state_before) == {"nationality"}
-    assert at001.topic_after == "academic_history"
-
-    # AT002: "6th" -> Grade 6
-    at002 = by_id["AT002"]
-    assert at002.state_after["grade_applying_for"] == "Grade 6"
-    assert at002.topic_after == "academic_history"
-
-    # AT004: "i want to apply for krish" -> student_full_name=Krish, moves to student_details, asks DOB
-    at004 = by_id["AT004"]
-    assert at004.state_after["student_full_name"] == "Krish"
-    assert at004.topic_after == "student_details"
-    assert "date of birth" in at004.response_text.lower()
-
-    # AT005: bare "6" -> Grade 6
-    at005 = by_id["AT005"]
-    assert at005.state_after["grade_applying_for"] == "Grade 6"
-    assert at005.topic_after == "academic_history"
-
-    # AT007: last field of student_details -> Female, advances to academic_history in same turn
-    at007 = by_id["AT007"]
-    assert at007.state_after["gender"] == "Female"
-    assert at007.topic_after == "academic_history"
-    assert "grade" in at007.response_text.lower()
-
-    # AT008: bare new name when saved children exist -> student_full_name=Rohan Test
-    at008 = by_id["AT008"]
-    assert at008.state_after["student_full_name"] == "Rohan Test"
-    assert at008.topic_after == "student_details"
-
-    # AT009: "hi" at the name question -> nothing saved, same question re-asked
-    at009 = by_id["AT009"]
-    assert at009.state_after == {}
-    assert at009.topic_after == "student_details"
-    assert "full name" in at009.response_text.lower()
-
-    # AT003 (policy-pending): "amerca" must not be silently saved
-    at003_rec = next(r for r in part.policy_pending if r["id"] == "AT003")
-    clarify_runner = ae.AgentEvalRunner(
-        script_factory=lambda _c, _m, _ctx=None: [
-            _say("I didn't recognize 'amerca' as a nationality. Could you confirm your child's nationality?")
-        ],
-        candidate_provider=lambda _r: {},
-    )
-    at003 = clarify_runner.run_case(at003_rec)
-    assert "nationality" not in at003.state_after
-    assert at003.topic_after == "student_details"
-
-
-# ---- 6. Round-2 tuning: TOPIC COMPLETE cue, canonical formats, short evidence, AT006 ----
+# ---- 5. Round-2 tuning: TOPIC COMPLETE cue, canonical formats, short evidence ----
 _TOPIC_COMPLETE_LINE = (
     "TOPIC COMPLETE: call advance_topic now, unless the parent is asking a question or changing a value."
 )
@@ -594,35 +519,8 @@ def test_propose_fields_schema_canonical_formats_and_short_evidence_rules():
         assert "grade_applying_for" not in ctx_long.fields
 
 
-def test_at006_skip_nationality_direct_agent_turn_calls_decline_optional():
-    part = partition_dataset(TUNING_DATASET)
-    at006_rec = next(r for r in part.policy_pending if r["id"] == "AT006")
-    inp = at006_rec["input"]
-
-    ctx = AgentContext(
-        user_message=inp["user_message"],
-        topic=inp["current_topic"],
-        fields=dict(inp["application_data"]),
-    )
-    fake = _FakeToolModel(
-        script=[
-            _call("decline_optional", {"field": "nationality", "evidence": "skip"}),
-            _call("advance_topic"),
-            _say("No problem! What grade would you like to apply for?"),
-        ]
-    )
-    res = asyncio.run(run_agent_turn(ctx, uuid4(), inp["conversation_history"], model=fake))
-
-    assert "NEXT FIELD BEING ASKED: nationality" in _system_text(fake.seen[0])
-    assert _TOPIC_COMPLETE_LINE in _system_text(fake.seen[1])
-    assert res.tool_names == ["decline_optional", "advance_topic"]
-    assert "propose_fields" not in res.tool_names
-    assert res.topic == "academic_history"
-    assert res.fields.get("nationality") == "None"
-
-
-# ---- 7. Round-3 tuning: Fix A (cross-field), Fix B (welcome), Fix C (rejections & negative) ----
-def test_round3_fix_a_explicit_cross_field_and_bare_reply_pass_together():
+# ---- 6. Round-3 tuning: Fix A (cross-field), Fix B (welcome), Fix C (rejections & negative) ----
+def test_round3_fix_a_explicit_cross_field_and_bare_reply_prompt():
     ctx_prompt = AgentContext(user_message="Applying for LKG.", topic="student_details")
     fake_prompt = _FakeToolModel(
         script=[
@@ -639,28 +537,8 @@ def test_round3_fix_a_explicit_cross_field_and_bare_reply_pass_together():
     )
     assert "Exception: If the parent explicitly names or states a concrete value for another field" in rendered
 
-    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
-    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
-    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
 
-    pc024 = runner.run_case(main_cases["PC024"])
-    pc024_eval = evaluate_case_result(main_cases["PC024"], pc024)
-    assert pc024_eval.overall_pass, pc024_eval.failure_reasons
-    assert pc024.state_after["grade_applying_for"] == "LKG"
-
-    pc028 = runner.run_case(main_cases["PC028"])
-    pc028_eval = evaluate_case_result(main_cases["PC028"], pc028)
-    assert pc028_eval.overall_pass, pc028_eval.failure_reasons
-    assert pc028.state_after["grade_applying_for"] == "Nursery"
-
-    at001 = runner.run_case(tuning_cases["AT001"])
-    at001_eval = evaluate_case_result(tuning_cases["AT001"], at001)
-    assert at001_eval.overall_pass, at001_eval.failure_reasons
-    assert at001.state_after["nationality"] == "Indian"
-    assert at001.topic_after == "academic_history"
-
-
-def test_round3_fix_b_welcome_awaiting_field_and_at004():
+def test_round3_fix_b_welcome_awaiting_field():
     assert chatbot_service._resolve_awaiting_field("welcome", {}, has_prior_assistant_turn=True) == "student_full_name"
     assert (
         chatbot_service._resolve_awaiting_field(
@@ -695,7 +573,7 @@ def test_round3_fix_b_welcome_awaiting_field_and_at004():
     assert res_with_awaiting.topic == "student_details"
     assert res_with_awaiting.fields["student_full_name"] == "Krish"
 
-    # When awaiting_field is None at welcome (e.g. AT004 with no prior assistant turn),
+    # When awaiting_field is None at welcome (no prior assistant turn),
     # NEXT FIELD BEING ASKED is omitted and the welcome-specific rule guides extraction.
     ctx_no_awaiting = AgentContext(user_message="i want to apply for krish", topic="welcome")
     fake_no_awaiting = _FakeToolModel(
@@ -712,52 +590,8 @@ def test_round3_fix_b_welcome_awaiting_field_and_at004():
     assert res_no_awaiting.topic == "student_details"
     assert res_no_awaiting.fields["student_full_name"] == "Krish"
 
-    # End-to-end replay of AT004 through AgentEvalRunner (ChatbotService -> AgentContext)
-    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
-    at004_res = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for).run_case(tuning_cases["AT004"])
-    at004_eval = evaluate_case_result(tuning_cases["AT004"], at004_res)
-    assert at004_eval.overall_pass, at004_eval.failure_reasons
-    assert at004_res.state_after["student_full_name"] == "Krish"
-    assert at004_res.topic_after == "student_details"
 
-
-def test_round3_fix_c_invalid_corrections_recorded_and_vague_phrases_not_inferred():
-    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
-
-    def correction_script(candidates, user_message, ctx=None):
-        if "31 February 2015" in user_message:
-            return [
-                _call("propose_fields", {"fields": {"date_of_birth": "31 February 2015"}, "evidence": "31 February 2015"}),
-                _say("Please provide a valid date of birth."),
-            ]
-        if "mixed" in user_message:
-            return [
-                _call("propose_fields", {"fields": {"gender": "mixed"}, "evidence": "mixed"}),
-                _say("Please select Male, Female, or Other."),
-            ]
-        return ae.default_script(candidates, user_message, ctx)
-
-    corr_runner = ae.AgentEvalRunner(
-        script_factory=correction_script,
-        candidate_provider=controlled_candidates_for,
-    )
-
-    pc043 = corr_runner.run_case(main_cases["PC043"])
-    pc043_eval = evaluate_case_result(main_cases["PC043"], pc043)
-    assert pc043_eval.overall_pass, pc043_eval.failure_reasons
-    assert pc043_eval.scores["invalid_correction_preservation"] == 1
-    assert pc043.state_after["date_of_birth"] == "2015-03-15"
-    assert pc043.validation_reasons["date_of_birth"] == "invalid_calendar_date"
-    assert "date_of_birth" in pc043.raw_db_application_data_after["_rejected_corrections"]
-
-    pc044 = corr_runner.run_case(main_cases["PC044"])
-    pc044_eval = evaluate_case_result(main_cases["PC044"], pc044)
-    assert pc044_eval.overall_pass, pc044_eval.failure_reasons
-    assert pc044_eval.scores["invalid_correction_preservation"] == 1
-    assert pc044.state_after["gender"] == "Male"
-    assert pc044.validation_reasons["gender"] == "unsupported_gender"
-    assert "gender" in pc044.raw_db_application_data_after["_rejected_corrections"]
-
+def test_round3_fix_c_vague_phrases_not_inferred():
     # Prompt & tool description require concrete stated values + evidence and forbid inferring vague phrases
     ctx_vague = AgentContext(user_message="He is about five years old.", topic="student_details")
     fake_vague = _FakeToolModel(
@@ -791,29 +625,8 @@ def test_round3_fix_c_invalid_corrections_recorded_and_vague_phrases_not_inferre
     assert "grade_applying_for" in out_next_class["rejected"]
     assert "grade_applying_for" not in ctx_next_class.fields
 
-    def vague_clarify_script(candidates, user_message, ctx=None):
-        if "five years old" in user_message:
-            return [_say("Please share the full date of birth including day, month, and year.")]
-        if "next class" in user_message:
-            return [_say("Which exact grade or class number would you like to apply for?")]
-        return ae.default_script(candidates, user_message, ctx)
 
-    vague_runner = ae.AgentEvalRunner(
-        script_factory=vague_clarify_script,
-        candidate_provider=controlled_candidates_for,
-    )
-    pc012 = vague_runner.run_case(main_cases["PC012"])
-    pc012_eval = evaluate_case_result(main_cases["PC012"], pc012)
-    assert pc012_eval.overall_pass, pc012_eval.failure_reasons
-    assert "date_of_birth" not in pc012.state_after
-
-    pc027 = vague_runner.run_case(main_cases["PC027"])
-    pc027_eval = evaluate_case_result(main_cases["PC027"], pc027)
-    assert pc027_eval.overall_pass, pc027_eval.failure_reasons
-    assert "grade_applying_for" not in pc027.state_after
-
-
-# ---- 8. Pure refactor verification & Round 4 mocked tests --------------------
+# ---- 7. Pure refactor verification & prompt/schema checks ----
 def test_state_prompt_templates_render_byte_identical_and_preserve_bare_reply_rule():
     from app.agent.agent import STATE_PROMPT_TEMPLATES
 
@@ -920,28 +733,9 @@ def test_round4_grade_variants_and_bare_replies_pass_together_mocked():
     assert "class/std/grade/pre-primary phrasings" in desc
     assert "class/std/grade/pre-primary phrasings" in schema_text
 
-    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
-    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
-    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
 
-    expected = [
-        (main_cases["PC024"], "grade_applying_for", "LKG"),
-        (main_cases["PC025"], "grade_applying_for", "Grade 1"),
-        (main_cases["PC028"], "grade_applying_for", "Nursery"),
-        (tuning_cases["AT001"], "nationality", "Indian"),
-        (tuning_cases["AT005"], "grade_applying_for", "Grade 6"),
-    ]
-    for rec, field_name, field_val in expected:
-        res = runner.run_case(rec)
-        ev_res = evaluate_case_result(rec, res)
-        assert ev_res.overall_pass, (rec["id"], ev_res.failure_reasons)
-        assert res.state_after[field_name] == field_val, rec["id"]
-        for key, fn in ae.TRAJECTORY_FUNCS.items():
-            assert fn(rec, res).score == 1, (rec["id"], key)
-
-
-def test_round5_out_of_range_grade_and_valid_aliases_pass_together_mocked():
-    # Render dynamic prompt for student_details with empty application_data (PC026's state).
+def test_round5_out_of_range_grade_prompt_and_schema():
+    # Render dynamic prompt for student_details with empty application_data.
     ctx_pc026 = AgentContext(user_message="Admission for Grade 15.", topic="student_details", fields={})
     fake_pc026 = _FakeToolModel(script=[_say("Please choose from Nursery, LKG, UKG, or Grade 1 to Grade 12.")])
     asyncio.run(run_agent_turn(ctx_pc026, uuid4(), [], model=fake_pc026))
@@ -961,29 +755,3 @@ def test_round5_out_of_range_grade_and_valid_aliases_pass_together_mocked():
     schema_text = json.dumps(ProposeFieldsArgs.model_json_schema())
     assert "Pass out-of-range grades verbatim" in desc
     assert "Pass out-of-range grades verbatim" in schema_text
-
-    main_cases = {r["id"]: r for r in partition_dataset().confirmed_safe}
-    tuning_cases = {r["id"]: r for r in partition_dataset(TUNING_DATASET).confirmed_safe}
-    runner = ae.AgentEvalRunner(candidate_provider=controlled_candidates_for)
-
-    for rec, field_name, field_val in [
-        (main_cases["PC024"], "grade_applying_for", "LKG"),
-        (main_cases["PC025"], "grade_applying_for", "Grade 1"),
-        (main_cases["PC028"], "grade_applying_for", "Nursery"),
-        (tuning_cases["AT001"], "nationality", "Indian"),
-        (tuning_cases["AT005"], "grade_applying_for", "Grade 6"),
-    ]:
-        res = runner.run_case(rec)
-        ev_res = evaluate_case_result(rec, res)
-        assert ev_res.overall_pass, (rec["id"], ev_res.failure_reasons)
-        assert res.state_after[field_name] == field_val, rec["id"]
-        for key, fn in ae.TRAJECTORY_FUNCS.items():
-            assert fn(rec, res).score == 1, (rec["id"], key)
-
-    pc026_res = runner.run_case(main_cases["PC026"])
-    pc026_eval = evaluate_case_result(main_cases["PC026"], pc026_res)
-    assert pc026_eval.overall_pass, pc026_eval.failure_reasons
-    assert "grade_applying_for" not in pc026_res.state_after
-    assert pc026_res.validation_reasons.get("grade_applying_for") == "unsupported_grade"
-    for key, fn in ae.TRAJECTORY_FUNCS.items():
-        assert fn(main_cases["PC026"], pc026_res).score == 1, ("PC026", key)

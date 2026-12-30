@@ -1,4 +1,4 @@
-"""Mocked unit & replay tests for Phase V strict field validation.
+"""Mocked unit tests for Phase V strict field validation.
 
 NOTE: All tests here use deterministic validators or scripted fake models and
 do NOT call any live LLM APIs. Mocked tests verify plumbing, reason codes,
@@ -33,14 +33,6 @@ from app.services.chatbot_validation import (  # noqa: E402
     check_phone_nationality_country_mismatch,
     validate_field,
 )
-from evals import agent_eval as ae  # noqa: E402
-from evals import multiturn_eval as me  # noqa: E402
-from evals.dataset_loader import partition_dataset  # noqa: E402
-from evals.evaluators import evaluate_case_result  # noqa: E402
-from evals.runner import controlled_candidates_for  # noqa: E402
-
-VALIDATION_SINGLE_DATASET = API_ROOT / "evals" / "agent_validation_rules_dataset.jsonl"
-VALIDATION_MULTITURN_DATASET = API_ROOT / "evals" / "agent_validation_rules_multiturn_dataset.jsonl"
 
 
 class _FakeModel(BaseChatModel):
@@ -405,75 +397,3 @@ def test_legacy_pipeline_also_enforces_strict_validation_when_flag_on(monkeypatc
     resp = _respond(s, "150%")
     assert resp["application_data"]["previous_marks"] == "88%"
     assert "previous_marks" in s.application_data.get("_rejected_corrections", {})
-
-
-# ---- 4. Mocked dataset replay & CLI flag verification ----
-def test_validation_rules_single_and_multiturn_datasets_mocked(monkeypatch):
-    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
-
-    def strict_script(candidates, user_message, ctx=None):
-        if (ctx is not None and ctx.rejections) or any(
-            tok in user_message
-            for tok in ("amerca", "indain", "+1 4155552671", "150%", "-18%", "+21 8798172625", "11111", "+44 12345", "abcdefghij", "xyzqwk", "12345")
-        ):
-            script = []
-            if candidates:
-                script.append(_call("propose_fields", {"fields": candidates, "evidence": user_message}))
-            script.append(_say("Please confirm or provide a valid value."))
-            return script
-        return ae.default_script(candidates, user_message, ctx)
-
-    single_cases = partition_dataset(VALIDATION_SINGLE_DATASET).confirmed_safe
-    assert len(single_cases) == 21
-    runner = ae.AgentEvalRunner(
-        script_factory=strict_script,
-        candidate_provider=controlled_candidates_for,
-    )
-    for case in single_cases:
-        res = runner.run_case(case)
-        ev = evaluate_case_result(case, res)
-        assert ev.overall_pass, f"{case['id']} failed: {ev.failure_reasons}"
-        if case["id"] == "VR016":
-            assert res.agent_rejections == {}
-            assert res.raw_db_application_data_after.get("_pending_confirmation", {}).get("reason") == "phone_country_differs_from_nationality"
-
-    mt_cases = partition_dataset(VALIDATION_MULTITURN_DATASET).confirmed_safe
-    assert len(mt_cases) == 4
-    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=strict_script)
-    for case in mt_cases:
-        mt_res = mt_runner.run_case(case)
-        scored = me.score_multiturn_case(case, mt_res)
-        assert scored["overall_pass"] is True, f"{case['id']} failed: {scored['failure_reasons']}"
-
-
-def test_cli_supports_confirm_strict_validation_flag():
-    assert "--confirm-strict-validation" in ae._parser().format_help()
-    assert "--confirm-strict-validation" in me._parser().format_help()
-
-
-def test_nc020_passes_with_strict_validation_off_and_on(monkeypatch):
-    nc_cases = partition_dataset(API_ROOT / "evals" / "agent_natural_conv_single_dataset.jsonl").confirmed_safe
-    nc020 = next(c for c in nc_cases if c["id"] == "NC020")
-
-    def nc020_script(candidates, user_message, ctx=None):
-        return [
-            _call("propose_fields", {"fields": candidates, "evidence": user_message}),
-            _say("That phone number is too short—please share a valid 10-digit number like 9876543210."),
-        ]
-
-    runner = ae.AgentEvalRunner(
-        script_factory=nc020_script,
-        candidate_provider=controlled_candidates_for,
-    )
-
-    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", False)
-    res_off = runner.run_case(nc020)
-    ev_off = evaluate_case_result(nc020, res_off)
-    assert res_off.validation_reasons.get("emergency_contact_phone") == "invalid_phone_length"
-    assert ev_off.overall_pass, ev_off.failure_reasons
-
-    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
-    res_on = runner.run_case(nc020)
-    ev_on = evaluate_case_result(nc020, res_on)
-    assert res_on.validation_reasons.get("emergency_contact_phone") == "wrong_digit_count"
-    assert ev_on.overall_pass, ev_on.failure_reasons

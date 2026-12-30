@@ -66,6 +66,10 @@ export function OnboardingPage() {
   }
 
   function goToStep(s: OnboardingStep) {
+    if (s.key === 'enrol' && !isComplete) {
+      navigate('/profile');
+      return;
+    }
     if (s.action) {
       navigate(s.action);
     }
@@ -122,25 +126,56 @@ export function OnboardingPage() {
 
               {'action' in current && current.action && (
                 <>
-                  <Button
-                    onClick={() => goToStep(current)}
-                    className="shadow-glow"
-                  >
-                    {current.key === 'profile' && isComplete && (
-                      <Check className="mr-1 h-4 w-4" />
-                    )}
-                    {current.actionLabel}
-                    <ArrowRight className="ml-1 h-4 w-4" />
-                  </Button>
+                  {current.key === 'profile' ? (
+                    isComplete ? (
+                      <>
+                        <Button onClick={next} className="shadow-glow">
+                          <Check className="mr-1 h-4 w-4" />
+                          Continue
+                          <ArrowRight className="ml-1 h-4 w-4" />
+                        </Button>
+                        <button
+                          type="button"
+                          onClick={() => goToStep(current)}
+                          className="inline-flex min-h-[44px] items-center px-4 text-sm text-slate-400 transition hover:text-slate-600"
+                        >
+                          Review Profile
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          onClick={() => goToStep(current)}
+                          className="shadow-glow"
+                        >
+                          {current.actionLabel}
+                          <ArrowRight className="ml-1 h-4 w-4" />
+                        </Button>
+                        <p className="text-xs text-slate-400">
+                          Required before enrolling
+                        </p>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <Button
+                        onClick={() => goToStep(current)}
+                        className="shadow-glow"
+                      >
+                        {current.actionLabel}
+                        <ArrowRight className="ml-1 h-4 w-4" />
+                      </Button>
 
-                  {step < STEPS.length - 1 && (
-                    <button
-                      type="button"
-                      onClick={next}
-                      className="inline-flex min-h-[44px] items-center px-4 text-sm text-slate-400 transition hover:text-slate-600"
-                    >
-                      Skip for now
-                    </button>
+                      {current.key === 'children' && (
+                        <button
+                          type="button"
+                          onClick={next}
+                          className="inline-flex min-h-[44px] items-center px-4 text-sm text-slate-400 transition hover:text-slate-600"
+                        >
+                          Skip for now
+                        </button>
+                      )}
+                    </>
                   )}
                 </>
               )}

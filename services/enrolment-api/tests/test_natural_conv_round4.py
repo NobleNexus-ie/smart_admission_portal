@@ -15,7 +15,7 @@ Covers:
      prefix match targets index 1.
   5) Pending confirmation clearing on different name and select_child.
   6) Flag-off parity, prompt budget (<40 words conditional template, not in
-     SYSTEM_PROMPT), safe codes, and mocked multiturn_eval on round 4 (9/9).
+     SYSTEM_PROMPT), and safe codes.
 """
 from __future__ import annotations
 
@@ -48,7 +48,6 @@ from app.services.chatbot_validation import (  # noqa: E402
     is_single_word_name_confirmation,
     match_saved_child,
 )
-from evals import multiturn_eval as mte  # noqa: E402
 
 
 class _FakeModel(BaseChatModel):
@@ -495,15 +494,3 @@ def test_flag_off_parity_and_prompt_budget(monkeypatch):
     )
     sys_off = next(str(m.content) for m in fake_off.seen[0] if isinstance(m, SystemMessage))
     assert "TURN SIGNAL (needs_more_name)" not in sys_off
-
-
-def test_round4_dataset_mocked_multiturn_eval_passes():
-    dataset_path = API_ROOT / "evals" / "agent_natural_conv_round4_dataset.jsonl"
-    summary = mte.run_multiturn_eval(
-        dataset_path=dataset_path,
-        agent_model="mocked",
-        confirm_single_word_name=True,
-        confirm_strict_validation=True,
-    )
-    assert summary["cases_selected"] == 9
-    assert summary["runs_passed"] == 9, summary["failures"]

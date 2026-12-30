@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
 import {
   ArrowLeft,
@@ -165,8 +166,16 @@ export function ChatbotPage() {
   const resumeId = params.get('session_id');
 
   const [view, setView] = useState<'list' | 'chat'>(resumeId ? 'chat' : 'list');
-  const [sessions, setSessions] = useState<SessionListItem[]>([]);
-  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const queryClient = useQueryClient();
+  const sessionsQuery = useQuery({
+    queryKey: ['chatbot', 'sessions'],
+    queryFn: chatbotApi.listSessions,
+    enabled: view === 'list' && !resumeId,
+    staleTime: 60_000,
+  });
+  const sessions = sessionsQuery.data ?? [];
+  const sessionsLoading = sessionsQuery.isLoading;
+  const resumedIdRef = useRef<string | null>(null);
   const [sessionSearch, setSessionSearch] = useState('');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
@@ -235,17 +244,22 @@ export function ChatbotPage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    if (resumeId) {
+    if (resumeId && resumedIdRef.current !== resumeId) {
+      resumedIdRef.current = resumeId;
       resumeChat(resumeId);
-    } else {
-      loadSessions();
     }
     return () => {
       if (filterTimerRef.current !== undefined) {
         window.clearTimeout(filterTimerRef.current);
       }
     };
-  }, []);
+  }, [resumeId]);
+
+  useEffect(() => {
+    if (sessionsQuery.error) {
+      setError(getErrorMessage(sessionsQuery.error));
+    }
+  }, [sessionsQuery.error]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -375,18 +389,6 @@ export function ChatbotPage() {
     }
   }, [isSending, hideTextInput, pickerLocksTextInput, messages]);
 
-  async function loadSessions() {
-    setSessionsLoading(true);
-    try {
-      const list = await chatbotApi.listSessions();
-      setSessions(list);
-    } catch (e) {
-      setError(getErrorMessage(e));
-    } finally {
-      setSessionsLoading(false);
-    }
-  }
-
   function prefillPhoneFromSaved(rawPhone: string, nationality?: string) {
     const parsed = parsePastedInternational(rawPhone);
     if (parsed) {
@@ -491,7 +493,7 @@ export function ChatbotPage() {
     } catch (e) {
       setError(getErrorMessage(e));
       setView('list');
-      loadSessions();
+      queryClient.invalidateQueries({ queryKey: ['chatbot', 'sessions'] });
     } finally {
       setIsLoading(false);
     }
@@ -504,6 +506,7 @@ export function ChatbotPage() {
     try {
       const res = await chatbotApi.start();
       applyResponse(res);
+      queryClient.invalidateQueries({ queryKey: ['chatbot', 'sessions'] });
       const hasStudentProgress = Boolean(
         res.application_data.student_full_name ||
           res.application_data.date_of_birth ||
@@ -1304,14 +1307,16 @@ export function ChatbotPage() {
   function handleBackToList() {
     setView('list');
     resetChatState();
-    loadSessions();
+    queryClient.invalidateQueries({ queryKey: ['chatbot', 'sessions'] });
   }
 
   async function handleDeleteSessions(ids: string[]) {
     if (ids.length === 0) return;
     try {
       await chatbotApi.deleteSessions(ids);
-      setSessions((prev) => prev.filter((s) => !ids.includes(s.session_id)));
+      queryClient.setQueryData<SessionListItem[]>(['chatbot', 'sessions'], (prev) =>
+        (prev ?? []).filter((s) => !ids.includes(s.session_id)),
+      );
       setSelectedSessionIds(new Set());
       setSelectMode(false);
     } catch (err) {
