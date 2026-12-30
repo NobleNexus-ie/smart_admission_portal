@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import get_settings
@@ -157,6 +158,20 @@ async def lifespan(_app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database tables ensured")
+
+    if isinstance(engine, AsyncEngine):
+        try:
+            from app.services.school_seed import ensure_default_schools_seeded
+
+            async with AsyncSession(engine, expire_on_commit=False) as seed_session:
+                seeded = await ensure_default_schools_seeded(seed_session)
+                if seeded:
+                    logger.info(
+                        "Auto-seeded %d default schools (schools table was empty)",
+                        seeded,
+                    )
+        except Exception as exc:
+            logger.warning("Default school auto-seed skipped (%s)", type(exc).__name__)
 
     try:
         get_storage_client().ensure_bucket()

@@ -848,30 +848,35 @@ def agent_tracing_context(
         with _tracing_disabled_context():
             yield False
         return
+    already_active = False
+    context = None
     try:
         from langsmith.run_helpers import get_tracing_context, tracing_context
 
         current = get_tracing_context()
         if current.get("enabled") is True and current.get("client") is client:
-            yield True
-            return
-        context = tracing_context(
-            enabled=True,
-            project_name=project_name,
-            client=client,
-            tags=build_trace_tags(agent_mode=agent_mode),
-            metadata=build_trace_metadata(
-                session_id=session_id,
-                model=model,
-                agent_mode=agent_mode,
-                component="parent_chatbot",
-            ),
-        )
-        context.__enter__()
+            already_active = True
+        else:
+            context = tracing_context(
+                enabled=True,
+                project_name=project_name,
+                client=client,
+                tags=build_trace_tags(agent_mode=agent_mode),
+                metadata=build_trace_metadata(
+                    session_id=session_id,
+                    model=model,
+                    agent_mode=agent_mode,
+                    component="parent_chatbot",
+                ),
+            )
+            context.__enter__()
     except Exception:
         logger.warning("LangSmith agent tracing context failed; agent continues untraced")
         with _tracing_disabled_context():
             yield False
+        return
+    if already_active:
+        yield True
         return
     try:
         yield True
