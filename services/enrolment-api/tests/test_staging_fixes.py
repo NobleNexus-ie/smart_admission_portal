@@ -157,3 +157,143 @@ def test_seed_normalize_async_database_url():
         seed._normalize_async_database_url("postgresql+asyncpg://user:pass@host:5432/enrolment_db_staging")
         == "postgresql+asyncpg://user:pass@host:5432/enrolment_db_staging"
     )
+
+
+def test_agent_tracing_context_propagates_inner_exception_when_already_active(monkeypatch, caplog):
+    from app.services import chatbot_observability
+
+    fake_client = object()
+    monkeypatch.setattr(chatbot_observability, "_has_active_eval_tracing", lambda: False)
+    monkeypatch.setattr(
+        chatbot_observability,
+        "_langsmith_env_config",
+        lambda: (True, "synthetic-key", "Test-Project", None),
+    )
+    monkeypatch.setattr(chatbot_observability, "_langsmith_client", lambda: fake_client)
+
+    import langsmith.run_helpers as ls_run_helpers
+
+    monkeypatch.setattr(
+        ls_run_helpers,
+        "get_tracing_context",
+        lambda: {"enabled": True, "client": fake_client},
+    )
+
+    with caplog.at_level(logging.WARNING, logger=chatbot_observability.logger.name):
+        with pytest.raises(ValueError, match="inner agent boom"):
+            with chatbot_observability.agent_tracing_context(
+                session_id="sess-1", agent_mode="on", model="gpt-4o-mini"
+            ):
+                raise ValueError("inner agent boom")
+
+    assert "LangSmith agent tracing context failed" not in caplog.text
+
+
+def test_init_checkpointer_runs_setup_and_falls_back_on_setup_error(monkeypatch):
+    from contextlib import asynccontextmanager
+    from langgraph.checkpoint.memory import InMemorySaver
+    import langgraph.checkpoint.postgres.aio as lg_pg_aio
+    import psycopg_pool
+
+    from app.agent import memory
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "AGENT_PERSISTENT_CHECKPOINTER", True)
+    monkeypatch.setattr(settings, "DATABASE_URL", "postgresql+asyncpg://u:p@localhost:5432/db")
+
+    pool_closed = []
+
+    class _FakeConn:
+        async def execute(self, _sql):
+            return None
+
+    class _FakePool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def open(self, wait=True, timeout=None):
+            return None
+
+        @asynccontextmanager
+        async def connection(self, timeout=None):
+            yield _FakeConn()
+
+        async def close(self):
+            pool_closed.append(True)
+
+    monkeypatch.setattr(psycopg_pool, "AsyncConnectionPool", _FakePool)
+
+    setup_calls = []
+
+    class _SuccessSaver:
+        def __init__(self, pool):
+            self.pool = pool
+
+        async def setup(self):
+            setup_calls.append("ok")
+
+    try:
+        memory.reset_checkpointer()
+        monkeypatch.setattr(lg_pg_aio, "AsyncPostgresSaver", _SuccessSaver)
+        ok = asyncio.run(memory.init_checkpointer())
+        assert ok is True
+        assert setup_calls == ["ok"]
+        assert isinstance(memory.get_checkpointer(), _SuccessSaver)
+
+        class _FailingSaver:
+            def __init__(self, pool):
+                self.pool = pool
+
+            async def setup(self):
+                raise RuntimeError("permission denied")
+
+        memory.reset_checkpointer()
+        pool_closed.clear()
+        monkeypatch.setattr(lg_pg_aio, "AsyncPostgresSaver", _FailingSaver)
+        ok_fail = asyncio.run(memory.init_checkpointer())
+        assert ok_fail is False
+        assert pool_closed == [True]
+        assert isinstance(memory.get_checkpointer(), InMemorySaver)
+    finally:
+        memory.reset_checkpointer()
+
+
+def test_ensure_default_schools_seeded_behavior():
+    from app.services.school_seed import DEFAULT_SCHOOLS, ensure_default_schools_seeded
+
+    class _SeedSession:
+        def __init__(self, existing):
+            self._existing = existing
+            self.added = []
+            self.commits = 0
+
+        async def scalar(self, _stmt):
+            return self._existing
+
+        def add(self, obj):
+            self.added.append(obj)
+
+        async def commit(self):
+            self.commits += 1
+
+    # Empty DB in staging -> seeds all default schools and commits
+    empty_staging = _SeedSession(existing=None)
+    count = asyncio.run(ensure_default_schools_seeded(empty_staging, app_env="staging"))
+    assert count == len(DEFAULT_SCHOOLS)
+    assert len(empty_staging.added) == len(DEFAULT_SCHOOLS)
+    assert empty_staging.commits == 1
+
+    # Empty DB in prod -> skips auto-seeding
+    empty_prod = _SeedSession(existing=None)
+    count_prod = asyncio.run(ensure_default_schools_seeded(empty_prod, app_env="prod"))
+    assert count_prod == 0
+    assert empty_prod.added == []
+    assert empty_prod.commits == 0
+
+    # Non-empty DB in staging -> does nothing
+    populated_staging = _SeedSession(existing=uuid4())
+    count_pop = asyncio.run(ensure_default_schools_seeded(populated_staging, app_env="staging"))
+    assert count_pop == 0
+    assert populated_staging.added == []
+    assert populated_staging.commits == 0

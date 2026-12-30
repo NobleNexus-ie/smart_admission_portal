@@ -132,8 +132,11 @@ async def init_checkpointer(*, dsn: str | None = None) -> bool:
         async with pool.connection(timeout=timeout) as conn:
             await conn.execute("SELECT 1")
 
+        saver = AsyncPostgresSaver(pool)
+        await saver.setup()
+
         _pg_pool = pool
-        _pg_checkpointer = AsyncPostgresSaver(pool)
+        _pg_checkpointer = saver
         logger.info("Persistent Postgres checkpointer initialized")
         return True
     except Exception as exc:  # noqa: BLE001
