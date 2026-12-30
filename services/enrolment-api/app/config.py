@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "dev"
     LANGSMITH_TRACING: bool = False
     LANGSMITH_API_KEY: str = ""
+    LANGSMITH_READ_API_KEY: str = ""
     LANGSMITH_PROJECT: str = "VedaAcademy-Parent-Chatbot"
     LANGSMITH_ENDPOINT: str = ""
     LANGSMITH_REDACT_TRACES: bool = True

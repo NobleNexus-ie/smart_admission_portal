@@ -11,6 +11,7 @@ export function useProfile() {
     queryKey: ['profile'],
     queryFn: parentsApi.getProfile,
     enabled,
+    staleTime: 5 * 60_000,
     retry: 1,
   });
 
@@ -24,8 +25,8 @@ export function useProfile() {
 
   const uploadIdProofMutation = useMutation({
     mutationFn: (file: File) => parentsApi.uploadIdProof(file),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['profile'] });
+    onSuccess: (data) => {
+      queryClient.setQueryData(['profile'], data);
     },
   });
 
@@ -48,5 +49,6 @@ export function useDashboard() {
     queryKey: ['dashboard'],
     queryFn: parentsApi.getDashboard,
     enabled,
+    staleTime: 60_000,
   });
 }

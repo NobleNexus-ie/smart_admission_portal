@@ -70,6 +70,7 @@ from app.services.chatbot_observability import (
     trace_state_transition,
     trace_validated_merge,
 )
+from app.services.prompt_registry import get_prompt_text
 from app.utils.errors import AppError
 
 logger = logging.getLogger(__name__)
@@ -732,8 +733,9 @@ def _build_system_prompt(session: ChatbotSession) -> str:
         topic, collected, has_prior_assistant_turn=has_prior_assistant_turn
     )
 
+    base_system_prompt = get_prompt_text("vedaacademy-legacy-system", SYSTEM_PROMPT)
     return (
-        f"{SYSTEM_PROMPT}\n\n"
+        f"{base_system_prompt}\n\n"
         f"CURRENT TOPIC: {topic}\n"
         f"INSTRUCTIONS FOR THIS TOPIC: {TOPIC_PROMPTS.get(topic, '')}\n"
         f"{parent_info}"
@@ -816,20 +818,33 @@ async def _call_llm(
         return result
 
     last_failure = failures[-1] if failures else {}
+    fallback_reason = "all_ai_providers_failed" if failures else "no_provider_configured"
+    failed_model = next(
+        (model for provider, model in providers if provider == last_failure.get("provider")),
+        None,
+    )
+    logger.warning(
+        "Chatbot rule-based fallback triggered (reason=%s, failed_provider=%s, failed_model=%s, failure_category=%s, timeout=%ss)",
+        fallback_reason,
+        last_failure.get("provider"),
+        failed_model,
+        last_failure.get("category"),
+        getattr(settings, "LLM_TIMEOUT", None),
+    )
     record_chatbot_execution(
         final_provider="fallback",
         execution_status="success",
         provider_failures=failures,
         fallback_depth=len(failures),
-        fallback_reason="all_ai_providers_failed" if failures else "no_provider_configured",
+        fallback_reason=fallback_reason,
     )
     return await trace_rule_based_fallback(
         _fallback_response,
         messages,
-        reason="all_ai_providers_failed" if failures else "no_provider_configured",
+        reason=fallback_reason,
         failure_category=last_failure.get("category"),
         failed_provider=last_failure.get("provider"),
-        failed_model=next((model for provider, model in providers if provider == last_failure.get("provider")), None),
+        failed_model=failed_model,
     )
 
 
@@ -3196,7 +3211,8 @@ class ChatbotService:
             category = _provider_failure_category(exc)
             record_agent_fallback(failure_category=category, mode=mode)
             logger.warning(
-                "agent turn failed (%s, %s at %s); using legacy pipeline",
+                "agent turn failed (agent_mode=%s, %s, %s at %s); using legacy pipeline",
+                mode,
                 category,
                 type(exc).__name__,
                 _innermost_frame_location(exc),

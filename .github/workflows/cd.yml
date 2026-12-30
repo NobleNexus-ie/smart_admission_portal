@@ -1,0 +1,60 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Service to deploy
+        type: choice
+        default: all
+        options:
+          - all
+          - api
+          - web
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Check deployment configuration
+        id: config
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -n "$FLY_API_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::FLY_API_TOKEN secret is not configured; skipping Fly.io deployment. Add FLY_API_TOKEN in repository Secrets to enable automatic deployment."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.ready == 'true'
+
+      - name: Setup Flyctl
+        if: steps.config.outputs.ready == 'true'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy API
+        if: steps.config.outputs.ready == 'true' && (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'api')
+        working-directory: services/enrolment-api
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: flyctl deploy --remote-only
+
+      - name: Deploy Web
+        if: steps.config.outputs.ready == 'true' && (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'web')
+        working-directory: services/enrolment-web
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://vedaacademy-enrolment-api.fly.dev/api/v1' }}
+        run: flyctl deploy --remote-only --build-arg VITE_API_URL="$VITE_API_URL"

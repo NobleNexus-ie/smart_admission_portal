@@ -1,7 +1,14 @@
-# Environment & secrets
+# Environment & secrets (keep .env.example tracked)
 .env
-.env.local
-.env.production
+.env.*
+!.env.example
+
+# Local-only dev compose & reference files
+docker-compose.yml
+docker-compose.override.yml
+API_KEYS_AND_SERVICES.md
+VedaAcademy Agentic AI Engineering Handoff.pdf
+VedaAcademy_LangSmith_Observability_Evaluation_Implementation_Plan.md
 
 # Python
 __pycache__/
@@ -9,10 +16,15 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
-# Node
+# Node / Vite / TypeScript
 node_modules/
 dist/
+.vite/
+*.tsbuildinfo
 
 # Uploads (user data - not code)
 services/enrolment-api/uploads/
@@ -28,8 +40,3 @@ services/enrolment-api/uploads/
 # OS
 .DS_Store
 Thumbs.db
-API_KEYS_AND_SERVICES.md
-services/enrolment-api/evals/out/
-VedaAcademy Agentic AI Engineering Handoff.pdf
-VedaAcademy_LangSmith_Observability_Evaluation_Implementation_Plan.md
-*.tsbuildinfo

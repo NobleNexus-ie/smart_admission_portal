@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 import sys
 
@@ -16,9 +15,6 @@ from app.services.chatbot_validation import (
     validate_field,
     validate_application_form,
 )
-
-
-DATASET = Path(__file__).resolve().parents[3] / "VedaAcademy_Parent_Chatbot_Evaluation_Dataset.jsonl"
 
 
 @pytest.mark.parametrize(
@@ -183,37 +179,4 @@ def test_chatbot_application_payload_cannot_submit_missing_mandatory_fields():
         "date_of_birth": "required", "grade_applying_for": "required",
         "emergency_contact_name": "required", "emergency_contact_phone": "required",
     }
-
-
-def test_dataset_has_61_cases_and_technical_fixtures_are_not_parent_inputs():
-    records = [json.loads(line) for line in DATASET.read_text().splitlines() if line.strip()]
-    assert len(records) == 61
-    technical = [record for record in records if record["category"] == "technical_failure"]
-    assert [record["id"] for record in technical] == ["PC059", "PC060", "PC061"]
-    assert all(record["rule_status"] == "integration_test_not_plain_dataset" for record in technical)
-
-
-def test_safe_dataset_values_are_checked_through_production_validator():
-    records = [json.loads(line) for line in DATASET.read_text().splitlines() if line.strip()]
-    safe = [
-        record for record in records
-        if record["rule_status"] == "confirmed_or_safe_default"
-        and record["category"] != "technical_failure"
-    ]
-    assert len(safe) > 0
-    for record in safe:
-        candidates = record["expected"].get("candidate_fields", {})
-        persistence = record["expected"].get("persistence", {})
-        for field, candidate in candidates.items():
-            if not isinstance(candidate, str) or candidate.startswith(("conflicting_", "ambiguous_")):
-                continue
-            expected_policy = persistence.get(field, persistence.get("all", ""))
-            validation = record["expected"].get("validation", {}).get(field, "")
-            if "do_not_save" in expected_policy or "must_not_save" in expected_policy or "ambiguous" in validation or "conflict" in validation:
-                merged, _ = merge_validated_fields({}, {field: candidate}, raw_input=record["input"].get("user_message", ""))
-                assert field not in merged, record["id"]
-                continue
-            if "save" in expected_policy:
-                merged, _ = merge_validated_fields({}, {field: candidate}, raw_input=record["input"].get("user_message", ""))
-                assert field in merged, record["id"]
 

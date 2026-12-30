@@ -24,7 +24,7 @@ from app.routers import chatbot as chatbot_router
 from app.services import chatbot_service
 from app.utils.errors import AppError, app_error_handler, validation_exception_handler
 from tests.test_agent_runtime import FakeToolModel, call, say
-from tests.test_parent_chatbot_dataset import APIClient, ChatDB, ChatSession, make_api
+from tests.chatbot_test_helpers import APIClient, ChatDB, ChatSession, make_api
 
 
 WELCOME_WORDINGS_NO_NAME = [

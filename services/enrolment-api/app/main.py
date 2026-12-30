@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import get_settings
 from app.database import Base, engine
+from app.middleware.profile_gate import ProfileGateMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.routers import (
@@ -45,6 +47,32 @@ from app.utils.errors import (
 import app.models  # noqa: F401
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_app_logging() -> None:
+    """Ensure app.* INFO and WARNING logs reach stderr under Uvicorn/Docker."""
+    app_logger = logging.getLogger("app")
+    if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
+        app_logger.setLevel(logging.INFO)
+    app_logger.propagate = True
+
+    root_logger = logging.getLogger()
+    has_console_handler = any(
+        isinstance(h, logging.StreamHandler)
+        and not isinstance(h, logging.FileHandler)
+        and type(h).__name__ != "LogCaptureHandler"
+        for h in (*app_logger.handlers, *root_logger.handlers)
+    )
+    if not has_console_handler:
+        handler = logging.StreamHandler()
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            logging.Formatter("%(levelname)s:     %(name)s - %(message)s")
+        )
+        app_logger.addHandler(handler)
+
+
+_configure_app_logging()
 settings = get_settings()
 security = HTTPBearer(auto_error=False)
 
@@ -71,8 +99,60 @@ def _check_agent_imports() -> bool:
         return False
 
 
+def _log_chatbot_runtime_diagnostics() -> None:
+    """Log non-secret chatbot runtime, LLM provider, and LangSmith tracing config."""
+    from app.services.chatbot_observability import (
+        _langsmith_env_config,
+        normalized_agent_mode,
+    )
+    from app.services.prompt_registry import get_prompt_registry_diagnostics
+
+    s = get_settings()
+    mode = normalized_agent_mode()
+    providers = []
+    if s.OPENAI_API_KEY:
+        providers.append("openai")
+    if s.GOOGLE_API_KEY:
+        providers.append("google")
+    ls_enabled, ls_key, ls_project, _ = _langsmith_env_config()
+    tracing_active = bool(ls_enabled and ls_key)
+
+    logger.info(
+        "Chatbot runtime config: agent_mode=%s llm_providers=%s llm_model=%s fallback_model=%s llm_timeout=%ss langsmith_tracing=%s langsmith_project=%s",
+        mode,
+        providers or ["none"],
+        s.LLM_MODEL,
+        s.LLM_FALLBACK_MODEL,
+        s.LLM_TIMEOUT,
+        tracing_active,
+        ls_project,
+    )
+    pr_diag = get_prompt_registry_diagnostics()
+    logger.info(
+        "Prompt registry config: langsmith_read_api_key_configured=%s tag=%s ttl=%ss",
+        pr_diag["langsmith_read_api_key_configured"],
+        pr_diag["default_tag"],
+        pr_diag["cache_ttl_seconds"],
+    )
+    if mode == "off":
+        logger.warning(
+            "AGENT_MODE=off; /api/v1/chatbot/respond will use the legacy pipeline instead of the live LangChain agent graph. Set AGENT_MODE=on to enable the agent."
+        )
+    if not providers:
+        logger.warning(
+            "No LLM API keys configured (OPENAI_API_KEY / GOOGLE_API_KEY); chatbot will run in rule-based fixed-prompt fallback mode."
+        )
+    if not tracing_active and (
+        os.environ.get("LANGCHAIN_TRACING_V2") or os.environ.get("LANGCHAIN_API_KEY")
+    ):
+        logger.warning(
+            "LANGCHAIN_TRACING_V2/LANGCHAIN_API_KEY are ignored by this service; set LANGSMITH_TRACING=true and LANGSMITH_API_KEY to enable LangSmith tracing."
+        )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _configure_app_logging()
     # Create tables if they do not exist
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -92,6 +172,7 @@ async def lifespan(_app: FastAPI):
         logger.warning("LLM warmup skipped: %s", exc)
 
     _check_agent_imports()
+    _log_chatbot_runtime_diagnostics()
 
     try:
         from app.agent.memory import init_checkpointer
@@ -131,6 +212,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(ProfileGateMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

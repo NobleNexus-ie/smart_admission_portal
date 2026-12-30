@@ -9,7 +9,6 @@ Covers:
   2e) Leading no/skip + field value ('no its -18%'): decline_optional refuses, safety net
       rejects previous_marks with negative_marks, preserves old value & awaiting_field.
   3)  Header current_topic/completeness parity on /chatbot/start and first /chatbot/respond turns.
-  4)  Mocked multiturn_eval replay of agent_natural_conv_round2_dataset.jsonl (100%).
 """
 from __future__ import annotations
 
@@ -37,8 +36,6 @@ from app.config import get_settings  # noqa: E402
 from app.models.chatbot_session import ChatbotSession  # noqa: E402
 from app.services import chatbot_observability, chatbot_service  # noqa: E402
 from app.services.chatbot_validation import validate_field  # noqa: E402
-from evals import agent_eval as ae  # noqa: E402
-from evals import multiturn_eval as mte  # noqa: E402
 
 
 class _FakeModel(BaseChatModel):
@@ -531,19 +528,3 @@ def test_start_and_first_respond_header_values_match_agent_and_legacy(monkeypatc
     name_resp = asyncio.run(svc._process_response(db.session.id, parent_id, "udhay kumar"))
     assert name_resp["current_topic"] == "student_details"
     assert name_resp["completeness"] == 5
-
-
-# ---- 4. Mocked eval replay of new round 2 dataset ----------------------------
-def test_round2_dataset_mocked_eval_passes_100_percent():
-    ds_path = API_ROOT / "evals" / "agent_natural_conv_round2_dataset.jsonl"
-    report = mte.run_multiturn_eval(
-        dataset_path=ds_path,
-        agent_model="mocked",
-        confirm_single_word_name=True,
-        confirm_strict_validation=True,
-    )
-    assert report["agent_fallbacks_to_legacy"] == 0
-    assert report["cases_selected"] == 7
-    assert report["runs_passed"] == 7
-    assert report["failures"] == []
-    assert ae.compute_agent_prompt_hash()

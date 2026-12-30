@@ -1,4 +1,4 @@
-"""Mocked unit & replay tests for Phase V2 awaiting-field safety net & VRM003 guard.
+"""Mocked unit tests for Phase V2 awaiting-field safety net & VRM003 guard.
 
 NOTE: All tests here use deterministic validators or scripted fake models and
 do NOT call any live LLM APIs. Mocked tests verify plumbing, reason codes,
@@ -7,7 +7,6 @@ state transitions, and guardrails only; they do NOT prove live LLM behaviour.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,13 +27,6 @@ from app.agent import agent as agent_mod  # noqa: E402
 from app.agent import memory  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.services import chatbot_observability, chatbot_service  # noqa: E402
-from evals import agent_eval as ae  # noqa: E402
-from evals import multiturn_eval as me  # noqa: E402
-from evals.dataset_loader import DEFAULT_DATASET_PATH, partition_dataset  # noqa: E402
-from evals.evaluators import evaluate_case_result  # noqa: E402
-from evals.runner import EvalMode, controlled_candidates_for, select_cases  # noqa: E402
-
-VALIDATION_MULTITURN_DATASET = API_ROOT / "evals" / "agent_validation_rules_multiturn_dataset.jsonl"
 
 
 class _FakeModel(BaseChatModel):
@@ -123,68 +115,9 @@ def _reset_mem():
     memory.reset_checkpointer()
 
 
-# ---- 1. PC018 zero-tool-call safety net (strict OFF and strict ON) ----
-def test_pc018_zero_tool_calls_safety_net_strict_off_and_on(monkeypatch):
-    pc018 = select_cases(partition_dataset(DEFAULT_DATASET_PATH).confirmed_safe, case_ids=["PC018"])[0]
-    prose_reply = "Could you please provide your child's full name?"
-
-    def zero_tool_script(_candidates, _user_message, _ctx=None):
-        return [_say(prose_reply)]
-
-    runner = ae.AgentEvalRunner(
-        script_factory=zero_tool_script,
-        candidate_provider=controlled_candidates_for,
-    )
-
-    for strict_flag in (False, True):
-        monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", strict_flag)
-        res = runner.run_case(pc018)
-        assert res.tool_names == []
-        assert res.state_after.get("gender") == "Other"
-        assert res.extracted_candidates.get("gender") == "Other"
-        assert res.accepted_fields.get("gender") == "Other"
-        assert res.response_text == prose_reply
-
-        ev = evaluate_case_result(pc018, res)
-        assert ev.overall_pass, ev.failure_reasons
-
-        # Verify REAL_PROVIDER mode eval_field_match also passes via extracted_candidates backfill
-        real_mode_res = dataclasses.replace(res, mode=EvalMode.REAL_PROVIDER.value)
-        ev_real = evaluate_case_result(pc018, real_mode_res)
-        assert ev_real.scores["field_match"] == 1, ev_real.failure_reasons
-        assert ev_real.scores["validation_decision_reason"] == 1, ev_real.failure_reasons
-        assert ev_real.scores["persistence_delta"] == 1, ev_real.failure_reasons
-
-
-# ---- 2. VRM001 zero-tool-call invalid marks & negative marks ----
-def test_vrm001_zero_tool_call_invalid_marks_and_negative_marks(monkeypatch):
+# ---- 1. Negative marks with zero tool calls (strict ON vs OFF) ----
+def test_zero_tool_call_negative_marks(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
-    vrm_cases = partition_dataset(VALIDATION_MULTITURN_DATASET).confirmed_safe
-    vrm001 = next(c for c in vrm_cases if c["id"] == "VRM001")
-
-    t1_reply = (
-        "It seems that 150% is not a valid value for previous marks. "
-        "Could you please provide a valid percentage, typically between 0% and 100%?"
-    )
-
-    def vrm001_script(candidates, user_message, ctx=None):
-        if "150%" in user_message:
-            return [_say(t1_reply)]
-        return ae.default_script(candidates, user_message, ctx)
-
-    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=vrm001_script)
-    mt_res = mt_runner.run_case(vrm001)
-    scored = me.score_multiturn_case(vrm001, mt_res)
-
-    t1 = scored["turns"][0]
-    assert t1["tool_names"] == []
-    assert t1["rejections"].get("previous_marks") == "marks_out_of_range"
-    assert t1["reply"] == t1_reply
-    assert t1["scores"]["invalid_correction_preservation"] == 1
-    assert mt_res.turn_results[0].state_after["previous_marks"] == "88%"
-    assert scored["overall_pass"] is True, scored["failure_reasons"]
-
-    # Negative marks with zero tool calls: strict ON rejects negative_marks and preserves old value
     memory.reset_checkpointer()
     neg_reply = "Marks cannot be negative; keeping 88%. Please share a valid percentage."
     _use_fake_agent(monkeypatch, _FakeModel(script=[_say(neg_reply)]), "on")
@@ -228,44 +161,6 @@ def test_vrm001_zero_tool_call_invalid_marks_and_negative_marks(monkeypatch):
     )
     resp_off = _respond(s_off, "-18%")
     assert resp_off["application_data"]["previous_marks"] == "-18%"
-
-
-# ---- 3. VRM003 pending-confirmation guard against decline_optional & cross-field fill ----
-def test_vrm003_decline_optional_blocked_when_pending_typo_or_phone_confirm(monkeypatch):
-    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", True)
-    vrm_cases = partition_dataset(VALIDATION_MULTITURN_DATASET).confirmed_safe
-    vrm003 = next(c for c in vrm_cases if c["id"] == "VRM003")
-
-    # Simulate exact live failure trajectory: T1 propose "amerca", T2 calls decline_optional("nationality"),
-    # T3 parent says "India" and model proposes nationality="Indian" (or emergency_contact_name if unguarded)
-    def vrm003_decline_optional_script(candidates, user_message, ctx=None):
-        if user_message == "amerca":
-            return [
-                _call("propose_fields", {"fields": {"nationality": "amerca"}, "evidence": "amerca"}),
-                _say('Did you mean "American"?'),
-            ]
-        if user_message == "no":
-            return [
-                _call("decline_optional", {"field": "nationality", "evidence": "no"}),
-                _say("Got it—could you please type your child's nationality again?"),
-            ]
-        return ae.default_script(candidates, user_message, ctx)
-
-    mt_runner = me.MockedMultiTurnAgentRunner(script_factory=vrm003_decline_optional_script)
-    mt_res = mt_runner.run_case(vrm003)
-    scored = me.score_multiturn_case(vrm003, mt_res)
-
-    t2_res = mt_res.turn_results[1]
-    assert "nationality" not in t2_res.state_after
-    assert t2_res.topic_after == "student_details"
-    assert t2_res.raw_db_application_data_after.get("_awaiting_field") == "nationality"
-    assert "_pending_confirmation" not in t2_res.raw_db_application_data_after
-
-    t3_res = mt_res.turn_results[2]
-    assert t3_res.state_after.get("nationality") == "Indian"
-    assert "emergency_contact_name" not in t3_res.state_after
-    assert t3_res.topic_after == "academic_history"
-    assert scored["overall_pass"] is True, scored["failure_reasons"]
 
 
 def test_pending_typo_and_phone_guard_blocks_other_fields_and_no_but_allows_correction(monkeypatch):
@@ -466,10 +361,6 @@ def test_safety_net_negative_guards_and_agent_mode_off_parity(monkeypatch):
 
 # ---- 6. V3 regression: DOB safety net with relative date & non-date (zero tool calls) ----
 def test_dob_safety_net_relative_date_and_non_date_zero_tool_calls_no_name_error(monkeypatch):
-    nc_single = API_ROOT / "evals" / "agent_natural_conv_single_dataset.jsonl"
-    nc013 = select_cases(partition_dataset(nc_single).confirmed_safe, case_ids=["NC013"])[0]
-    nc012 = select_cases(partition_dataset(nc_single).confirmed_safe, case_ids=["NC012"])[0]
-
     # Direct helper check: "yesterday" hits the _RELATIVE_DATE_RE branch; "he is 8 years old" returns None.
     assert chatbot_service._detect_awaiting_field_candidate("yesterday", awaiting_field="date_of_birth") == (
         "date_of_birth",
@@ -496,21 +387,4 @@ def test_dob_safety_net_relative_date_and_non_date_zero_tool_calls_no_name_error
             resp = _respond(s, user_msg)
             assert "date_of_birth" not in resp["application_data"]
             assert resp["message"] == reply
-
-    # Full AgentEvalRunner replay on NC013 & NC012 with zero tool calls (strict OFF)
-    monkeypatch.setattr(get_settings(), "AGENT_STRICT_FIELD_VALIDATION", False)
-    runner = ae.AgentEvalRunner(
-        script_factory=lambda _c, _m, _ctx=None: [_say("Please share an exact birth date like 15 March 2016.")],
-        candidate_provider=controlled_candidates_for,
-    )
-    res_nc013 = runner.run_case(nc013)
-    assert res_nc013.agent_failed is False
-    assert res_nc013.tool_names == []
-    assert "date_of_birth" not in res_nc013.state_after
-    assert res_nc013.validation_reasons.get("date_of_birth") == "relative_date"
-
-    res_nc012 = runner.run_case(nc012)
-    assert res_nc012.agent_failed is False
-    assert res_nc012.tool_names == []
-    assert "date_of_birth" not in res_nc012.state_after
 

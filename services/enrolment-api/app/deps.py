@@ -5,10 +5,12 @@ from uuid import UUID
 
 from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.database import get_db
+from app.models.parent import Parent
 from app.utils.errors import AppError
 from app.utils.tokens import safe_decode_token
 
@@ -30,11 +32,19 @@ def _extract_payload(
 
 
 async def get_current_parent(
+    db: DbSession,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)],
 ) -> dict[str, Any]:
     payload = _extract_payload(credentials)
     if payload.get("role") != "parent":
         raise AppError(403, "Parent access required")
+    try:
+        pid = UUID(payload["sub"])
+    except (KeyError, ValueError, TypeError):
+        raise AppError(401, "Invalid or expired token")
+    exists = await db.scalar(select(Parent.id).where(Parent.id == pid))
+    if not exists:
+        raise AppError(401, "Account no longer exists")
     return payload
 
 

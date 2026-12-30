@@ -16,7 +16,7 @@ sys.path.insert(0, str(API_ROOT))
 
 from app.config import get_settings
 from app.services import chatbot_validation
-from tests.test_parent_chatbot_dataset import ChatDB, ChatSession, make_api
+from tests.chatbot_test_helpers import ChatDB, ChatSession, make_api
 
 POLICY_STATUS = "policy_dependent"
 OUTSIDE_CONFIRMED_39 = True

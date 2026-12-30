@@ -58,9 +58,9 @@ apiClient.interceptors.response.use(
       return Promise.reject(friendly);
     }
 
-    const original = error.config as InternalAxiosRequestConfig & {
+    const original = error.config as (InternalAxiosRequestConfig & {
       _retry?: boolean;
-    };
+    }) | undefined;
 
     if (error.response?.status === 500) {
       const friendly = new Error(
@@ -69,12 +69,31 @@ apiClient.interceptors.response.use(
       return Promise.reject(friendly);
     }
 
-    if (error.response?.status !== 401 || original._retry) {
+    if (error.response?.status !== 401 || !original) {
       return Promise.reject(error);
     }
 
-    // Don't try refresh on auth endpoints
-    if (original.url?.includes('/auth/login') || original.url?.includes('/auth/refresh')) {
+    // Don't try refresh or redirect on auth endpoints themselves
+    const reqUrl = original.url ?? '';
+    if (
+      reqUrl.includes('/auth/login') ||
+      reqUrl.includes('/auth/staff/login') ||
+      reqUrl.includes('/auth/refresh') ||
+      reqUrl.includes('/auth/staff/refresh')
+    ) {
+      return Promise.reject(error);
+    }
+
+    const role = getUserRole();
+    const responseData = error.response.data as
+      | { error?: string; detail?: string }
+      | undefined;
+    const errMsg = String(responseData?.error ?? responseData?.detail ?? '').toLowerCase();
+    const isDeletedAccount = errMsg.includes('no longer exists');
+
+    if (original._retry || isDeletedAccount) {
+      clearAuth();
+      redirectToLogin(role);
       return Promise.reject(error);
     }
 
@@ -90,18 +109,17 @@ apiClient.interceptors.response.use(
       });
     }
 
-    original._retry = true;
-    isRefreshing = true;
-
     const refresh = getRefreshToken();
     if (!refresh) {
       clearAuth();
-      redirectToLogin();
+      redirectToLogin(role);
       return Promise.reject(error);
     }
 
+    original._retry = true;
+    isRefreshing = true;
+
     try {
-      const role = getUserRole();
       const refreshPath =
         role === 'staff' ? '/auth/staff/refresh' : '/auth/refresh';
       const { data } = await axios.post(`${API_URL}${refreshPath}`, {
@@ -116,7 +134,7 @@ apiClient.interceptors.response.use(
     } catch (refreshError) {
       processQueue(refreshError, null);
       clearAuth();
-      redirectToLogin();
+      redirectToLogin(role);
       return Promise.reject(refreshError);
     } finally {
       isRefreshing = false;
@@ -124,10 +142,14 @@ apiClient.interceptors.response.use(
   },
 );
 
-function redirectToLogin() {
-  const role = getUserRole();
+function redirectToLogin(roleOverride?: string | null) {
+  const role = roleOverride ?? getUserRole();
   const path = role === 'staff' ? '/staff/login' : '/login';
-  if (window.location.pathname !== path) {
+  if (
+    window.location.pathname !== path &&
+    window.location.pathname !== '/login' &&
+    window.location.pathname !== '/staff/login'
+  ) {
     window.location.href = path;
   }
 }

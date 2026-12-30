@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { authApi, type LoginPayload, type RegisterPayload } from '@/api/auth';
 import {
   clearAuth,
@@ -16,6 +16,7 @@ import { getErrorMessage } from '@/lib/utils';
 
 export function useAuth() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [error, setError] = useState<string | null>(null);
 
   const role = getUserRole();
@@ -58,6 +59,7 @@ export function useAuth() {
     mutationFn: (payload: LoginPayload) => authApi.login(payload),
     onSuccess: (data) => {
       setError(null);
+      queryClient.clear();
       setAuthSession(
         data.access_token,
         data.refresh_token,
@@ -73,6 +75,7 @@ export function useAuth() {
     mutationFn: (payload: LoginPayload) => authApi.staffLogin(payload),
     onSuccess: (data) => {
       setError(null);
+      queryClient.clear();
       setAuthSession(data.access_token, data.refresh_token, 'staff', data.user);
       navigate('/staff/applications');
     },
@@ -85,9 +88,10 @@ export function useAuth() {
   });
 
   const logout = useCallback(() => {
+    queryClient.clear();
     clearAuth();
     navigate(role === 'staff' ? '/staff/login' : '/login');
-  }, [navigate, role]);
+  }, [navigate, queryClient, role]);
 
   return {
     isParent,
